@@ -55,3 +55,21 @@ Not testable offline, to verify live (no repros written):
 - **TLS:** whether L7 rules on `discord.com:443` need TLS termination configured to be enforced.
 - **Policy swaps:** `openshell policy set` replaces the whole policy. `policy-headscale.yaml` has no Discord rule (alerts go dark while it is active) and the WAN2 lockdown has no Headscale or VPS rules. Decide whether that is intended.
 - **Lint:** run `openshell policy lint openshell/*.yaml` (Chino's machine).
+
+## Audit 4: `clawops/node_agent.py` and `deploy/systemd/clawops-node.service` (commit 52c15f7)
+
+Repros in `tests/audit4_repro.py` (SHA-256 locked): 17 RED cases plus 1 GREEN guard (`test_n3b_...`, so the N3 fix cannot over-block normal versions). Driven through the real FastAPI app.
+
+| # | Sev | Location | Trigger | Violated invariant |
+|---|-----|----------|---------|--------------------|
+| N1 | High | node_agent.py:103-104, :210; clawops-node.service `EnvironmentFile=-` | No `CLAWOPS_NODE_TOKEN` (unset, or env file missing) => `POST /v1/maintenance/restart` returns 200 with no credentials; `main()` serves anyway | Auth fails open. Any tailnet peer, or anyone if `CLAWOPS_NODE_ALLOW_ANY_BIND=1`, can restart allowlisted services. Must refuse to start without a token. |
+| N2 | Low | node_agent.py:106 | `Authorization: Bearer caf\xe9` => HTTP 500 | `hmac.compare_digest` on non-ASCII str raises TypeError; should be a clean 401. |
+| N3 | Med | node_agent.py:24, :168 | `to_version` of `--force`, `-rf`, `..`, `a@b` accepted (200) | The unit-name regex is reused for versions; option-like and path-like values reach the upgrade runner. Needs a version-specific pattern that cannot start with `-` or contain `..`. |
+| N4 | Low | node_agent.py:100 | `GET /openapi.json`, `/docs`, `/redoc` => 200 without auth | API schema served unauthenticated. Disable them. |
+| N5 | Low | node_agent.py:149-180 | Restart/upgrade leave no log record | Mutations on the security boundary have no audit trail. |
+| N6 | Med | clawops-node.service | Runs as root (no `User=`) with only `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem`, `ProtectHome` | Missing `CapabilityBoundingSet`, `PrivateDevices`, `ProtectKernelTunables`/`Modules`, `RestrictAddressFamilies`, `LockPersonality`. Root may be needed for `systemctl restart`; if so, narrow it with a polkit rule or capabilities instead. |
+
+Not testable here, for Chino to consider:
+- `is_safe_bind_address` checks the address range, not the interface. A host whose non-tailscale NIC has a `100.64.0.0/10` address (some carrier-grade-NAT and cloud networks do) passes. Compare the address with the `tailscale0` interface address.
+- `diagnose` output goes through `redact_text`, so scrubber findings S1-S3 apply to it.
+- `RemoteNodeConfig.verify_tls` and the Headscale config default to `False`; client-side TLS verification should default on.
