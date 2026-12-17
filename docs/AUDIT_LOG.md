@@ -73,3 +73,25 @@ Not testable here, for Chino to consider:
 - `is_safe_bind_address` checks the address range, not the interface. A host whose non-tailscale NIC has a `100.64.0.0/10` address (some carrier-grade-NAT and cloud networks do) passes. Compare the address with the `tailscale0` interface address.
 - `diagnose` output goes through `redact_text`, so scrubber findings S1-S3 apply to it.
 - `RemoteNodeConfig.verify_tls` and the Headscale config default to `False`; client-side TLS verification should default on.
+
+## Audit 5: `clawops/updater.py` (commit 52c15f7)
+
+Repros in `tests/audit5_repro.py` (SHA-256 locked): 11 cases RED, each confirmed to fail for the stated reason. They use real git repos and real symlinks, so they need Linux or a Windows account with symlink rights. Run on Ubuntu (WSL) with Python 3.14; `test_u3` and `test_u8` skip on Windows.
+
+| # | Sev | Location | Trigger | Violated invariant |
+|---|-----|----------|---------|--------------------|
+| U1 | High | updater.py:115-136 | A commit lands between `git ls-remote` and `git clone` | The release dir is named for the old revision but holds the newer code, so blacklist, up-to-date and rollback all key on the wrong commit. Clone and verify `rev-parse HEAD == target`, or fetch by SHA. |
+| U2 | High | updater.py:283 | Health check raises after the swap | No try/except: `current` stays on the unverified release, no rollback, no blacklist. Treat any exception as failure. |
+| U3 | High | updater.py:100-113 | Release with a broken `collector.py` but a valid `__init__.py` | Default health check only compiles `__init__.py`; the broken release is committed as `updated`. Compile or import the whole package. |
+| U4 | Med | updater.py:90, :105, :117, :130 | No call has `timeout=` | A stalled remote hangs the oneshot unit. `health_check_timeout_s` in config is never used. |
+| U5 | Med | updater.py:128-129 | Remote head equals the `previous` revision and the clone fails | `rmtree` deletes the rollback target before the clone succeeds. Stage in a temp dir and rename. |
+| U6 | Med | updater.py:62-69, :75 | Truncated `failed_revisions.json` | Read as empty, so the anti-boot-loop blacklist is silently wiped (the write at :75 is non-atomic and can produce that file). Fail closed and write atomically. |
+| U7 | Med | updater.py:177 | `require_primary_wan=True` but no `wan_state_fn` | The WAN gate is skipped silently; the updater proceeds. |
+| U8 | Med | updater.py:84-89 | Only `openshell/policy.yaml` is linted; a missing `openshell` binary passes (`True, "skipped"`) | The WAN2 lockdown and Headscale policies are hot-loaded but never linted, and the lint gate fails open. |
+| U9 | Med | updater.py:117, :131 | `repo_url` of `--upload-pack=...` or `ext::...` reaches git unchecked | Option and transport injection. Validate the scheme/shape and pass `--` before the URL. |
+
+Also noted, no repro:
+- Nothing in the package calls `AtomicSelfUpdater`, and no `self-update` CLI command exists on this branch, yet `clawops-update.service` runs `clawops self-update`.
+- The plan says UPS on-battery defers updates; the updater has no UPS input at all (only WAN).
+- `clawops-update.service` runs `ExecStartPost=... try-restart clawops-collector` even when the update was rolled back or failed.
+- There is no signature or tag verification: whatever the branch head is gets deployed and then executed by `uv run`.
