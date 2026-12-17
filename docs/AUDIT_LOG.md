@@ -37,3 +37,21 @@ Repros in `tests/audit2_repro.py` (SHA-256 locked), all values fake. 25 of 25 ca
 | S8 | Low | scrubber.py:18-19 | `sensor temp [95]` and `[45]`, or `0x80070005` and `0x8007000e`, fold into one line | Dedup treats any `[NN]` as a PID and any hex as noise, hiding different faults. |
 
 Suggested fix direction (Chino's call): drop the trailing-period restriction (keep the digit/dot-in-address guard), match quoted/JSON keys and the whole credential after `Bearer`/`Basic`, add a token-format list shared with `tests/privacy_scan.py`, add IPv6/dotted-MAC rules, apply `unicodedata.normalize("NFKC")` and strip zero-width characters before injection matching, bound the `[^\n]*` scans (for example `[^\n]{0,200}`), and restrict PID folding to `name[pid]:`.
+
+## Audit 3: `openshell/*.yaml` and `openshell/Containerfile` (commit 52c15f7)
+
+Repros in `tests/audit3_repro.py` (SHA-256 locked): 10 cases RED. Static analysis only: `openshell` is not installed on the audit machine, so `openshell policy lint` was not run, and path matching uses an assumed glob model (`*` = one segment, `**` = any depth). Re-confirm each row with `openshell sandbox exec` on a live sandbox.
+
+| # | Sev | Location | Trigger | Violated invariant |
+|---|-----|----------|---------|--------------------|
+| P1 | Med | all three policies, `landlock.compatibility` | `best_effort` | On a kernel without (enough) Landlock, the sandbox starts with no filesystem confinement and no error. The plan's "Landlock: read-only system, no secrets" claim becomes conditional. Use the hard-requirement mode if OpenShell supports it. |
+| P2 | High | policy.yaml `discord_webhook`; same block in policy-wan2-lockdown.yaml | `POST discord.com/api/webhooks/<any id>/<any token>` allowed | Path `/api/webhooks/**` is not pinned to our webhook. python and curl are allowed binaries, so an injected agent can exfiltrate to an attacker's webhook on an allowed host. Pin the ID segment (template it from config). |
+| P3 | Med | policy.yaml / wan2 `proxmox_*` | `GET /api2/json/nodes/pve/qemu/100/agent/file-read` allowed | `nodes/**` includes guest-agent file reads and console sockets, beyond the node/ZFS/update status the comment promises. Allow only `status`, `disks/zfs`, `apt/update`, `syslog` (what `adapters/proxmox.py` calls). |
+| P4 | Low | policy.yaml / wan2 `idrac_readonly` | `GET /r730-1/redfish/v1/AccountService/Accounts` allowed | `/*/redfish/v1/**` exposes BMC usernames/roles and active sessions. Allow the discovery and telemetry subtrees only. |
+| P5 | Low | openshell/Containerfile:1 | `FROM python:3.12-slim` | Policy comments call the image "pinned"; the tag floats, and `pip install .` is unpinned. Pin by digest. `curl` is also installed and allowed in every endpoint; python covers the adapters, so consider dropping it. |
+
+Not testable offline, to verify live (no repros written):
+- **Path normalization:** `..`, `%2e%2e`, `//` and query strings against the `**` GET rules; confirm the proxy normalizes the same way as the backends.
+- **TLS:** whether L7 rules on `discord.com:443` need TLS termination configured to be enforced.
+- **Policy swaps:** `openshell policy set` replaces the whole policy. `policy-headscale.yaml` has no Discord rule (alerts go dark while it is active) and the WAN2 lockdown has no Headscale or VPS rules. Decide whether that is intended.
+- **Lint:** run `openshell policy lint openshell/*.yaml` (Chino's machine).
