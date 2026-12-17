@@ -32,7 +32,7 @@ def test_lock_ignores_crlf(tmp_path, monkeypatch):
 
 def test_privacy_scan_flags_and_allows(tmp_path):
     bad = tmp_path / "bad.txt"
-    bad.write_text("host 192.168.1.50\nmac aa:bb:cc:dd:ee:ff\nservice tag: ABC1234\nip 100.82.1.2\n"  # privacy-ok
+    bad.write_text("host 192.168.1.50\nmac aa:bb:cc:dd:ee:ff\nservice tag: ABC1234\nip 100.82.1.2\n")  # privacy-ok
     assert len(privacy_scan.scan_file(bad)) == 4
     ok = tmp_path / "ok.txt"
     ok.write_text("range 100.64.0.0/10\nfake 192.168.0.1 privacy-ok\nversion 1.2.3.4\n")
