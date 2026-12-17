@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import json
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
 from pathlib import Path
 
 import click
@@ -129,26 +127,6 @@ def tui(ctx: click.Context, once: bool, refresh: float, no_llm: bool) -> None:
     )
 
 
-class _DemoStore(StateStore):
-    """Own the temporary SQLite handle until the single-threaded demo ends."""
-
-    def __init__(self, data_dir: Path, resources: ExitStack) -> None:
-        self._resources = resources
-        self._handle: sqlite3.Connection | None = None
-        super().__init__(data_dir=data_dir)
-
-    def _connect(self):
-        # SQLite's context manager ends each transaction but leaves the file open.
-        # If the core starts returning a closing context manager, let it own the handle.
-        if self._handle is None:
-            conn = super()._connect()
-            if not isinstance(conn, sqlite3.Connection):
-                return conn
-            self._resources.callback(conn.close)
-            self._handle = conn
-        return self._handle
-
-
 def _demo_id(n: int) -> str:
     return f"node-{n:02}" + {1: "-R730", 4: "-R710"}.get(n, "")
 
@@ -197,10 +175,9 @@ def _simulate_card(config: ClawOpsConfig, store: StateStore, fleet: Fleet, line:
 
 
 def _chat_session(
-    config: ClawOpsConfig, request: str, as_json: bool, card: bool, *, demo_store: StateStore | None = None,
+    config: ClawOpsConfig, request: str, as_json: bool, card: bool, *, demo: bool = False,
 ) -> None:
-    demo = demo_store is not None
-    store = demo_store if demo_store is not None else _build_store(config)
+    store = _build_store(config)
     backup = battery = disk = missing = False
     if demo:
         store.record_action("operator", "gate", "dangerous", {"stage": "fail_closed"})
@@ -304,14 +281,12 @@ def chat(ctx: click.Context, words: tuple[str, ...], demo: bool, as_json: bool, 
     if as_json and card:
         raise click.UsageError("Choose one output format.")
     if demo:
-        # Close the database before Windows tries to remove the temporary directory.
-        with tempfile.TemporaryDirectory() as scratch, ExitStack() as resources:
+        with tempfile.TemporaryDirectory() as scratch:
             config = ClawOpsConfig(
                 mode="mock", workstation={"enabled": False}, storage={"data_dir": Path(scratch)},
                 gating={"allowlisted_mutable_targets": [_demo_id(n) for n in range(1, 9) if n not in (4, 7)]},
             )
-            store = _DemoStore(config.storage.data_dir, resources)
-            _chat_session(config, request, as_json, card, demo_store=store)
+            _chat_session(config, request, as_json, card, demo=True)
     else:
         _chat_session(load_config(ctx.obj["config_path"]), request, as_json, card)
 
