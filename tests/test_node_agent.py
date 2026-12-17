@@ -116,15 +116,37 @@ def test_package_installer_runner_installs_verifies_and_rolls_back_on_failure() 
     assert "jq" not in installed
     assert rb["timeline"] == ["PREFLIGHT", "RECORD_STATE", "APPLY", "VERIFY", "ROLLBACK"]
 
-    # 4. API endpoint enforces local allowlisted_packages & rejects shell-injection names
+    # 4. API endpoint enforces auth, local allowlisted_packages & rejects shell-injection names
     app = create_node_agent_app(
-        NodeAgentPolicy(allowlisted_packages={"htop", "jq"}),
+        NodeAgentPolicy(
+            allowlisted_packages={"htop", "jq"},
+            bearer_token="test-pkg-token",  # privacy-ok
+        ),
         package_runner=runner,
     )
+    pkg_headers = {"Authorization": "Bearer test-pkg-token"}  # privacy-ok
     with TestClient(app) as client:
-        assert client.post("/v1/maintenance/install", json={"package": "jq", "dry_run": True}).status_code == 200
-        assert client.post("/v1/maintenance/install", json={"package": "nmap"}).status_code == 403
-        assert client.post("/v1/maintenance/install", json={"package": "jq;rm -rf /"}).status_code == 400
+        assert client.post("/v1/maintenance/install", json={"package": "jq", "dry_run": True}).status_code == 401
+        assert (
+            client.post(
+                "/v1/maintenance/install",
+                json={"package": "jq", "dry_run": True},
+                headers=pkg_headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post("/v1/maintenance/install", json={"package": "nmap"}, headers=pkg_headers).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/v1/maintenance/install",
+                json={"package": "jq;rm -rf /"},
+                headers=pkg_headers,
+            ).status_code
+            == 400
+        )
 
     assert is_lan_or_tailnet_bind_address("192.168.1.50") is True  # privacy-ok
     assert is_lan_or_tailnet_bind_address("0.0.0.0") is False

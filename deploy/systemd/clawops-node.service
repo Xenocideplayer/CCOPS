@@ -5,8 +5,8 @@ Wants=network-online.target tailscaled.service
 
 [Service]
 Type=simple
-# Set CLAWOPS_NODE_BIND to your node's Headscale 100.64.x.x IP in /etc/clawops-node.env
-EnvironmentFile=-/etc/clawops-node.env
+# Required environment file holding CLAWOPS_NODE_BIND (100.64.x.x) and CLAWOPS_NODE_TOKEN (chmod 600)
+EnvironmentFile=/etc/clawops-node.env
 ExecStart=/usr/local/bin/clawops-node
 Restart=on-failure
 RestartSec=5
@@ -14,8 +14,15 @@ MemoryMax=96M
 CPUQuota=15%
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
 
 [Install]
 WantedBy=multi-user.target

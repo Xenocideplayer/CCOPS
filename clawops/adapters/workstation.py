@@ -41,7 +41,7 @@ def _parse_sensors_max_temp(raw_json: str) -> float | None:
                 continue
             for key, value in feature.items():
                 if key.endswith("_input") and "temp" in key and isinstance(value, (int, float)):
-                    if -20.0 < float(value) < 150.0:
+                    if float(value) > -50.0:
                         temps.append(float(value))
     return round(max(temps), 1) if temps else None
 
@@ -52,7 +52,6 @@ def _parse_failed_units(output: str) -> list[str]:
         parts = line.split()
         if not parts:
             continue
-        # systemctl --plain --no-legend outputs: UNIT LOAD ACTIVE SUB DESCRIPTION
         if len(parts) >= 4 and parts[3] == "failed":
             units.append(parts[0])
     return units
@@ -76,20 +75,21 @@ class WorkstationAdapter:
         usage = shutil.disk_usage("/")
         disk_pct = round((usage.used / usage.total) * 100.0, 1) if usage.total else 0.0
 
-        _, sensors_out = _run_readonly(["sensors", "-j"])
-        max_temp = _parse_sensors_max_temp(sensors_out)
+        rc_sensors, sensors_out = _run_readonly(["sensors", "-j"])
+        max_temp = _parse_sensors_max_temp(sensors_out) if rc_sensors == 0 else None
 
-        _, sys_failed_out = _run_readonly(
+        rc_sys, sys_failed_out = _run_readonly(
             ["systemctl", "--failed", "--plain", "--no-legend"]
         )
-        _, usr_failed_out = _run_readonly(
+        rc_usr, usr_failed_out = _run_readonly(
             ["systemctl", "--user", "--failed", "--plain", "--no-legend"]
         )
-        failed_units = _parse_failed_units(sys_failed_out) + [
-            f"user:{u}" for u in _parse_failed_units(usr_failed_out)
-        ]
+        failed_units = (
+            (_parse_failed_units(sys_failed_out) if rc_sys == 0 else [])
+            + ([f"user:{u}" for u in _parse_failed_units(usr_failed_out)] if rc_usr == 0 else [])
+        )
 
-        _, journal_out = _run_readonly(
+        rc_journal, journal_out = _run_readonly(
             [
                 "journalctl",
                 "--since",
@@ -103,18 +103,28 @@ class WorkstationAdapter:
                 "short-iso",
             ]
         )
-        logs = [
-            line
-            for line in journal_out.splitlines()
-            if line.strip() and not line.startswith("-- ")
-        ]
+        logs = (
+            [
+                line
+                for line in journal_out.splitlines()
+                if line.strip() and not line.startswith("-- ")
+            ]
+            if rc_journal == 0
+            else []
+        )
 
         status = HealthStatus.HEALTHY
         reasons: list[str] = []
+
+        # Audit #6 D10: if all host probes failed (non-zero exit), do NOT report HEALTHY
+        if rc_sys != 0 and rc_usr != 0 and rc_journal != 0 and rc_sensors != 0:
+            status = HealthStatus.UNKNOWN
+            reasons.append("workstation probes unavailable (systemctl/journalctl/sensors failed)")
+
         if disk_pct >= self.target.disk_crit_pct:
             status = HealthStatus.CRITICAL
             reasons.append(f"root disk {disk_pct}% >= {self.target.disk_crit_pct}%")
-        elif disk_pct >= self.target.disk_warn_pct:
+        elif disk_pct >= self.target.disk_warn_pct and status == HealthStatus.HEALTHY:
             status = HealthStatus.DEGRADED
             reasons.append(f"root disk {disk_pct}% >= {self.target.disk_warn_pct}%")
 

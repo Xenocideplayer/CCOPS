@@ -107,11 +107,14 @@ def build_openshell_policy(config: ClawOpsConfig, *, lockdown: bool = False) -> 
     """Build a version: 1 OpenShell policy dictionary from ClawOpsConfig."""
     net: dict[str, Any] = {}
 
-    # 1. Proxmox VE targets (strictly GET-only node/ZFS/update telemetry + optional canary)
+    # 1. Proxmox VE targets (strictly GET-only node/ZFS/update/syslog telemetry + optional canary)
     for idx, pve in enumerate(config.proxmox_targets):
         host, port, ips = _parse_endpoint(pve.url)
         rules: list[dict[str, Any]] = [
-            {"allow": {"method": "GET", "path": "/api2/json/nodes/**"}},
+            {"allow": {"method": "GET", "path": "/api2/json/nodes/*/status"}},
+            {"allow": {"method": "GET", "path": "/api2/json/nodes/*/disks/zfs"}},
+            {"allow": {"method": "GET", "path": "/api2/json/nodes/*/apt/update"}},
+            {"allow": {"method": "GET", "path": "/api2/json/nodes/*/syslog"}},
         ]
         if pve.canary_service_url:
             rules.append({"allow": {"method": "GET", "path": "/canary/**"}})
@@ -126,14 +129,26 @@ def build_openshell_policy(config: ClawOpsConfig, *, lockdown: bool = False) -> 
             "binaries": list(_DEFAULT_BINARIES),
         }
 
-    # 2. Dell iDRAC / Multi-vendor Redfish targets — STRICTLY GET-ONLY (zero Reset POST!)
+    # 2. Dell iDRAC / Multi-vendor Redfish targets — STRICTLY GET-ONLY telemetry (zero Reset/Accounts!)
     for idx, bmc in enumerate(config.idrac_targets):
         if bmc.transport != "redfish" or not bmc.url:
             continue
         host, port, ips = _parse_endpoint(bmc.url)
         rules = [
-            {"allow": {"method": "GET", "path": "/redfish/v1/**"}},
-            {"allow": {"method": "GET", "path": "/*/redfish/v1/**"}},
+            {"allow": {"method": "GET", "path": "/redfish/v1"}},
+            {"allow": {"method": "GET", "path": "/redfish/v1/Chassis"}},
+            {"allow": {"method": "GET", "path": "/redfish/v1/Chassis/**"}},
+            {"allow": {"method": "GET", "path": "/redfish/v1/Systems"}},
+            {"allow": {"method": "GET", "path": "/redfish/v1/Systems/**"}},
+            {"allow": {"method": "GET", "path": "/redfish/v1/Managers"}},
+            {"allow": {"method": "GET", "path": "/redfish/v1/Managers/*/LogServices/Sel/Entries"}},
+            {"allow": {"method": "GET", "path": "/*/redfish/v1"}},
+            {"allow": {"method": "GET", "path": "/*/redfish/v1/Chassis"}},
+            {"allow": {"method": "GET", "path": "/*/redfish/v1/Chassis/**"}},
+            {"allow": {"method": "GET", "path": "/*/redfish/v1/Systems"}},
+            {"allow": {"method": "GET", "path": "/*/redfish/v1/Systems/**"}},
+            {"allow": {"method": "GET", "path": "/*/redfish/v1/Managers"}},
+            {"allow": {"method": "GET", "path": "/*/redfish/v1/Managers/*/LogServices/Sel/Entries"}},
         ]
         key = f"bmc_{idx}_{_slug(bmc.name)}"
         net[key] = {
@@ -224,7 +239,7 @@ def build_openshell_policy(config: ClawOpsConfig, *, lockdown: bool = False) -> 
             "read_only": list(_READONLY_FS),
             "read_write": ["/sandbox", "/tmp", "/var/tmp"],
         },
-        "landlock": {"compatibility": "best_effort"},
+        "landlock": {"compatibility": "hard_requirement"},
         "network_policies": net,
     }
 

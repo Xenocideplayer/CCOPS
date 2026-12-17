@@ -31,6 +31,11 @@ def main() -> int:
         default=ROOT / "openshell",
         help="Output directory for gitignored policy.local*.yaml files",
     )
+    parser.add_argument(
+        "--skip-lint",
+        action="store_true",
+        help="Explicitly skip openshell policy lint (otherwise fail closed when CLI is missing)",
+    )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -43,6 +48,10 @@ def main() -> int:
     lockdown_path.write_text(render_policy_yaml(cfg, lockdown=True), encoding="utf-8")
     print(f"Wrote {normal_path}")
     print(f"Wrote {lockdown_path}")
+
+    if args.skip_lint:
+        print("[WARN] --skip-lint specified; skipping openshell policy lint")
+        return 0
 
     openshell_bin = shutil.which("openshell")
     if openshell_bin:
@@ -58,7 +67,11 @@ def main() -> int:
                 return 1
             print(f"[PASS] {(proc.stdout or '').strip().splitlines()[0]}")
     else:
-        print("[WARN] openshell binary not on PATH; skipped policy lint")
+        print(
+            "[FAIL] openshell binary not on PATH (fail-closed); install openshell or pass --skip-lint",
+            file=sys.stderr,
+        )
+        return 1
 
     return 0
 
