@@ -58,9 +58,10 @@ Reviewers verify the 5 invariants automation alone cannot judge:
 
 ---
 
-## 4. Branching, Merge & Freeze Rules
+## 4. Branching, PR-Only & Freeze Rules
 
+- **PR-Only / No Self-Merge:** Always push to a feature branch and open a Pull Request—**never push directly to `main` and never merge your own PR**. Every PR stays open until reviewed and merged by a teammate (and required `CODEOWNERS`).
 - **Branch Naming:** `feat/p1-*` (Security Core), `audit/*` or `feat/p2-*` (Audit/Sim/R710), `feat/p3-*` (UX/TUI/Discord/Docs), `fix/*` (Audit/Bug Fixes).
-- **Merge Method:** **Squash-and-merge** into `main` for a clean, readable history. Never force-push `main`.
+- **Merge Method:** Reviewers **squash-and-merge** approved PRs into `main` for a clean, readable history. Never force-push `main`.
 - **Feature Freeze — Day 5 (Monday, Dec 21):** After Dec 21, only audit/bug fixes, privacy scrubs, docs, and demo recording polish merge into `main`.
 - **Submission Target — Day 7 (Wednesday, Dec 23):** Publish DEV post + OpenShell feedback survey with a full 24-hour buffer ahead of **Dec 24, 09:59 EET**.
