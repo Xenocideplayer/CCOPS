@@ -35,12 +35,16 @@ _IPV6_PRIV_RE = re.compile(
 _MAC_COLON_DASH_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b")
 _MAC_CISCO_DOT_RE = re.compile(r"\b(?:[0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}\b")
 
-# PEM private key blocks (Audit #9 S10)
-_PEM_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----"
+# PEM private key markers — scanned linearly in _redact_pem_private_keys (Audit #9 S10 & Audit #10 S12)
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----")
+_PEM_B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=\s-]{16,}$")
+_PEM_MAX_BLOCK_LEN = 16384
+
+# URL embedded credentials, e.g. https://user:pass@host or https://token@host (Audit #9 S9)
+_URL_USERINFO_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)(?:([^\s/@:]+):([^\s/@]+)|([^\s/@:]+))@"
 )
-# URL embedded credentials, e.g. https://user:pass@host/path (Audit #9 S9)
-_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)([^\s/@:]+):([^\s/@]+)@")
 # AWS access key IDs (Audit #9 S11)
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")
 
@@ -48,12 +52,12 @@ _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic|token|digest|pveapitoken)\s+)([^\s,;\"']+)"
 )
-# Quoted/JSON key-value secrets (e.g. {"password": "secret"}, token="secret", api_key: "secret")
+# Quoted/JSON key-value secrets (e.g. {"password": "secret"}, token="secret", aws_secret_access_key="...")
 _QUOTED_SECRET_KV_RE = re.compile(
-    r"""(?i)(["']?(?:token|api[_-]?key|password|passwd|secret)["']?\s*[:=]\s*["'])([^"']{4,})(["'])"""
+    r"""(?i)(["']?(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|token|api[_-]?key|password|passwd|secret)["']?\s*[:=]\s*["'])([^"']{4,})(["'])"""
 )
 _BARE_SECRET_KV_RE = re.compile(
-    r"(?i)\b(token|api[_-]?key|password|passwd|secret|bearer)"
+    r"(?i)\b(aws[_-]?secret(?:[_-]?access)?[_-]?key|token|api[_-]?key|password|passwd|secret|bearer)"
     r"(\s*[:=]\s*|\s+)([^\s,;\"']{6,})"
 )
 # Standalone token formats (GitHub PATs, OpenAI-style sk-, Discord bot tokens)
@@ -141,6 +145,60 @@ class ScrubResult:
         return "\n".join(out)
 
 
+def _redact_pem_private_keys(text: str) -> tuple[str, int]:
+    """Linear-time O(n) PEM private key redactor (Audit #9 S10 & Audit #10 S12)."""
+    if "PRIVATE KEY-----" not in text:
+        return text, 0
+
+    out: list[str] = []
+    pos = 0
+    count = 0
+    length = len(text)
+    next_end = _PEM_END_RE.search(text, 0)
+
+    while pos < length:
+        m_begin = _PEM_BEGIN_RE.search(text, pos)
+        if not m_begin:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m_begin.start()])
+        body_start = m_begin.end()
+
+        while next_end is not None and next_end.start() < body_start:
+            next_end = _PEM_END_RE.search(text, next_end.end())
+
+        out.append("[REDACTED_PEM_KEY]")
+        count += 1
+        if next_end is not None and (next_end.start() - body_start) <= _PEM_MAX_BLOCK_LEN:
+            pos = next_end.end()
+            continue
+
+        # Truncated PEM (no END within cap): consume following base64-like body lines linearly
+        scan = body_start
+        while scan < length:
+            nl = text.find("\n", scan)
+            line_end = length if nl == -1 else nl + 1
+            line = text[scan:line_end]
+            if _PEM_BEGIN_RE.match(line):
+                break
+            stripped = line.strip()
+            if not stripped or _PEM_B64_LINE_RE.match(stripped):
+                scan = line_end
+            else:
+                break
+        pos = scan
+
+    return "".join(out), count
+
+
+def _url_userinfo_repl(match: re.Match[str]) -> str:
+    scheme = match.group(1)
+    user = match.group(2)
+    if user is not None:
+        return f"{scheme}{user}:[REDACTED_SECRET]@"
+    return f"{scheme}[REDACTED_SECRET]@"
+
+
 def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, int]:
     """Redact private/tailnet/IPv6 IPs, MACs, Service Tags, tokens/secrets, and custom literals."""
     cfg = config or RedactionConfig()
@@ -150,10 +208,10 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
     count = 0
     cleaned = text
 
-    # 1. PEM private keys, URL credentials, Authorization headers, standalone tokens & AWS keys first
-    cleaned, n = _PEM_PRIVATE_KEY_RE.subn("[REDACTED_PEM_KEY]", cleaned)
+    # 1. PEM private keys (O(n)), URL credentials, Authorization headers, standalone tokens & AWS keys first
+    cleaned, n = _redact_pem_private_keys(cleaned)
     count += n
-    cleaned, n = _URL_USERINFO_RE.subn(r"\1\2:[REDACTED_SECRET]@", cleaned)
+    cleaned, n = _URL_USERINFO_RE.subn(_url_userinfo_repl, cleaned)
     count += n
     cleaned, n = _AUTH_HEADER_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
     count += n
