@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
+import re
+import shutil
+import subprocess
 from dataclasses import dataclass, field
+from typing import Callable
 
 import httpx
 
@@ -12,12 +17,16 @@ from clawops.adapters.base import HealthStatus, TargetHealth
 from clawops.adapters.headscale import HeadscaleAdapter
 from clawops.adapters.idrac import IdracAdapter
 from clawops.adapters.proxmox import ProxmoxAdapter
-from clawops.adapters.unifi import UnifiAdapter
+from clawops.adapters.storage_power import StorageAdapter, UpsAdapter
+from clawops.adapters.unifi import UnifiAdapter, WanState
 from clawops.adapters.workstation import WorkstationAdapter
 from clawops.config import ClawOpsConfig
 from clawops.scrubber import redact_text, scrub_logs
 from clawops.store import StateStore
 from clawops.triage.worker import Tier1TriageWorker, TriageBrief
+
+logger = logging.getLogger("clawops.collector")
+_SANDBOX_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 
 @dataclass(slots=True)
@@ -29,6 +38,8 @@ class PollCycleReport:
     llm_calls_made: int = 0
     injections_detected: int = 0
     triage_briefs: dict[str, TriageBrief] = field(default_factory=dict)
+    lockdown_triggered: bool = False
+    lockdown_reasons: list[str] = field(default_factory=list)
 
 
 class CollectorEngine:
@@ -39,18 +50,60 @@ class CollectorEngine:
         config: ClawOpsConfig,
         store: StateStore,
         triage_worker: Tier1TriageWorker | None = None,
+        lockdown_fn: Callable[[str], bool] | None = None,
     ) -> None:
         self.config = config
         self.store = store
         self.triage_worker = triage_worker or Tier1TriageWorker(config.ollama)
+        self._lockdown_fn = lockdown_fn or self._default_openshell_lockdown
+        self._lockdown_active = False
+
+    def _default_openshell_lockdown(self, reason: str) -> bool:
+        """Hot-reload OpenShell sandbox to WAN2/UPS lockdown policy when configured (P1-1)."""
+        sandbox = (self.config.ups.lockdown_sandbox or "").strip()
+        if not sandbox or not _SANDBOX_NAME_RE.match(sandbox):
+            return False
+        policy_path = self.config.ups.lockdown_policy_path
+        openshell_bin = shutil.which("openshell")
+        if not openshell_bin or not policy_path.exists():
+            logger.warning("lockdown requested (%s) but openshell CLI or policy %s missing", reason, policy_path)
+            return False
+        try:
+            proc = subprocess.run(
+                [openshell_bin, "policy", "set", "--policy", str(policy_path), "--wait", sandbox],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0:
+                logger.warning("OpenShell sandbox '%s' hot-reloaded to lockdown policy (%s)", sandbox, reason)
+                return True
+            logger.error("OpenShell lockdown failed (rc=%s): %s", proc.returncode, proc.stderr.strip()[:200])
+            return False
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            logger.error("OpenShell lockdown error: %s", exc)
+            return False
 
     def _build_adapters(
         self,
     ) -> list[
-        ProxmoxAdapter | IdracAdapter | UnifiAdapter | HeadscaleAdapter | WorkstationAdapter
+        ProxmoxAdapter
+        | IdracAdapter
+        | UnifiAdapter
+        | HeadscaleAdapter
+        | WorkstationAdapter
+        | UpsAdapter
+        | StorageAdapter
     ]:
         adapters: list[
-            ProxmoxAdapter | IdracAdapter | UnifiAdapter | HeadscaleAdapter | WorkstationAdapter
+            ProxmoxAdapter
+            | IdracAdapter
+            | UnifiAdapter
+            | HeadscaleAdapter
+            | WorkstationAdapter
+            | UpsAdapter
+            | StorageAdapter
         ] = []
         for pve in self.config.proxmox_targets:
             adapters.append(ProxmoxAdapter(pve, self.config))
@@ -62,6 +115,10 @@ class CollectorEngine:
             adapters.append(HeadscaleAdapter(self.config.headscale))
         if self.config.workstation.enabled:
             adapters.append(WorkstationAdapter(self.config.workstation))
+        if self.config.ups.enabled:
+            adapters.append(UpsAdapter(self.config.ups))
+        if self.config.storage_probe.enabled:
+            adapters.append(StorageAdapter(self.config.storage_probe))
         return adapters
 
     def _notify_discord_if_configured(self, target_id: str, brief: TriageBrief) -> None:
@@ -107,6 +164,20 @@ class CollectorEngine:
             )
             report.snapshots.append(health)
 
+            # P1-1: Track UPS on-battery / WAN2 failover triggers for OpenShell policy lockdown
+            if (
+                health.source == "ups"
+                and bool(health.metrics.get("on_battery"))
+                and self.config.gating.defer_updates_on_ups_battery
+            ):
+                report.lockdown_reasons.append(f"ups:{health.target_id}:on_battery")
+            elif (
+                health.source == "unifi"
+                and health.metrics.get("wan_state") == WanState.BACKUP_FAILOVER.value
+                and self.config.gating.defer_updates_on_backup_wan
+            ):
+                report.lockdown_reasons.append(f"unifi:{health.target_id}:backup_failover")
+
             # ZERO-LLM IDLE PATH: skip Tier-1 completely when target is healthy and clean
             if health.status == HealthStatus.HEALTHY and not scrubbed.injection_detected:
                 continue
@@ -134,6 +205,14 @@ class CollectorEngine:
                 report.injections_detected += 1
             report.triage_briefs[health.target_id] = brief
             self._notify_discord_if_configured(health.target_id, brief)
+
+        if report.lockdown_reasons:
+            if not self._lockdown_active:
+                reason_str = ", ".join(report.lockdown_reasons)
+                self._lockdown_active = self._lockdown_fn(reason_str)
+            report.lockdown_triggered = True
+        else:
+            self._lockdown_active = False
 
         report.llm_calls_made = self.triage_worker.llm_call_count - before_calls
         return report

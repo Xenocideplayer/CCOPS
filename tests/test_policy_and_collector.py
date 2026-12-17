@@ -92,3 +92,43 @@ def test_collector_makes_zero_llm_calls_when_healthy(tmp_path: Path, monkeypatch
     assert len(report.snapshots) == 2
     assert report.incidents_created == 0
     assert report.llm_calls_made == 0
+    assert report.lockdown_triggered is False
+
+
+def test_collector_triggers_openshell_lockdown_on_ups_battery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = default_mock_config(data_dir=tmp_path / "state")
+    store = StateStore(cfg.storage.data_dir)
+    worker = Tier1TriageWorker(cfg.ollama)
+    lockdowns: list[str] = []
+    engine = CollectorEngine(
+        cfg,
+        store,
+        triage_worker=worker,
+        lockdown_fn=lambda reason: (lockdowns.append(reason) or True),
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "_build_adapters",
+        lambda: [
+            _StaticAdapter(
+                TargetHealth(
+                    target_id="rack-ups",
+                    source="ups",
+                    status=HealthStatus.DEGRADED,
+                    summary="UPS ON BATTERY",
+                    metrics={"on_battery": True},
+                )
+            )
+        ],
+    )
+    first = engine.poll_once(enable_llm_triage=False)
+    assert first.lockdown_triggered is True
+    assert lockdowns == ["ups:rack-ups:on_battery"]
+
+    # Second consecutive cycle while still on battery does not spam policy reloads
+    second = engine.poll_once(enable_llm_triage=False)
+    assert second.lockdown_triggered is True
+    assert len(lockdowns) == 1

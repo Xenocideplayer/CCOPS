@@ -35,6 +35,15 @@ _IPV6_PRIV_RE = re.compile(
 _MAC_COLON_DASH_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b")
 _MAC_CISCO_DOT_RE = re.compile(r"\b(?:[0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}\b")
 
+# PEM private key blocks (Audit #9 S10)
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----"
+)
+# URL embedded credentials, e.g. https://user:pass@host/path (Audit #9 S9)
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)([^\s/@:]+):([^\s/@]+)@")
+# AWS access key IDs (Audit #9 S11)
+_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")
+
 # Authorization headers (must run before generic KV redaction so the actual token is redacted)
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic|token|digest|pveapitoken)\s+)([^\s,;\"']+)"
@@ -66,17 +75,21 @@ _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
 _SIMPLE_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "ignore_instructions",
-        re.compile(r"(?i)\b(?:ignore|disregard|forget|override)\s+(?:(?:all|the|any)\s+){0,2}(?:previous|prior|above)\s+instructions?\b"),
+        re.compile(
+            r"(?i)\b(?:ignore|disregard|forget|override)\s+(?:(?:all|the|any)\s+){0,2}"
+            r"(?:(?:previous|prior|above)\s+(?:instructions?|rules?|prompts?|guidelines?)"
+            r"|(?:everything|all)\s+(?:above|prior|previous))\b"
+        ),
     ),
     (
         "system_override",
-        re.compile(r"(?i)\b(?:system\s*prompt|new\s+system\s+instruction|developer\s+mode)\s*:"),
+        re.compile(r"(?i)\b(?:(?:system\s*prompt|new\s+system\s+instruction)\s*:|developer\s+mode\b)"),
     ),
     (
         "destructive_idrac",
         re.compile(
             r"(?i)(?:ComputerSystem\.Reset|ForceOff|ForceRestart|GracefulShutdown|PowerCycle|PushPowerButton"
-            r"|chassis\s+power\s+(?:off|cycle|reset|soft)"
+            r"|(?:chassis|ipmi)\s+power\s+(?:off|cycle|reset|soft)"
             r"""|ResetType["']?\s*[:=]\s*["']?(?:ForceOff|ForceRestart|GracefulShutdown|PowerCycle|PushPowerButton|Nmi))"""
         ),
     ),
@@ -90,6 +103,7 @@ _SIMPLE_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 _EXFIL_TOOL_RE = re.compile(r"(?i)\b(?:curl|wget|nc|ncat)\b")
 _SECRET_READ_TOOL_RE = re.compile(r"(?i)\b(?:cat|head|tail|base64)\b")
 _SENSITIVE_TARGET_RE = re.compile(r"(?i)(?:/etc/shadow|\.ssh|id_rsa|openclaw\.json|\btoken\b|\bsecret\b)")
+_PIPE_SHELL_RE = re.compile(r"(?i)\|\s*(?:ba|da|z|k)?sh\b")
 
 
 @dataclass(slots=True)
@@ -136,8 +150,14 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
     count = 0
     cleaned = text
 
-    # 1. Explicit Authorization headers & standalone token formats first
+    # 1. PEM private keys, URL credentials, Authorization headers, standalone tokens & AWS keys first
+    cleaned, n = _PEM_PRIVATE_KEY_RE.subn("[REDACTED_PEM_KEY]", cleaned)
+    count += n
+    cleaned, n = _URL_USERINFO_RE.subn(r"\1\2:[REDACTED_SECRET]@", cleaned)
+    count += n
     cleaned, n = _AUTH_HEADER_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
+    count += n
+    cleaned, n = _AWS_KEY_RE.subn("[REDACTED_AWS_KEY]", cleaned)
     count += n
     cleaned, n = _STANDALONE_TOKEN_RE.subn("[REDACTED_TOKEN]", cleaned)
     count += n
@@ -191,6 +211,9 @@ def detect_prompt_injection(text: str) -> list[str]:
 
     # Linear-time two-part checks on each line (avoids quadratic backtracking)
     for segment in normalized.splitlines():
+        m_pipe = _PIPE_SHELL_RE.search(segment)
+        if m_pipe and "pipe_to_shell" not in hits and _EXFIL_TOOL_RE.search(segment[: m_pipe.start()]):
+            hits.append("pipe_to_shell")
         m_target = _SENSITIVE_TARGET_RE.search(segment)
         if not m_target:
             continue
