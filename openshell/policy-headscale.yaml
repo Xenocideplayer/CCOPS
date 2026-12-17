@@ -27,7 +27,7 @@ filesystem_policy:
     - /var/tmp
 
 landlock:
-  compatibility: best_effort
+  compatibility: hard_requirement
 
 network_policies:
   # 1. Headscale Control Plane — STRICTLY READ-ONLY (node & key-expiry discovery only)

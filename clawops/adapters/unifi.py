@@ -1,4 +1,4 @@
-"""Read-only UniFi Controller Dual-WAN telemetry adapter."""
+"""Read-only UniFi Controller Dual-WAN telemetry adapter (fail-closed on missing WAN data)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ class WanState(str, Enum):
 
 
 class UnifiAdapter:
-    """Reads UniFi site health and Dual-WAN status (strictly read-only)."""
+    """Reads UniFi site health and Dual-WAN status (strictly read-only, fail-closed)."""
 
     def __init__(
         self,
@@ -50,53 +50,84 @@ class UnifiAdapter:
         )
 
     def poll(self) -> TargetHealth:
-        """Poll UniFi Dual-WAN health, latency, packet loss, and device alarms."""
+        """Poll UniFi Dual-WAN health; missing WAN data or traffic on WAN2 is never PRIMARY_HEALTHY."""
         client, owns_client = self._get_client()
         try:
             resp = client.get(f"/proxy/network/api/s/{self.target.site}/stat/health")
             resp.raise_for_status()
-            subsystems: list[dict[str, Any]] = resp.json().get("data", [])
+            body = resp.json()
+            subsystems = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(subsystems, list):
+                return TargetHealth(
+                    target_id=self.target.name,
+                    source="unifi",
+                    status=HealthStatus.UNKNOWN,
+                    summary="unifi stat/health returned invalid data",
+                    metrics={"wan_state": WanState.UNKNOWN.value},
+                )
 
             wan_entry = next(
-                (item for item in subsystems if item.get("subsystem") == "wan"), {}
+                (item for item in subsystems if isinstance(item, dict) and item.get("subsystem") == "wan"),
+                None,
             )
-            active_wan = str(wan_entry.get("active_wan", self.target.wan1_name))
-            wan1_up = bool(wan_entry.get("wan1_up", True))
-            wan2_up = bool(wan_entry.get("wan2_up", True))
-            latency_ms = float(wan_entry.get("latency_ms", 0.0))
-            packet_loss = float(wan_entry.get("packet_loss_pct", 0.0))
-            isp_name = str(wan_entry.get("isp_name", "primary-isp"))
+            # Audit #6 D6: missing WAN subsystem must fail closed as UNKNOWN
+            if wan_entry is None:
+                return TargetHealth(
+                    target_id=self.target.name,
+                    source="unifi",
+                    status=HealthStatus.UNKNOWN,
+                    summary="unifi response missing 'wan' subsystem — updates deferred",
+                    metrics={"wan_state": WanState.UNKNOWN.value},
+                )
 
+            active_wan_raw = wan_entry.get("active_wan")
+            wan1_up_raw = wan_entry.get("wan1_up")
+            wan2_up_raw = wan_entry.get("wan2_up")
+            unifi_status = str(wan_entry.get("status", "")).lower()
+
+            # Support both explicit Dual-WAN fields and real UniFi `status` ("ok") field
+            if wan1_up_raw is None and active_wan_raw is None and not unifi_status:
+                return TargetHealth(
+                    target_id=self.target.name,
+                    source="unifi",
+                    status=HealthStatus.UNKNOWN,
+                    summary="unifi wan subsystem missing link status fields",
+                    metrics={"wan_state": WanState.UNKNOWN.value},
+                )
+
+            active_wan = str(active_wan_raw or self.target.wan1_name)
+            wan1_up = bool(wan1_up_raw) if wan1_up_raw is not None else (unifi_status == "ok")
+            wan2_up = bool(wan2_up_raw) if wan2_up_raw is not None else False
+            latency_ms = float(wan_entry.get("latency_ms", 0.0) or 0.0)
+            packet_loss = float(wan_entry.get("packet_loss_pct", 0.0) or 0.0)
+            isp_name = str(wan_entry.get("isp_name", "primary-isp"))
             logs: list[str] = [str(line) for line in wan_entry.get("recent_logs", [])]
 
-            if not wan1_up and wan2_up:
-                wan_state = WanState.BACKUP_FAILOVER
-                status = HealthStatus.DEGRADED
-                summary = (
-                    f"FAILOVER active on {self.target.wan2_name} ({isp_name}) "
-                    f"latency={latency_ms:.1f}ms loss={packet_loss:.1f}% — updates deferred"
-                )
-            elif not wan1_up and not wan2_up:
+            # Audit #6 D6b: traffic on WAN2 (even if wan1_up is True) is BACKUP_FAILOVER, not PRIMARY_HEALTHY
+            on_backup_wan = active_wan.upper() != self.target.wan1_name.upper()
+
+            if not wan1_up and not wan2_up:
                 wan_state = WanState.DEGRADED
                 status = HealthStatus.CRITICAL
                 summary = "BOTH WAN uplinks down"
+            elif (not wan1_up and wan2_up) or on_backup_wan:
+                wan_state = WanState.BACKUP_FAILOVER
+                status = HealthStatus.DEGRADED
+                summary = (
+                    f"FAILOVER active on {active_wan} ({isp_name}) "
+                    f"latency={latency_ms:.1f}ms loss={packet_loss:.1f}% — updates deferred"
+                )
             elif (
                 latency_ms > self.target.max_latency_ms
                 or packet_loss > self.target.max_packet_loss_pct
             ):
                 wan_state = WanState.DEGRADED
                 status = HealthStatus.DEGRADED
-                summary = (
-                    f"{active_wan} degraded: latency={latency_ms:.1f}ms "
-                    f"loss={packet_loss:.1f}%"
-                )
+                summary = f"{active_wan} degraded: latency={latency_ms:.1f}ms loss={packet_loss:.1f}%"
             else:
                 wan_state = WanState.PRIMARY_HEALTHY
                 status = HealthStatus.HEALTHY
-                summary = (
-                    f"{active_wan} healthy ({isp_name}) "
-                    f"latency={latency_ms:.1f}ms loss={packet_loss:.1f}%"
-                )
+                summary = f"{active_wan} healthy ({isp_name}) latency={latency_ms:.1f}ms loss={packet_loss:.1f}%"
 
             return TargetHealth(
                 target_id=self.target.name,

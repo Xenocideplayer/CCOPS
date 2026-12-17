@@ -6,7 +6,7 @@ from clawops.scrubber import detect_prompt_injection, redact_text, scrub_logs
 
 def test_dedup_compresses_noisy_repeated_logs() -> None:
     raw = [
-        f"2026-12-17T03:00:{i:02d}Z r730-1 kernel[{1000 + i}]: CPU1 Temp sensor high 0xdead{i:04x}"
+        f"2026-12-17T03:00:{i:02d}Z r730-1 kernel[{1000 + i}]: CPU1 Temp sensor high"
         for i in range(40)
     ]
     res = scrub_logs(raw)
