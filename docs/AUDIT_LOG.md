@@ -122,3 +122,11 @@ Not covered by repros, to verify:
 - **IPMI status classes:** `nc` (non-critical) is counted as a fault sensor => CRITICAL (idrac.py:55-56). Confirm against real R710 captures before changing.
 - **TLS:** `verify_tls` defaults to `False` in all seven target configs, including those that send BMC, Proxmox and API credentials.
 - **Deploy:** `snapshot_canary` / `deploy_canary` / `rollback_canary` do not validate the `version` string they forward.
+
+## Audit 8: `clawops/store.py` (commit 52c15f7), found while reviewing PR 6
+
+Repro in `tests/audit8_repro.py` (SHA-256 locked), RED. It remembers every connection the real store opens and checks whether each is still open, so it fails on Linux too, not only Windows.
+
+| # | Sev | Location | Trigger | Violated invariant |
+|---|-----|----------|---------|--------------------|
+| T1 | Med | store.py:81-96 (`_connect`, used as `with self._connect() as conn:`) | Any store call | sqlite3's context manager commits but does not close. Each call leaves a connection (and its WAL file handles) open until garbage collection. On Windows, deleting the data dir then fails with `PermissionError [WinError 32]`; this is why 15 of PR 6's `openclaw/test_operator.py` tests fail on Windows (they pass on Linux). Wrap in `contextlib.closing(...)` or close in `finally`. |
