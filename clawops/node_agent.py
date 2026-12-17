@@ -71,15 +71,22 @@ def is_safe_bind_address(host: str) -> bool:
     return isinstance(addr, ipaddress.IPv4Address) and addr in tailnet
 
 
+_RFC1918_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),  # privacy-ok
+    ipaddress.ip_network("172.16.0.0/12"),  # privacy-ok
+    ipaddress.ip_network("192.168.0.0/16"),  # privacy-ok
+)
+
+
 def is_lan_or_tailnet_bind_address(host: str) -> bool:
-    """Allow loopback, Headscale 100.64.0.0/10, or RFC1918 LAN IP (never 0.0.0.0 or public IP)."""
+    """Allow loopback, Headscale 100.64.0.0/10, or exact RFC1918 LAN IP (never 0.0.0.0/public/docs)."""
     if is_safe_bind_address(host):
         return True
     try:
         addr = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return addr.is_private and not addr.is_unspecified and not addr.is_link_local
+    return isinstance(addr, ipaddress.IPv4Address) and any(addr in net for net in _RFC1918_NETWORKS)
 
 
 def detect_package_manager(which_fn: Callable[[str], str | None] = shutil.which) -> str | None:

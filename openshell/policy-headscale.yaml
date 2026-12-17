@@ -69,9 +69,6 @@ network_policies:
               path: "/v1/diagnose"
           - allow:
               method: POST
-              path: "/v1/maintenance/install"
-          - allow:
-              method: POST
               path: "/v1/maintenance/upgrade"
           - allow:
               method: POST
