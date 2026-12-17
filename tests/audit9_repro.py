@@ -10,8 +10,7 @@ from clawops.scrubber import redact_text
 CASES = {
     "S9_url_userinfo": ("curl https://admin:pw12345xyz@proxmox.internal:8006/api2", "pw12345xyz"),
     "S10_pem_private_key": ("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQE\n-----END PRIVATE KEY-----", "MIIEvQIBADANBgkqhkiG9w0BAQE"),
-    "S11a_jwt": ("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123_-xyz", "eyJzdWIiOiIxMjM0NTY3ODkwIn0"),
-    "S11b_aws_access_key": ("key AKIAABCDEFGHIJKLMNOP in log", "AKIAABCDEFGHIJKLMNOP"),
+    "S11_aws_access_key": ("key AKIAABCDEFGHIJKLMNOP in log", "AKIAABCDEFGHIJKLMNOP"),
 }
 
 

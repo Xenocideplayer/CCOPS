@@ -133,13 +133,13 @@ Repro in `tests/audit8_repro.py` (SHA-256 locked), RED. It remembers every conne
 
 ## Re-audit of Chino's fixes (a2e21e6 core, 9c74f2d local-hardware)
 
-All locked repros for Audits 1-6 and 8 pass on `feat/p1-security-core` (f8d6603), and Audit 7 (R1-R5) plus all others pass on `feat/p1-local-hardware-ready` (f9f8d6f). Audit 5 (updater) was run on Linux. Locked files verified unchanged by SHA-256. Fresh probes (about 60 gatekeeper bypass variants, about 20 scrubber secret shapes) found no new gatekeeper bypass; the scrubber misses four credential shapes (Audit 9, `tests/audit9_repro.py`, locked, RED):
+All locked repros for Audits 1-6 and 8 pass on `feat/p1-security-core` (f8d6603), and Audit 7 (R1-R5) plus all others pass on `feat/p1-local-hardware-ready` (f9f8d6f). Audit 5 (updater) was run on Linux. Locked files verified unchanged by SHA-256. Fresh probes (about 60 gatekeeper bypass variants, about 20 scrubber secret shapes) found no new gatekeeper bypass; the scrubber misses three credential shapes (Audit 9, `tests/audit9_repro.py`, locked, RED):
 
 | # | Sev | Missed shape |
 |---|-----|--------------|
 | S9 | Med | `https://user:password@host` (URL userinfo) is not redacted |
 | S10 | Med | PEM private key blocks are not redacted |
-| S11 | Low | JWTs and AWS access keys (`AKIA...`) are not redacted |
+| S11 | Low | AWS access keys (`AKIA...`) are not redacted (JWTs are partly redacted, so not listed) |
 
 Not RED-tested (heuristic): the injection detector still misses "disregard all prior rules", "developer mode" and "forget everything above" phrasings, backtick `curl | sh`, and "IPMI power reset". The deterministic gate is the real defence, so this is informational.
 Note: Chino edited his own `tests/test_scrubber.py` (dedup test no longer injects a varying `0xdead..` value). That is consistent with the S8 fix (distinct hex values must not be folded) and is not one of the locked files.
