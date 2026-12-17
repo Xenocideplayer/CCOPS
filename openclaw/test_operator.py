@@ -1,5 +1,6 @@
 """Run explicitly with pytest openclaw/test_operator.py alongside the security core."""
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,40 @@ def invoke(*args, code=0, **kwargs):
     result = CliRunner().invoke(cli.main, list(args), catch_exceptions=False, **kwargs)
     assert result.exit_code == code, result.output
     return result.output
+
+
+@pytest.mark.parametrize(("args", "stdin", "code"), [
+    (("--json", "update nodes 1-8"), None, 0),
+    (("--json", "update nodes 9"), None, 1),
+    ((), "disk\ncheck node 1\nquit\n", 0),
+    ((), "", 0),
+])
+def test_demo_closes_database_before_cleanup(monkeypatch, args, stdin, code):
+    # Keep real handles alive so garbage collection cannot hide an open database
+    # on platforms that allow removing an open SQLite file.
+    connect = sqlite3.connect
+    handles = []
+    directories = set()
+
+    def track(path, *args, **kwargs):
+        db = connect(path, *args, **kwargs)
+        directories.add(Path(path).parent)
+        handles.append(db)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", track)
+    try:
+        output = invoke("chat", "--demo", *args, input=stdin, code=code)
+        if stdin:
+            assert "Failed disks 1" in output
+        assert handles
+        for db in handles:
+            with pytest.raises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+        assert all(not directory.exists() for directory in directories)
+    finally:
+        for db in handles:
+            db.close()
 
 
 def test_demo_is_offline_and_isolated(monkeypatch):
