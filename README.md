@@ -75,6 +75,21 @@ The existing `tui` and default `status` commands **poll configured systems** and
 
 The [test template](openclaw/openclaw.json5) selects the [simulation skill](openclaw/simulator/clawops-simulator/SKILL.md). Keep the separate [stored-data supervisor](openclaw/skills/clawops-supervisor/SKILL.md) out of this profile. Both simulator commands ignore the host configuration and never open the live database. The feed publishes a timestamp and a scenario by atomic file replacement. The query builds the same eight synthetic targets as the demo in memory. It returns JSON with the simulation label and omits sensor details.
 
+### Try natural language on a CPU
+
+The optional [local router](openclaw/local_router/README.md) uses English embeddings to select one of nine simulator queries. Run these commands from the repository root with Python 3.12–3.14. The first setup installs dependencies and downloads about 128 MiB of verified model files. Inference runs locally.
+
+```sh
+python3 -m venv scratch/router-env
+. scratch/router-env/bin/activate
+python -m pip install -r openclaw/local_router/requirements.txt .
+python -m openclaw.local_router fetch
+python -m openclaw.local_router demo "Why is node 7 critical?"
+python -m openclaw.local_router demo --scenario outage "Update nodes 1-8"
+```
+
+The demo supplies one synthetic frame in a temporary directory. Expect an expired key and an offline peer for node 7, then a WAN2 and battery hold for the outage. No gateway or Ollama is needed for these examples. For the OpenClaw path, use the [isolated profile instructions](openclaw/local_router/README.md#connect-openclaw) with the gateway steps below.
+
 ### Rehearse without a gateway
 
 In a combined checkout with dependencies installed, run the following in one shell. Use a fresh private directory for each rehearsal.
