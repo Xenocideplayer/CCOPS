@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from clawops.scrubber import redact_text
@@ -494,7 +495,7 @@ def create_node_agent_app(
     def maintenance_install(
         req: InstallRequest,
         authorization: str | None = Header(default=None),
-    ) -> dict[str, Any]:
+    ) -> Any:
         _check_auth(authorization)
         clean_pkg = _validate_package(req.package)
         dry_run = req.dry_run or cfg.dry_run_default
@@ -512,7 +513,10 @@ def create_node_agent_app(
             result.get("committed"),
             result.get("rolled_back"),
         )
-        return {"node": cfg.node_name, **result}
+        payload = {"node": cfg.node_name, **result}
+        if not dry_run and not result.get("committed"):
+            return JSONResponse(status_code=500, content=payload)
+        return payload
 
     @app.post("/v1/maintenance/upgrade")
     def maintenance_upgrade(
@@ -553,7 +557,10 @@ def create_node_agent_app(
                 result.get("committed"),
                 result.get("rolled_back"),
             )
-            return {"node": cfg.node_name, **result}
+            payload = {"node": cfg.node_name, **result}
+            if not cfg.dry_run_default and not result.get("committed"):
+                return JSONResponse(status_code=500, content=payload)
+            return payload
         return {
             "node": cfg.node_name,
             "target": clean_target,

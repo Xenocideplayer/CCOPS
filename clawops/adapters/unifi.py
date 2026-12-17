@@ -70,6 +70,10 @@ class UnifiAdapter:
                 (item for item in subsystems if isinstance(item, dict) and item.get("subsystem") == "wan"),
                 None,
             )
+            wan2_entry = next(
+                (item for item in subsystems if isinstance(item, dict) and item.get("subsystem") == "wan2"),
+                None,
+            )
             # Audit #6 D6: missing WAN subsystem must fail closed as UNKNOWN
             if wan_entry is None:
                 return TargetHealth(
@@ -85,7 +89,7 @@ class UnifiAdapter:
             wan2_up_raw = wan_entry.get("wan2_up")
             unifi_status = str(wan_entry.get("status", "")).lower()
 
-            # Support both explicit Dual-WAN fields and real UniFi `status` ("ok") field
+            # Support both explicit Dual-WAN fields and real UniFi OS `stat/health` fields
             if wan1_up_raw is None and active_wan_raw is None and not unifi_status:
                 return TargetHealth(
                     target_id=self.target.name,
@@ -95,12 +99,37 @@ class UnifiAdapter:
                     metrics={"wan_state": WanState.UNKNOWN.value},
                 )
 
-            active_wan = str(active_wan_raw or self.target.wan1_name)
             wan1_up = bool(wan1_up_raw) if wan1_up_raw is not None else (unifi_status == "ok")
-            wan2_up = bool(wan2_up_raw) if wan2_up_raw is not None else False
-            latency_ms = float(wan_entry.get("latency_ms", 0.0) or 0.0)
-            packet_loss = float(wan_entry.get("packet_loss_pct", 0.0) or 0.0)
-            isp_name = str(wan_entry.get("isp_name", "primary-isp"))
+            if wan2_up_raw is not None:
+                wan2_up = bool(wan2_up_raw)
+            elif wan2_entry is not None:
+                wan2_up = str(wan2_entry.get("status", "")).lower() == "ok"
+            else:
+                wan2_up = False
+
+            if active_wan_raw is not None:
+                active_wan = str(active_wan_raw)
+            elif not wan1_up and wan2_up:
+                active_wan = self.target.wan2_name
+            else:
+                active_wan = self.target.wan1_name
+
+            raw_latency = wan_entry.get("latency_ms")
+            if raw_latency is None:
+                uptime_stats = wan_entry.get("uptime_stats")
+                if isinstance(uptime_stats, dict):
+                    wan_stats = uptime_stats.get("WAN") or uptime_stats.get("wan") or {}
+                    if isinstance(wan_stats, dict):
+                        raw_latency = wan_stats.get("latency_average")
+            try:
+                latency_ms = float(raw_latency or 0.0)
+            except (TypeError, ValueError):
+                latency_ms = 0.0
+            try:
+                packet_loss = float(wan_entry.get("packet_loss_pct", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                packet_loss = 0.0
+            isp_name = str(wan_entry.get("isp_name") or wan_entry.get("isp_organization") or "primary-isp")
             logs: list[str] = [str(line) for line in wan_entry.get("recent_logs", [])]
 
             # Audit #6 D6b: traffic on WAN2 (even if wan1_up is True) is BACKUP_FAILOVER, not PRIMARY_HEALTHY

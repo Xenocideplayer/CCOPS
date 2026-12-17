@@ -148,5 +148,19 @@ def test_package_installer_runner_installs_verifies_and_rolls_back_on_failure() 
             == 400
         )
 
+    # 5. Non-dry-run install failure returns HTTP 500 with structured rollback body
+    fail_runner = PackageInstallerRunner(
+        pkg_manager="dnf",
+        run_fn=lambda cmd: (1, "not installed") if cmd[0] == "rpm" else (1, "mirror error"),
+    )
+    fail_app = create_node_agent_app(
+        NodeAgentPolicy(allowlisted_packages={"htop"}, bearer_token="test-pkg-token"),  # privacy-ok
+        package_runner=fail_runner,
+    )
+    with TestClient(fail_app) as client:
+        resp = client.post("/v1/maintenance/install", json={"package": "htop"}, headers=pkg_headers)
+        assert resp.status_code == 500
+        assert resp.json()["committed"] is False
+
     assert is_lan_or_tailnet_bind_address("192.168.1.50") is True  # privacy-ok
     assert is_lan_or_tailnet_bind_address("0.0.0.0") is False

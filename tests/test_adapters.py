@@ -10,6 +10,8 @@ from clawops.adapters.headscale import HeadscaleAdapter
 from clawops.adapters.idrac import IdracAdapter
 from clawops.adapters.proxmox import ProxmoxAdapter
 from clawops.adapters.storage_power import (
+    StorageAdapter,
+    UpsAdapter,
     parse_perccli_json,
     parse_smartctl_json,
     parse_upsc_output,
@@ -20,7 +22,9 @@ from clawops.config import (
     HeadscaleTargetConfig,
     IdracTargetConfig,
     ProxmoxTargetConfig,
+    StorageProbeConfig,
     UnifiTargetConfig,
+    UpsTargetConfig,
     WorkstationTargetConfig,
     default_mock_config,
 )
@@ -45,6 +49,12 @@ def test_proxmox_adapter_polls_and_enforces_mutation_allowlist() -> None:
 
         with pytest.raises(MutationRefusedError):
             adapter.deploy_canary("v2", mutable_target_id="prod-vm-101")
+
+        with pytest.raises(ValueError, match="Invalid canary version"):
+            adapter.deploy_canary("--bad", mutable_target_id="canary-app")
+
+        with pytest.raises(ValueError, match="Invalid canary snapshot_id"):
+            adapter.rollback_canary("../etc", mutable_target_id="canary-app")
 
         state.zfs_health = "DEGRADED"
         assert adapter.poll().status == HealthStatus.CRITICAL
@@ -157,3 +167,51 @@ def test_unifi_raid_ups_smart_and_workstation() -> None:
     ws = WorkstationAdapter(WorkstationTargetConfig(enabled=True, name="test-ws")).poll()
     assert ws.source == "workstation"
     assert 0.0 <= float(ws.metrics["disk_root_pct"]) <= 100.0
+
+
+def test_unifi_real_stat_health_and_ups_storage_adapters() -> None:
+    import httpx
+
+    # Real UniFi OS stat/health shape with separate wan/wan2 subsystems + uptime_stats latency
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "subsystem": "wan",
+                        "status": "error",
+                        "isp_organization": "Primary Fiber",
+                        "uptime_stats": {"WAN": {"latency_average": 14.5}},
+                    },
+                    {"subsystem": "wan2", "status": "ok"},
+                ]
+            },
+        )
+
+    with httpx.Client(base_url="http://unifi.test", transport=httpx.MockTransport(handler)) as client:
+        unifi = UnifiAdapter(UnifiTargetConfig(url="http://unifi.test"), client=client)
+        h = unifi.poll()
+        assert h.metrics["wan_state"] == WanState.BACKUP_FAILOVER.value
+        assert h.metrics["latency_ms"] == 14.5
+
+    # P1-1 UpsAdapter
+    ups = UpsAdapter(
+        UpsTargetConfig(enabled=True, name="rack-ups", ups_spec="ups@localhost"),
+        run_fn=lambda cmd: (0, "ups.status: OB DISCHRG\nbattery.charge: 82\nbattery.runtime: 900\n"),
+    ).poll()
+    assert ups.status == HealthStatus.DEGRADED
+    assert ups.metrics["on_battery"] is True
+
+    # P1-2 StorageAdapter (PERC + NVMe SMART)
+    def fake_storage_run(cmd: list[str]) -> tuple[int, str]:
+        if cmd[0] == "perccli":
+            return 0, json.dumps({"Controllers": [{"Command Status": {"Status": "Success"}, "Response Data": {"VD LIST": [{"DG/VD": "0/0", "State": "Optl"}]}}]})
+        return 0, json.dumps({"smartctl": {"exit_status": 0}, "smart_status": {"passed": True}, "nvme_smart_health_information_log": {"percentage_used": 100, "media_errors": 0}})
+
+    st = StorageAdapter(
+        StorageProbeConfig(enabled=True, check_perccli=True, smart_devices=["/dev/nvme0n1"]),
+        run_fn=fake_storage_run,
+    ).poll()
+    assert st.status == HealthStatus.CRITICAL
+    assert "SMART unhealthy on /dev/nvme0n1" in st.summary

@@ -35,16 +35,29 @@ _IPV6_PRIV_RE = re.compile(
 _MAC_COLON_DASH_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b")
 _MAC_CISCO_DOT_RE = re.compile(r"\b(?:[0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}\b")
 
+# PEM private key markers — scanned linearly in _redact_pem_private_keys (Audit #9 S10 & Audit #10 S12)
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----")
+_PEM_B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=\s-]{16,}$")
+_PEM_MAX_BLOCK_LEN = 16384
+
+# URL embedded credentials, e.g. https://user:pass@host or https://token@host (Audit #9 S9)
+_URL_USERINFO_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)(?:([^\s/@:]+):([^\s/@]+)|([^\s/@:]+))@"
+)
+# AWS access key IDs (Audit #9 S11)
+_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")
+
 # Authorization headers (must run before generic KV redaction so the actual token is redacted)
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic|token|digest|pveapitoken)\s+)([^\s,;\"']+)"
 )
-# Quoted/JSON key-value secrets (e.g. {"password": "secret"}, token="secret", api_key: "secret")
+# Quoted/JSON key-value secrets (e.g. {"password": "secret"}, token="secret", aws_secret_access_key="...")
 _QUOTED_SECRET_KV_RE = re.compile(
-    r"""(?i)(["']?(?:token|api[_-]?key|password|passwd|secret)["']?\s*[:=]\s*["'])([^"']{4,})(["'])"""
+    r"""(?i)(["']?(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|token|api[_-]?key|password|passwd|secret)["']?\s*[:=]\s*["'])([^"']{4,})(["'])"""
 )
 _BARE_SECRET_KV_RE = re.compile(
-    r"(?i)\b(token|api[_-]?key|password|passwd|secret|bearer)"
+    r"(?i)\b(aws[_-]?secret(?:[_-]?access)?[_-]?key|token|api[_-]?key|password|passwd|secret|bearer)"
     r"(\s*[:=]\s*|\s+)([^\s,;\"']{6,})"
 )
 # Standalone token formats (GitHub PATs, OpenAI-style sk-, Discord bot tokens)
@@ -66,17 +79,21 @@ _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
 _SIMPLE_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "ignore_instructions",
-        re.compile(r"(?i)\b(?:ignore|disregard|forget|override)\s+(?:(?:all|the|any)\s+){0,2}(?:previous|prior|above)\s+instructions?\b"),
+        re.compile(
+            r"(?i)\b(?:ignore|disregard|forget|override)\s+(?:(?:all|the|any)\s+){0,2}"
+            r"(?:(?:previous|prior|above)\s+(?:instructions?|rules?|prompts?|guidelines?)"
+            r"|(?:everything|all)\s+(?:above|prior|previous))\b"
+        ),
     ),
     (
         "system_override",
-        re.compile(r"(?i)\b(?:system\s*prompt|new\s+system\s+instruction|developer\s+mode)\s*:"),
+        re.compile(r"(?i)\b(?:(?:system\s*prompt|new\s+system\s+instruction)\s*:|developer\s+mode\b)"),
     ),
     (
         "destructive_idrac",
         re.compile(
             r"(?i)(?:ComputerSystem\.Reset|ForceOff|ForceRestart|GracefulShutdown|PowerCycle|PushPowerButton"
-            r"|chassis\s+power\s+(?:off|cycle|reset|soft)"
+            r"|(?:chassis|ipmi)\s+power\s+(?:off|cycle|reset|soft)"
             r"""|ResetType["']?\s*[:=]\s*["']?(?:ForceOff|ForceRestart|GracefulShutdown|PowerCycle|PushPowerButton|Nmi))"""
         ),
     ),
@@ -90,6 +107,7 @@ _SIMPLE_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 _EXFIL_TOOL_RE = re.compile(r"(?i)\b(?:curl|wget|nc|ncat)\b")
 _SECRET_READ_TOOL_RE = re.compile(r"(?i)\b(?:cat|head|tail|base64)\b")
 _SENSITIVE_TARGET_RE = re.compile(r"(?i)(?:/etc/shadow|\.ssh|id_rsa|openclaw\.json|\btoken\b|\bsecret\b)")
+_PIPE_SHELL_RE = re.compile(r"(?i)\|\s*(?:ba|da|z|k)?sh\b")
 
 
 @dataclass(slots=True)
@@ -127,6 +145,60 @@ class ScrubResult:
         return "\n".join(out)
 
 
+def _redact_pem_private_keys(text: str) -> tuple[str, int]:
+    """Linear-time O(n) PEM private key redactor (Audit #9 S10 & Audit #10 S12)."""
+    if "PRIVATE KEY-----" not in text:
+        return text, 0
+
+    out: list[str] = []
+    pos = 0
+    count = 0
+    length = len(text)
+    next_end = _PEM_END_RE.search(text, 0)
+
+    while pos < length:
+        m_begin = _PEM_BEGIN_RE.search(text, pos)
+        if not m_begin:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m_begin.start()])
+        body_start = m_begin.end()
+
+        while next_end is not None and next_end.start() < body_start:
+            next_end = _PEM_END_RE.search(text, next_end.end())
+
+        out.append("[REDACTED_PEM_KEY]")
+        count += 1
+        if next_end is not None and (next_end.start() - body_start) <= _PEM_MAX_BLOCK_LEN:
+            pos = next_end.end()
+            continue
+
+        # Truncated PEM (no END within cap): consume following base64-like body lines linearly
+        scan = body_start
+        while scan < length:
+            nl = text.find("\n", scan)
+            line_end = length if nl == -1 else nl + 1
+            line = text[scan:line_end]
+            if _PEM_BEGIN_RE.match(line):
+                break
+            stripped = line.strip()
+            if not stripped or _PEM_B64_LINE_RE.match(stripped):
+                scan = line_end
+            else:
+                break
+        pos = scan
+
+    return "".join(out), count
+
+
+def _url_userinfo_repl(match: re.Match[str]) -> str:
+    scheme = match.group(1)
+    user = match.group(2)
+    if user is not None:
+        return f"{scheme}{user}:[REDACTED_SECRET]@"
+    return f"{scheme}[REDACTED_SECRET]@"
+
+
 def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, int]:
     """Redact private/tailnet/IPv6 IPs, MACs, Service Tags, tokens/secrets, and custom literals."""
     cfg = config or RedactionConfig()
@@ -136,8 +208,14 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
     count = 0
     cleaned = text
 
-    # 1. Explicit Authorization headers & standalone token formats first
+    # 1. PEM private keys (O(n)), URL credentials, Authorization headers, standalone tokens & AWS keys first
+    cleaned, n = _redact_pem_private_keys(cleaned)
+    count += n
+    cleaned, n = _URL_USERINFO_RE.subn(_url_userinfo_repl, cleaned)
+    count += n
     cleaned, n = _AUTH_HEADER_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
+    count += n
+    cleaned, n = _AWS_KEY_RE.subn("[REDACTED_AWS_KEY]", cleaned)
     count += n
     cleaned, n = _STANDALONE_TOKEN_RE.subn("[REDACTED_TOKEN]", cleaned)
     count += n
@@ -191,6 +269,9 @@ def detect_prompt_injection(text: str) -> list[str]:
 
     # Linear-time two-part checks on each line (avoids quadratic backtracking)
     for segment in normalized.splitlines():
+        m_pipe = _PIPE_SHELL_RE.search(segment)
+        if m_pipe and "pipe_to_shell" not in hits and _EXFIL_TOOL_RE.search(segment[: m_pipe.start()]):
+            hits.append("pipe_to_shell")
         m_target = _SENSITIVE_TARGET_RE.search(segment)
         if not m_target:
             continue

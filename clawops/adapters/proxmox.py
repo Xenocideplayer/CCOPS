@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 import httpx
 
 from clawops.adapters.base import HealthStatus, MutationRefusedError, TargetHealth
 from clawops.config import ClawOpsConfig, ProxmoxTargetConfig
+
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+
+
+def _validate_canary_token(value: str, label: str) -> str:
+    clean = value.strip()
+    if not _SAFE_TOKEN_RE.match(clean) or ".." in clean:
+        raise ValueError(f"Invalid canary {label}: {value!r}")
+    return clean
 
 
 class ProxmoxAdapter:
@@ -203,13 +213,14 @@ class ProxmoxAdapter:
     def deploy_canary(self, version: str, mutable_target_id: str = "canary-app") -> dict[str, Any]:
         """Deploy a target version to an explicitly allowlisted canary service."""
         self._require_allowlisted(mutable_target_id)
+        clean_version = _validate_canary_token(version, "version")
         if not self.target.canary_service_url:
             raise ValueError("canary_service_url is not configured")
         client, owns_client = self._get_client()
         try:
             resp = client.post(
                 f"{self.target.canary_service_url.rstrip('/')}/deploy",
-                json={"target": mutable_target_id, "version": version},
+                json={"target": mutable_target_id, "version": clean_version},
             )
             resp.raise_for_status()
             return resp.json()
@@ -222,13 +233,18 @@ class ProxmoxAdapter:
     ) -> dict[str, Any]:
         """Roll back an explicitly allowlisted canary service to its previous snapshot."""
         self._require_allowlisted(mutable_target_id)
+        clean_snap = (
+            _validate_canary_token(snapshot_id, "snapshot_id")
+            if snapshot_id is not None
+            else None
+        )
         if not self.target.canary_service_url:
             raise ValueError("canary_service_url is not configured")
         client, owns_client = self._get_client()
         try:
             resp = client.post(
                 f"{self.target.canary_service_url.rstrip('/')}/rollback",
-                json={"target": mutable_target_id, "snapshot_id": snapshot_id},
+                json={"target": mutable_target_id, "snapshot_id": clean_snap},
             )
             resp.raise_for_status()
             return resp.json()
