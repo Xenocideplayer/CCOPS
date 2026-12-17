@@ -1,0 +1,50 @@
+{
+  "plugins": {
+    "entries": {
+      "openshell": {
+        "enabled": true,
+        "config": {
+          "mode": "remote",
+          "from": "localhost/clawops-sandbox:latest",
+          "policy": "./openshell/policy.yaml"
+        }
+      }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "model": { "primary": "ollama/qwen2.5:14b" },
+      "sandbox": {
+        "backend": "openshell",
+        "mode": "all",
+        "scope": "session",
+        "workspaceAccess": "none"
+      }
+    }
+  },
+  "skills": { "load": { "extraDirs": ["./openclaw/skills"] } },
+  "models": {
+    "providers": {
+      "ollama": {
+        "baseUrl": "http://127.0.0.1:11434",
+        "api": "ollama",
+        "apiKey": "ollama-local",
+        "models": [
+          { "id": "qwen2.5:14b", "name": "Qwen 2.5 14B" },
+          { "id": "qwen3:14b", "name": "Qwen 3 14B" },
+          { "id": "qwen2.5:3b", "name": "Qwen 2.5 3B" },
+          { "id": "qwen2.5:1.5b", "name": "Qwen 2.5 1.5B" }
+        ]
+      }
+    }
+  },
+  "channels": {
+    "discord": {
+      "enabled": false,
+      "dmPolicy": "allowlist",
+      "allowFrom": [],
+      "groupPolicy": "disabled",
+      "configWrites": false
+    }
+  }
+}
