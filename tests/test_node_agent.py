@@ -2,7 +2,13 @@
 
 from fastapi.testclient import TestClient
 
-from clawops.node_agent import NodeAgentPolicy, create_node_agent_app, is_safe_bind_address
+from clawops.node_agent import (
+    NodeAgentPolicy,
+    PackageInstallerRunner,
+    create_node_agent_app,
+    is_lan_or_tailnet_bind_address,
+    is_safe_bind_address,
+)
 
 
 def test_bind_address_restriction_enforces_loopback_or_headscale_cgnat() -> None:
@@ -71,3 +77,54 @@ def test_node_agent_typed_api_enforces_auth_local_allowlist_and_zero_exec() -> N
 
         # Verify ZERO /exec endpoint exists
         assert client.post("/v1/exec", json={"cmd": "id"}, headers=headers).status_code == 404
+
+
+def test_package_installer_runner_installs_verifies_and_rolls_back_on_failure() -> None:
+    installed: dict[str, str] = {}
+    commands_seen: list[list[str]] = []
+
+    def fake_run(cmd: list[str]) -> tuple[int, str]:
+        commands_seen.append(cmd)
+        if cmd[:2] == ["rpm", "-q"]:
+            pkg = cmd[-1]
+            return (0, installed[pkg]) if pkg in installed else (1, "not installed")
+        if cmd[:3] == ["dnf", "install", "-y"]:
+            installed[cmd[-1]] = "1.0-1.fc44"
+            return 0, "installed"
+        if cmd[:3] == ["dnf", "remove", "-y"]:
+            installed.pop(cmd[-1], None)
+            return 0, "removed"
+        return 1, "unknown"
+
+    runner = PackageInstallerRunner(pkg_manager="dnf", run_fn=fake_run)
+
+    # 1. Dry-run makes zero mutations
+    dry = runner.install_or_upgrade("htop", dry_run=True)
+    assert dry["dry_run"] is True
+    assert "htop" not in installed
+
+    # 2. Clean install commits and verifies
+    ok = runner.install_or_upgrade("htop")
+    assert ok["committed"] is True
+    assert ok["installed_version"] == "1.0-1.fc44"
+    assert ok["timeline"] == ["PREFLIGHT", "RECORD_STATE", "APPLY", "VERIFY", "COMMIT"]
+
+    # 3. Failed post-install verification automatically rolls back newly installed package
+    rb = runner.install_or_upgrade("jq", verify_fn=lambda _: False)
+    assert rb["committed"] is False
+    assert rb["rolled_back"] is True
+    assert "jq" not in installed
+    assert rb["timeline"] == ["PREFLIGHT", "RECORD_STATE", "APPLY", "VERIFY", "ROLLBACK"]
+
+    # 4. API endpoint enforces local allowlisted_packages & rejects shell-injection names
+    app = create_node_agent_app(
+        NodeAgentPolicy(allowlisted_packages={"htop", "jq"}),
+        package_runner=runner,
+    )
+    with TestClient(app) as client:
+        assert client.post("/v1/maintenance/install", json={"package": "jq", "dry_run": True}).status_code == 200
+        assert client.post("/v1/maintenance/install", json={"package": "nmap"}).status_code == 403
+        assert client.post("/v1/maintenance/install", json={"package": "jq;rm -rf /"}).status_code == 400
+
+    assert is_lan_or_tailnet_bind_address("192.168.1.50") is True  # privacy-ok
+    assert is_lan_or_tailnet_bind_address("0.0.0.0") is False

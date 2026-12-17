@@ -1,0 +1,95 @@
+"""Tests for local OpenShell policy rendering (real openshell policy lint + lockdown invariants)."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from clawops.config import (
+    ClawOpsConfig,
+    HeadscaleTargetConfig,
+    IdracTargetConfig,
+    ProxmoxTargetConfig,
+    RemoteNodeConfig,
+    UnifiTargetConfig,
+)
+from clawops.local_policy import build_openshell_policy, render_policy_yaml
+
+
+def _sample_local_config() -> ClawOpsConfig:
+    return ClawOpsConfig(
+        mode="live",
+        proxmox_targets=[
+            ProxmoxTargetConfig(name="r730-1", url="https://r730-1.lab.internal:8006", node="pve1"),
+            ProxmoxTargetConfig(name="r730-2", url="https://r730-2.lab.internal:8006", node="pve2"),
+        ],
+        idrac_targets=[
+            IdracTargetConfig(name="r730-1-idrac", transport="redfish", url="https://r730-1-idrac.lab.internal:443"),
+            IdracTargetConfig(name="r710-ipmi", transport="ipmi", ipmitool_host="r710-idrac.lab.internal"),
+        ],
+        unifi=UnifiTargetConfig(name="unifi-udm", url="https://unifi.lab.internal:443"),
+        headscale=HeadscaleTargetConfig(name="hs", url="https://hs.tailnet.internal:18446"),
+        remote_nodes=[
+            RemoteNodeConfig(name="r730-staging-lxc", url="http://r730-staging.tailnet.internal:18445"),
+        ],
+    )
+
+
+def test_generated_local_and_lockdown_policies_pass_real_openshell_lint(tmp_path: Path) -> None:
+    cfg = _sample_local_config()
+    normal_yaml = render_policy_yaml(cfg, lockdown=False)
+    lockdown_yaml = render_policy_yaml(cfg, lockdown=True)
+
+    normal_file = tmp_path / "policy.local.yaml"
+    lockdown_file = tmp_path / "policy.local-wan2-lockdown.yaml"
+    normal_file.write_text(normal_yaml, encoding="utf-8")
+    lockdown_file.write_text(lockdown_yaml, encoding="utf-8")
+
+    # Verify structural invariants
+    normal = yaml.safe_load(normal_yaml)
+    lockdown = yaml.safe_load(lockdown_yaml)
+
+    # iDRAC & UniFi & Headscale are strictly GET-only; IPMI target skipped from HTTP network_policies
+    assert "bmc_0_r730_1_idrac" in normal["network_policies"]
+    assert "bmc_1_r710_ipmi" not in normal["network_policies"]
+    for key in ("bmc_0_r730_1_idrac", "unifi_unifi_udm", "headscale_hs"):
+        for ep in normal["network_policies"][key]["endpoints"]:
+            assert all(r["allow"]["method"] == "GET" for r in ep["rules"])
+
+    # Staging node allows POST /v1/maintenance/install in normal mode, revoked in lockdown mode
+    normal_node_methods = [
+        (r["allow"]["method"], r["allow"]["path"])
+        for r in normal["network_policies"]["node_0_r730_staging_lxc"]["endpoints"][0]["rules"]
+    ]
+    lockdown_node_methods = [
+        (r["allow"]["method"], r["allow"]["path"])
+        for r in lockdown["network_policies"]["node_0_r730_staging_lxc"]["endpoints"][0]["rules"]
+    ]
+    assert ("POST", "/v1/maintenance/install") in normal_node_methods
+    assert ("POST", "/v1/maintenance/install") not in lockdown_node_methods
+    assert ("GET", "/v1/health") in lockdown_node_methods
+
+    openshell_bin = shutil.which("openshell")
+    if not openshell_bin:
+        pytest.skip("openshell CLI not installed")
+
+    for path in (normal_file, lockdown_file):
+        proc = subprocess.run(
+            [openshell_bin, "policy", "lint", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"openshell policy lint failed ({path}): {proc.stdout}\n{proc.stderr}"
+
+
+def test_local_policy_rejects_public_literal_ip() -> None:
+    cfg = ClawOpsConfig(
+        remote_nodes=[RemoteNodeConfig(name="bad", url="http://8.8.8.8:18445")],
+    )
+    with pytest.raises(ValueError, match="unsafe/public literal IP"):
+        build_openshell_policy(cfg)
