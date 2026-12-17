@@ -5,7 +5,7 @@
         "enabled": true,
         "config": {
           "mode": "remote",
-          "from": "openclaw",
+          "from": "localhost/clawops-sandbox:latest",
           "policy": "./openshell/policy.yaml"
         }
       }
@@ -32,6 +32,7 @@
         "models": [
           { "id": "qwen2.5:14b", "name": "Qwen 2.5 14B" },
           { "id": "qwen3:14b", "name": "Qwen 3 14B" },
+          { "id": "qwen2.5:3b", "name": "Qwen 2.5 3B" },
           { "id": "qwen2.5:1.5b", "name": "Qwen 2.5 1.5B" }
         ]
       }

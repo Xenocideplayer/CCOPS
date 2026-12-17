@@ -73,6 +73,23 @@ def _stale(row: dict, now: float, config: ClawOpsConfig) -> bool:
     return not 0 <= now - row["ts"] <= 3 * config.poll_interval_seconds
 
 
+def _ups_power(row: dict) -> str:
+    metrics = _metrics(row)
+    # Collector snapshots use ups_status, older parser snapshots use status.
+    raw = metrics.get("ups_status", metrics.get("status"))
+    tokens = set(raw.split()) if isinstance(raw, str) else set()
+    if "LB" in tokens or metrics.get("low_battery") is True:
+        return "low battery"
+    if "OB" in tokens or metrics.get("on_battery") is True:
+        return "battery"
+    if (row["status"] == "healthy" and "OL" in tokens and tokens <= {"OL", "CHRG"}
+            and metrics.get("status", raw) == raw
+            and metrics.get("on_battery", False) is False
+            and metrics.get("low_battery", False) is False):
+        return "mains"
+    return "unknown"
+
+
 @dataclass
 class Fleet:
     rows: list[dict]
@@ -87,7 +104,7 @@ class Fleet:
         now = time.time()
         nodes = [r for r in rows if r["source"] not in ("unifi", "ups")]
 
-        def site_reading(source: str, key: str, labels: dict[str, str]) -> str:
+        def site_reading(source: str) -> str:
             readings = [r for r in rows if r["source"] == source]
             if len(readings) != 1:
                 return "unknown"
@@ -96,32 +113,28 @@ class Fleet:
                 return "stale"
             if row["payload"].get("injection_detected"):
                 return "unknown"
+            if source == "ups":
+                return _ups_power(row)
             metrics = _metrics(row)
-            raw = metrics.get(key)
-            value = labels.get(raw, "unknown") if isinstance(raw, str) else "unknown"
-            if source == "unifi":
-                primary = config.unifi.wan1_name if config.unifi else "WAN1"
-                backup = config.unifi.wan2_name if config.unifi else "WAN2"
-                active = metrics.get("active_wan")
-                if active == backup:
-                    return "WAN2"
-                if value == "WAN1" and (active != primary or metrics.get("wan1_up") is not True):
-                    return "unknown"
-            if value in ("WAN1", "mains") and row["status"] != "healthy":
-                return "unknown"
-            if source == "ups" and (metrics.get("on_battery") or metrics.get("low_battery")):
-                return "battery"
-            return value
+            primary = config.unifi.wan1_name if config.unifi else "WAN1"
+            backup = config.unifi.wan2_name if config.unifi else "WAN2"
+            active = metrics.get("active_wan")
+            state = metrics.get("wan_state")
+            if active == backup or state == "backup_failover":
+                return "WAN2"
+            if (state == "primary_healthy" and active == primary
+                    and metrics.get("wan1_up") is True and row["status"] == "healthy"):
+                return "WAN1"
+            return "degraded" if state == "degraded" else "unknown"
 
-        wan = site_reading("unifi", "wan_state", {"primary_healthy": "WAN1",
-                           "backup_failover": "WAN2", "degraded": "degraded"})
-        power = site_reading("ups", "status", {"OL": "mains", "OB": "battery"})
+        wan = site_reading("unifi")
+        power = site_reading("ups")
         battery = []
-        if power in ("mains", "battery"):
+        if power in ("mains", "battery", "low battery"):
             ups = _metrics(next(r for r in rows if r["source"] == "ups"))
             if _number(ups.get("battery_charge_pct"), 100):
                 battery.append(f"{ups['battery_charge_pct']:g}% charged")
-            if power == "battery" and _number(ups.get("battery_runtime_s")):
+            if power in ("battery", "low battery") and _number(ups.get("battery_runtime_s")):
                 battery.append(f"{int(ups['battery_runtime_s'] // 60)} min estimated")
         return cls(nodes, wan, power, now, " · ".join(battery))
 
@@ -184,6 +197,11 @@ def _faults(row: dict) -> list[str]:
             issues.append(f"{expired} expired " + ("key" if expired == 1 else "keys"))
         if offline := _offline_peers(m):
             issues.append(f"{offline} offline " + ("peer" if offline == 1 else "peers"))
+    if row["source"] == "storage":
+        if count := _count(m.get("issue_count")):
+            issues.append(f"Storage issues {count}")
+        if count := _count(m.get("error_count")):
+            issues.append(f"Probe errors {count}")
     if m.get("canary_ok") is False:
         issues.append("Canary check failed")
     if _number(m.get("percentage_used"), 255) and m["percentage_used"] >= 100:
@@ -218,6 +236,11 @@ def _missing_evidence(row: dict) -> str:
         expired = _count(m.get("expired_key_count"))
         if expired is None or expired > total:
             return "Key counts missing or inconsistent"
+    if row["source"] == "storage":
+        if not _count(m.get("probes_succeeded")):
+            return "No verified storage probes"
+        if any(_count(m.get(k)) is None for k in ("issue_count", "error_count")):
+            return "Storage counts unavailable"
     if row["source"] in ("idrac", "redfish", "ipmi"):
         if not any(_number(m.get(k)) and m[k] > 0 for k in ("max_temp_c", "power_watts", "max_fan_rpm")):
             return "Controller readings unavailable"
@@ -258,6 +281,9 @@ STORAGE_KEYS = {"zfs_degraded_count", "degraded_vds", "failed_pds", "bbu_issues"
 def _readings(row: dict, *, storage_only: bool = False) -> list[str]:
     m = _metrics(row)
     readings = []
+    if row["source"] == "storage":
+        if (count := _count(m.get("probes_succeeded"))) is not None:
+            readings.append(f"Probes completed {count}")
     if row["source"] == "headscale":
         online, total = _count(m.get("online_nodes")), _count(m.get("total_nodes"))
         if online is not None and total is not None and online <= total:
@@ -376,11 +402,14 @@ def answer(config: ClawOpsConfig, store: StateStore, fleet: Fleet, request: str)
     if line in ("show storage", "storage"):
         lines, details = [], []
         for n, row in enumerate(fleet.rows, 1):
-            if not STORAGE_KEYS.intersection(_metrics(row)):
+            if row["source"] != "storage" and not STORAGE_KEYS.intersection(_metrics(row)):
                 continue
             health = _health(config, fleet, row)
             if health not in ("healthy", "critical", "degraded"):
-                lines.append(f"Node {n} · {health}")
+                line = f"Node {n} · {health}"
+                if row["source"] == "storage" and health == "unknown":
+                    line = " · ".join(filter(None, [line, _missing_evidence(row), *_faults(row)]))
+                lines.append(line)
                 continue
             labels = []
             keys = _metrics(row)
@@ -478,6 +507,8 @@ def render_dashboard(config: ClawOpsConfig, store: StateStore, total_llm_calls: 
             summary = _missing_evidence(row) or "No verified reading"
         elif source != "headscale" and (faults := _faults(row)):
             summary = " · ".join(faults)
+        elif source == "storage":
+            summary = " · ".join(_readings(row)) or "Check local storage"
         elif source == "proxmox" and status == "healthy" and "cpu_pct" in metrics:
             summary = " · ".join(_readings(row)[:2])
         elif source == "headscale" and "online_nodes" in metrics:

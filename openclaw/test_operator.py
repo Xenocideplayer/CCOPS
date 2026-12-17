@@ -180,7 +180,12 @@ def test_template_defaults():
     cfg = json.loads(Path(__file__).with_name("openclaw.json5").read_text())
     assert cfg["channels"]["discord"]["enabled"] is False
     assert cfg["agents"]["defaults"]["sandbox"]["mode"] == "all"
-    assert cfg["plugins"]["entries"]["openshell"]["config"]["policy"].endswith("policy.yaml")
+    sandbox = cfg["plugins"]["entries"]["openshell"]["config"]
+    assert sandbox["policy"].endswith("policy.yaml")
+    assert sandbox["from"] == "localhost/clawops-sandbox:latest"
+    assert cfg["agents"]["defaults"]["model"]["primary"] == "ollama/qwen2.5:14b"
+    models = cfg["models"]["providers"]["ollama"]["models"]
+    assert "qwen2.5:3b" in {model["id"] for model in models}
 
 
 def test_stale_power_blocks_current_node(mock_lab, monkeypatch):
@@ -328,3 +333,69 @@ def test_missing_demo_and_recovery():
     output = invoke("chat", "--demo", input="missing\nupdate nodes 1-8\nmissing\nupdate nodes 1-8\nquit\n")
     assert "Unverified rows · 4, 7" in output and "Site hold — uplink unknown" in output
     assert "Unknown  ·  4, 7" in output and "Review only  ·  1, 2, 3, 5, 6, 8" in output
+
+
+@pytest.mark.parametrize("status,metrics,expected", [
+    ("healthy", {"ups_status": "OL CHRG"}, "mains"),
+    ("degraded", {"ups_status": "OB DISCHRG"}, "battery"),
+    ("critical", {"ups_status": "OB LB", "low_battery": True}, "low battery"),
+    ("healthy", {"ups_status": "OL", "on_battery": True}, "battery"),
+    ("healthy", {"ups_status": "OL", "status": "OB"}, "unknown"),
+    ("healthy", {"ups_status": "OL ALARM"}, "unknown"),
+    ("unknown", {"ups_status": "OL"}, "unknown"),
+    ("healthy", {"ups_status": None, "status": "OL"}, "unknown"),
+])
+def test_collector_power_holds(mock_lab, status, metrics, expected):
+    config, store = mock_lab
+    store.record_snapshot("power", "ups", status, "", {"metrics": metrics})
+    store.record_snapshot("wan", "unifi", "healthy", "", {"metrics": {
+        "wan_state": "primary_healthy", "active_wan": "WAN1", "wan1_up": True}})
+    fleet = tui.Fleet.read(config, store)
+    assert fleet.power == expected
+    assert fleet.holds() == ([] if expected == "mains" else [f"power {expected}"])
+
+
+@pytest.mark.parametrize("status,completed,issues,errors,expected,label", [
+    ("healthy", 2, 0, 0, "healthy", "Probes completed 2"),
+    ("healthy", 1, 1, 0, "degraded", "Storage issues 1"),
+    ("critical", 2, 1, 0, "critical", "Storage issues 1"),
+    ("degraded", 1, 0, 1, "degraded", "Probe errors 1"),
+    ("unknown", 0, 0, 2, "unknown", "Probe errors 2"),
+    ("healthy", 0, 0, 0, "unknown", "No verified storage probes"),
+    ("healthy", 1, False, 0, "unknown", "Storage counts unavailable"),
+])
+def test_storage_counts(mock_lab, status, completed, issues, errors, expected, label):
+    _, store = mock_lab
+    store.record_snapshot("private-array", "storage", status, "private-drive", {"metrics": {
+        "probes_succeeded": completed, "issue_count": issues, "error_count": errors}})
+    info = invoke("chat", "--json", "show storage")
+    assert label in info and expected in info
+    card = invoke("chat", "--discord-preview", "show storage")
+    assert "private" not in info + card and "Probes completed" not in card
+    reason = "read-only" if expected == "healthy" else expected
+    assert json.loads(invoke("chat", "--json", "update all"))["groups"] == {reason: [1]}
+    assert "private-drive" not in invoke("status", "--no-poll")
+
+
+def test_optional_collector_adapters(mock_lab):
+    from clawops.adapters import storage_power
+
+    if not hasattr(storage_power, "UpsAdapter"):
+        pytest.skip("Backend has storage and power parsers only")
+    from clawops.config import StorageProbeConfig, UpsTargetConfig
+
+    _, store = mock_lab
+    reading = "ups.status: OL CHRG\nbattery.charge: 84\nbattery.runtime: 1800"
+    ups = storage_power.UpsAdapter(UpsTargetConfig(), run_fn=lambda _: (0, reading))
+    disks = storage_power.StorageAdapter(
+        StorageProbeConfig(smart_devices=["/dev/sample"]),
+        run_fn=lambda _: (0, json.dumps({"smart_status": {"passed": False}})),
+    )
+    for adapter in (ups, disks):
+        result = adapter.poll()
+        store.record_snapshot(result.target_id, result.source, result.status.value,
+                              result.summary, {"metrics": result.metrics})
+    power = invoke("chat", "show power")
+    assert "mains" in power and "84% charged" in power
+    storage = invoke("chat", "--json", "show storage")
+    assert "critical" in storage and "Storage issues 1" in storage and "/dev/" not in storage

@@ -177,7 +177,8 @@ def _demo_readings(store: StateStore, backup: bool, battery: bool, disk: bool, m
                               "active_wan": "WAN2" if backup else "WAN1", "wan1_up": not backup,
                           }})
     store.record_snapshot("power", "ups", "degraded" if battery else "healthy", "Sample UPS",
-                          {"metrics": {"status": "OB" if battery else "OL",
+                          {"metrics": {"ups_status": "OB DISCHRG" if battery else "OL CHRG",
+                                       "on_battery": battery, "low_battery": False,
                                        "battery_charge_pct": 72 if battery else 100,
                                        "battery_runtime_s": 1080 if battery else 3600}})
 
