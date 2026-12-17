@@ -1,13 +1,39 @@
-"""Read-only storage, hardware RAID (PERC/MegaRAID), SMART, and UPS power parsers."""
+"""Read-only storage, hardware RAID (PERC/MegaRAID), SMART, and UPS power parsers (fail-closed)."""
 
 from __future__ import annotations
 
 import json
-from typing import Any
+import re
+import subprocess
+from typing import Any, Callable
+
+from clawops.adapters.base import HealthStatus, TargetHealth
+from clawops.config import StorageProbeConfig, UpsTargetConfig
+
+_UPS_SPEC_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._:-]+$")
+_DEV_PATH_RE = re.compile(r"^/dev/[a-zA-Z0-9_-]{1,32}$")
+_ALLOWED_PERCCLI_BINS = frozenset({"perccli", "perccli64", "storcli", "storcli64"})
+
+
+def _default_probe_run(cmd: list[str]) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+        return proc.returncode, (proc.stdout or proc.stderr or "").strip()
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        return 127, str(exc)
+
+
+def _safe_float(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    try:
+        return float(raw.strip())
+    except (ValueError, TypeError):
+        return None
 
 
 def parse_upsc_output(output: str) -> dict[str, Any]:
-    """Parse `upsc <ups>@localhost` NUT output for UPS online/on-battery update gating."""
+    """Parse `upsc <ups>@localhost` NUT output safely even with 'n/a' fields (Audit #6 D8)."""
     kv: dict[str, str] = {}
     for line in output.splitlines():
         if ":" not in line:
@@ -19,8 +45,8 @@ def parse_upsc_output(output: str) -> dict[str, Any]:
     tokens = set(raw_status.split())
     on_battery = "OB" in tokens
     low_battery = "LB" in tokens
-    charge = float(kv["battery.charge"]) if "battery.charge" in kv else None
-    runtime_s = float(kv["battery.runtime"]) if "battery.runtime" in kv else None
+    charge = _safe_float(kv.get("battery.charge"))
+    runtime_s = _safe_float(kv.get("battery.runtime"))
     return {
         "status": raw_status,
         "on_battery": on_battery,
@@ -31,14 +57,36 @@ def parse_upsc_output(output: str) -> dict[str, Any]:
 
 
 def parse_perccli_json(raw_json: str) -> dict[str, Any]:
-    """Parse `perccli /call show J` or `storcli /call show J` read-only JSON."""
+    """Parse `perccli /call show J` or `storcli /call show J` read-only JSON (Audit #6 D9)."""
     data = json.loads(raw_json)
+    controllers = data.get("Controllers") if isinstance(data, dict) else None
+    if not isinstance(controllers, list) or not controllers:
+        return {
+            "healthy": False,
+            "degraded_vds": [],
+            "failed_pds": [],
+            "bbu_issues": ["no controllers in perccli response"],
+        }
+
     degraded_vds: list[str] = []
     failed_pds: list[str] = []
     bbu_issues: list[str] = []
+    cmd_failures: list[str] = []
 
-    for ctrl in data.get("Controllers", []):
-        resp = ctrl.get("Response Data", {})
+    for ctrl in controllers:
+        if not isinstance(ctrl, dict):
+            cmd_failures.append("invalid controller entry")
+            continue
+        cmd_status = ctrl.get("Command Status")
+        if isinstance(cmd_status, dict):
+            st = str(cmd_status.get("Status", "")).lower()
+            if st and st != "success":
+                cmd_failures.append(str(cmd_status.get("Description", st)))
+                continue
+        resp = ctrl.get("Response Data")
+        if not isinstance(resp, dict):
+            cmd_failures.append("missing Response Data")
+            continue
         for vd in resp.get("VD LIST", []):
             state = str(vd.get("State", "Optl"))
             if state.lower() not in ("optl", "optimal"):
@@ -52,34 +100,218 @@ def parse_perccli_json(raw_json: str) -> dict[str, Any]:
             if state.lower() not in ("optimal", "ok"):
                 bbu_issues.append(state)
 
-    healthy = not (degraded_vds or failed_pds or bbu_issues)
+    healthy = not (degraded_vds or failed_pds or bbu_issues or cmd_failures)
     return {
         "healthy": healthy,
         "degraded_vds": degraded_vds,
         "failed_pds": failed_pds,
         "bbu_issues": bbu_issues,
+        "command_failures": cmd_failures,
     }
 
 
 def parse_smartctl_json(raw_json: str) -> dict[str, Any]:
-    """Parse `smartctl -a -j /dev/<disk>` read-only JSON across NVMe & SATA/SAS."""
+    """Parse `smartctl -a -j /dev/<disk>` JSON across NVMe & SATA/SAS (Audit #6 D9b, D9c)."""
     data = json.loads(raw_json)
-    passed = bool(data.get("smart_status", {}).get("passed", True))
-    temp_c = data.get("temperature", {}).get("current")
-    nvme_log = data.get("nvme_smart_health_information_log", {})
+    if not isinstance(data, dict):
+        return {
+            "passed": False,
+            "temp_c": None,
+            "percentage_used": None,
+            "media_errors": 0,
+            "reallocated_sectors": 0,
+            "healthy": False,
+        }
+
+    smartctl_meta = data.get("smartctl") if isinstance(data.get("smartctl"), dict) else {}
+    exit_status = int(smartctl_meta.get("exit_status", 0) or 0)
+    smart_status_obj = data.get("smart_status")
+    has_smart_status = isinstance(smart_status_obj, dict) and "passed" in smart_status_obj
+    passed = bool(smart_status_obj.get("passed")) if has_smart_status else False
+
+    temp_c = (data.get("temperature") or {}).get("current")
+    nvme_log = data.get("nvme_smart_health_information_log") or {}
     pct_used = nvme_log.get("percentage_used")
-    media_errors = int(nvme_log.get("media_errors", 0))
+    media_errors = int(nvme_log.get("media_errors", 0) or 0)
 
     reallocated = 0
-    for attr in data.get("ata_smart_attributes", {}).get("table", []):
+    for attr in (data.get("ata_smart_attributes") or {}).get("table", []):
         if attr.get("name") in ("Reallocated_Sector_Ct", "Current_Pending_Sector"):
-            reallocated += int(attr.get("raw", {}).get("value", 0))
+            reallocated += int((attr.get("raw") or {}).get("value", 0) or 0)
 
+    nvme_eol = pct_used is not None and int(pct_used) >= 100
+    healthy = (
+        exit_status == 0
+        and has_smart_status
+        and passed
+        and media_errors == 0
+        and reallocated == 0
+        and not nvme_eol
+    )
     return {
         "passed": passed,
         "temp_c": float(temp_c) if temp_c is not None else None,
         "percentage_used": int(pct_used) if pct_used is not None else None,
         "media_errors": media_errors,
         "reallocated_sectors": reallocated,
-        "healthy": passed and media_errors == 0 and reallocated == 0,
+        "healthy": healthy,
     }
+
+
+class UpsAdapter:
+    """Read-only NUT (`upsc`) UPS power monitor (P1-1)."""
+
+    def __init__(
+        self,
+        target: UpsTargetConfig,
+        run_fn: Callable[[list[str]], tuple[int, str]] | None = None,
+    ) -> None:
+        self.target = target
+        self._run = run_fn or _default_probe_run
+
+    def poll(self) -> TargetHealth:
+        spec = self.target.ups_spec.strip()
+        if not _UPS_SPEC_RE.match(spec) or spec.startswith("-"):
+            return TargetHealth(
+                target_id=self.target.name,
+                source="ups",
+                status=HealthStatus.UNKNOWN,
+                summary=f"invalid ups_spec: {spec!r}",
+                metrics={"on_battery": False},
+            )
+        rc, out = self._run(["upsc", spec])
+        if rc != 0 or not out.strip():
+            return TargetHealth(
+                target_id=self.target.name,
+                source="ups",
+                status=HealthStatus.UNKNOWN,
+                summary=f"upsc probe failed (rc={rc})",
+                metrics={"on_battery": False},
+            )
+        parsed = parse_upsc_output(out)
+        on_battery = bool(parsed["on_battery"])
+        low_battery = bool(parsed["low_battery"])
+        raw_status = str(parsed["status"])
+        charge = parsed["battery_charge_pct"]
+        runtime = parsed["battery_runtime_s"]
+
+        if raw_status == "UNKNOWN":
+            status = HealthStatus.UNKNOWN
+            summary = "ups.status missing from upsc output"
+        elif low_battery:
+            status = HealthStatus.CRITICAL
+            summary = f"UPS LOW BATTERY ({raw_status}, charge={charge}%) — lockdown active"
+        elif on_battery:
+            status = HealthStatus.DEGRADED
+            summary = f"UPS ON BATTERY ({raw_status}, charge={charge}%, runtime={runtime}s) — updates deferred"
+        else:
+            status = HealthStatus.HEALTHY
+            summary = f"UPS online ({raw_status}, charge={charge}%)"
+
+        return TargetHealth(
+            target_id=self.target.name,
+            source="ups",
+            status=status,
+            summary=summary,
+            metrics={
+                "ups_status": raw_status,
+                "on_battery": on_battery,
+                "low_battery": low_battery,
+                "battery_charge_pct": charge,
+                "battery_runtime_s": runtime,
+            },
+            details=parsed,
+        )
+
+
+class StorageAdapter:
+    """Opt-in read-only PERC/MegaRAID (`perccli`) and NVMe/SATA SMART (`smartctl`) adapter (P1-2)."""
+
+    def __init__(
+        self,
+        target: StorageProbeConfig,
+        run_fn: Callable[[list[str]], tuple[int, str]] | None = None,
+    ) -> None:
+        self.target = target
+        self._run = run_fn or _default_probe_run
+
+    def poll(self) -> TargetHealth:
+        issues: list[str] = []
+        probe_errors: list[str] = []
+        probes_succeeded = 0
+        details: dict[str, Any] = {}
+
+        if self.target.check_perccli:
+            if self.target.perccli_bin not in _ALLOWED_PERCCLI_BINS:
+                probe_errors.append(f"unsupported perccli binary: {self.target.perccli_bin!r}")
+            else:
+                rc, out = self._run([self.target.perccli_bin, "/call", "show", "J"])
+                if rc != 0 or not out.strip():
+                    probe_errors.append(f"{self.target.perccli_bin} failed (rc={rc})")
+                else:
+                    try:
+                        raid = parse_perccli_json(out)
+                        probes_succeeded += 1
+                        details["raid"] = raid
+                        if not raid["healthy"]:
+                            parts = (
+                                raid.get("degraded_vds", [])
+                                + raid.get("failed_pds", [])
+                                + raid.get("bbu_issues", [])
+                                + raid.get("command_failures", [])
+                            )
+                            issues.append(f"RAID unhealthy ({', '.join(parts) or 'unknown'})")
+                    except (ValueError, TypeError) as exc:
+                        probe_errors.append(f"perccli invalid JSON: {exc}")
+
+        smart_results: dict[str, Any] = {}
+        for dev in self.target.smart_devices:
+            clean_dev = dev.strip()
+            if not _DEV_PATH_RE.match(clean_dev):
+                probe_errors.append(f"invalid device path: {clean_dev!r}")
+                continue
+            rc, out = self._run(["smartctl", "-a", "-j", clean_dev])
+            if not out.strip():
+                probe_errors.append(f"smartctl {clean_dev} empty output (rc={rc})")
+                continue
+            try:
+                smart = parse_smartctl_json(out)
+                probes_succeeded += 1
+                smart_results[clean_dev] = smart
+                if not smart["healthy"]:
+                    issues.append(
+                        f"SMART unhealthy on {clean_dev} "
+                        f"(passed={smart['passed']}, used={smart['percentage_used']}%, "
+                        f"media_err={smart['media_errors']}, realloc={smart['reallocated_sectors']})"
+                    )
+            except (ValueError, TypeError) as exc:
+                probe_errors.append(f"smartctl {clean_dev} invalid JSON: {exc}")
+
+        if smart_results:
+            details["smart"] = smart_results
+
+        if issues:
+            status = HealthStatus.CRITICAL
+            summary = "; ".join(issues + probe_errors)
+        elif probes_succeeded == 0:
+            status = HealthStatus.UNKNOWN
+            summary = "; ".join(probe_errors) if probe_errors else "no storage probes configured"
+        elif probe_errors:
+            status = HealthStatus.DEGRADED
+            summary = "; ".join(probe_errors)
+        else:
+            status = HealthStatus.HEALTHY
+            summary = f"storage healthy ({probes_succeeded} probe(s) passed)"
+
+        return TargetHealth(
+            target_id=self.target.name,
+            source="storage",
+            status=status,
+            summary=summary,
+            metrics={
+                "probes_succeeded": probes_succeeded,
+                "issue_count": len(issues),
+                "error_count": len(probe_errors),
+            },
+            details=details,
+        )

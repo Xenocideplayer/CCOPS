@@ -86,6 +86,26 @@ class WorkstationTargetConfig(BaseModel):
     check_smart: bool = False
 
 
+class UpsTargetConfig(BaseModel):
+    """Opt-in NUT (`upsc`) UPS power monitoring & OpenShell lockdown trigger (P1-1)."""
+
+    enabled: bool = False
+    name: str = "rack-ups"
+    ups_spec: str = "ups@localhost"
+    lockdown_sandbox: str | None = None
+    lockdown_policy_path: Path = Path("openshell/policy-wan2-lockdown.yaml")
+
+
+class StorageProbeConfig(BaseModel):
+    """Opt-in read-only PERC/MegaRAID (`perccli`) & NVMe/SATA SMART (`smartctl`) probes (P1-2)."""
+
+    enabled: bool = False
+    name: str = "local-storage"
+    check_perccli: bool = False
+    perccli_bin: Literal["perccli", "perccli64", "storcli", "storcli64"] = "perccli"
+    smart_devices: list[str] = Field(default_factory=list)
+
+
 class OllamaTierConfig(BaseModel):
     """Configuration for local Ollama inference tiers (CPU Tier-1 + GPU Tier-2)."""
 
@@ -158,6 +178,8 @@ class ClawOpsConfig(BaseModel):
     headscale: HeadscaleTargetConfig | None = None
     remote_nodes: list[RemoteNodeConfig] = Field(default_factory=list)
     workstation: WorkstationTargetConfig = Field(default_factory=WorkstationTargetConfig)
+    ups: UpsTargetConfig = Field(default_factory=UpsTargetConfig)
+    storage_probe: StorageProbeConfig = Field(default_factory=StorageProbeConfig)
     ollama: OllamaTierConfig = Field(default_factory=OllamaTierConfig)
     gating: PolicyGatingConfig = Field(default_factory=PolicyGatingConfig)
     self_update: SelfUpdateConfig = Field(default_factory=SelfUpdateConfig)

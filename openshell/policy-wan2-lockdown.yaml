@@ -1,8 +1,6 @@
-# ClawOps NVIDIA OpenShell Policy — WAN2 Failover Lockdown (version: 1)
-# Hot-reloaded onto live sandboxes via `openshell policy set <sandbox> --policy openshell/policy-wan2-lockdown.yaml`
-# whenever UniFi Dual-WAN fails over to backup ISP (WAN2).
-# Removes POST /canary/deploy and POST /canary/snapshot at the L7 proxy layer while keeping
-# read-only telemetry and emergency POST /canary/rollback intact.
+# ClawOps NVIDIA OpenShell Policy — WAN2 / UPS Failover Lockdown (version: 1)
+# Hot-reloaded onto live sandboxes via `openshell policy set --policy openshell/policy-wan2-lockdown.yaml --wait`
+# whenever UniFi Dual-WAN fails over to backup ISP (WAN2) or UPS switches to battery (OB).
 
 version: 1
 
@@ -28,7 +26,7 @@ filesystem_policy:
     - /var/tmp
 
 landlock:
-  compatibility: best_effort
+  compatibility: hard_requirement
 
 network_policies:
   idrac_readonly:
@@ -45,7 +43,25 @@ network_policies:
         rules:
           - allow:
               method: GET
-              path: "/*/redfish/v1/**"
+              path: "/*/redfish/v1/Chassis"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Chassis/**"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Systems"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Systems/**"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Managers"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Managers/*"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Managers/*/LogServices/Sel/Entries"
     binaries:
       - path: /usr/local/bin/python3.12
       - path: /usr/local/bin/python3
@@ -66,7 +82,7 @@ network_policies:
         rules:
           - allow:
               method: GET
-              path: "/proxy/network/api/s/*/stat/**"
+              path: "/proxy/network/api/s/*/stat/health"
     binaries:
       - path: /usr/local/bin/python3.12
       - path: /usr/local/bin/python3
@@ -87,7 +103,16 @@ network_policies:
         rules:
           - allow:
               method: GET
-              path: "/api2/json/nodes/**"
+              path: "/api2/json/nodes/*/status"
+          - allow:
+              method: GET
+              path: "/api2/json/nodes/*/disks/zfs"
+          - allow:
+              method: GET
+              path: "/api2/json/nodes/*/apt/update"
+          - allow:
+              method: GET
+              path: "/api2/json/nodes/*/syslog"
           - allow:
               method: GET
               path: "/canary/**"
@@ -121,23 +146,6 @@ network_policies:
           - allow:
               method: POST
               path: "/api/chat"
-    binaries:
-      - path: /usr/local/bin/python3.12
-      - path: /usr/local/bin/python3
-      - path: /usr/bin/python3
-      - path: /usr/bin/curl
-
-  discord_webhook:
-    name: discord-operator-alerts
-    endpoints:
-      - host: discord.com
-        port: 443
-        protocol: rest
-        enforcement: enforce
-        rules:
-          - allow:
-              method: POST
-              path: "/api/webhooks/**"
     binaries:
       - path: /usr/local/bin/python3.12
       - path: /usr/local/bin/python3

@@ -1,4 +1,4 @@
-"""Strictly read-only Headscale control-plane adapter (node discovery, online & key-expiry health)."""
+"""Strictly read-only Headscale control-plane adapter (fail-closed on missing 'nodes' list)."""
 
 from __future__ import annotations
 
@@ -60,13 +60,24 @@ class HeadscaleAdapter:
         try:
             resp = client.get("/api/v1/node")
             resp.raise_for_status()
-            nodes: list[dict[str, Any]] = resp.json().get("nodes", [])
+            body = resp.json()
+            # Audit #6 D7: missing or non-list 'nodes' field must fail closed as UNKNOWN
+            if not isinstance(body, dict) or not isinstance(body.get("nodes"), list):
+                return TargetHealth(
+                    target_id=self.target.name,
+                    source="headscale",
+                    status=HealthStatus.UNKNOWN,
+                    summary="headscale response missing 'nodes' list",
+                )
+            nodes: list[dict[str, Any]] = body["nodes"]
 
             offline_nodes: list[str] = []
             expired_keys: list[str] = []
             expiring_soon: list[str] = []
 
             for node in nodes:
+                if not isinstance(node, dict):
+                    continue
                 name = str(node.get("givenName") or node.get("name") or "unknown")
                 if not bool(node.get("online", False)):
                     offline_nodes.append(name)

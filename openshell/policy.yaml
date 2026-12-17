@@ -1,5 +1,5 @@
 # ClawOps NVIDIA OpenShell Sandbox Policy (version: 1)
-# Enforces Landlock filesystem isolation + default-deny egress + L7 REST method/path rules.
+# Enforces hard-required Landlock filesystem isolation + default-deny egress + narrowed L7 REST rules.
 # Validate offline with: openshell policy lint openshell/policy.yaml
 
 version: 1
@@ -26,14 +26,15 @@ filesystem_policy:
     - /var/tmp
 
 landlock:
-  compatibility: best_effort
+  compatibility: hard_requirement
 
 # Process identity is intentionally omitted so OpenShell automatically drops
 # privileges to the pinned image's non-root USER (never root).
 
 network_policies:
-  # 1. Dell PowerEdge R730 iDRAC 8 (Redfish) — STRICTLY READ-ONLY
-  #    Allows thermal/power/system/SEL GET probes; blocks POST ComputerSystem.Reset / ForceOff.
+  # 1. Dell PowerEdge R730 iDRAC 8 (Redfish) — STRICTLY READ-ONLY TELEMETRY
+  #    Allows thermal/power/system/SEL GET probes only; excludes AccountService/SessionService
+  #    and blocks POST ComputerSystem.Reset / ForceOff.
   idrac_readonly:
     name: idrac-readonly-telemetry
     endpoints:
@@ -48,7 +49,25 @@ network_policies:
         rules:
           - allow:
               method: GET
-              path: "/*/redfish/v1/**"
+              path: "/*/redfish/v1/Chassis"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Chassis/**"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Systems"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Systems/**"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Managers"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Managers/*"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Managers/*/LogServices/Sel/Entries"
     binaries:
       - path: /usr/local/bin/python3.12
       - path: /usr/local/bin/python3
@@ -56,7 +75,6 @@ network_policies:
       - path: /usr/bin/curl
 
   # 2. UniFi Controller Dual-WAN — STRICTLY READ-ONLY
-  #    Allows WAN1/WAN2 failover state reads; blocks firewall/WAN/VLAN mutations.
   unifi_readonly:
     name: unifi-dual-wan-readonly
     endpoints:
@@ -71,7 +89,7 @@ network_policies:
         rules:
           - allow:
               method: GET
-              path: "/proxy/network/api/s/*/stat/**"
+              path: "/proxy/network/api/s/*/stat/health"
     binaries:
       - path: /usr/local/bin/python3.12
       - path: /usr/local/bin/python3
@@ -79,7 +97,8 @@ network_policies:
       - path: /usr/bin/curl
 
   # 3. Proxmox VE + Allowlisted Canary Service
-  #    Read-only node/ZFS/update status + POST strictly limited to /canary/{snapshot,deploy,rollback}.
+  #    Narrowed to exact read-only node telemetry paths (blocks guest-agent file-read & vncwebsocket)
+  #    + POST strictly limited to /canary/{snapshot,deploy,rollback}.
   proxmox_canary:
     name: proxmox-and-canary-scoped
     endpoints:
@@ -94,7 +113,16 @@ network_policies:
         rules:
           - allow:
               method: GET
-              path: "/api2/json/nodes/**"
+              path: "/api2/json/nodes/*/status"
+          - allow:
+              method: GET
+              path: "/api2/json/nodes/*/disks/zfs"
+          - allow:
+              method: GET
+              path: "/api2/json/nodes/*/apt/update"
+          - allow:
+              method: GET
+              path: "/api2/json/nodes/*/syslog"
           - allow:
               method: GET
               path: "/canary/**"
@@ -113,7 +141,9 @@ network_policies:
       - path: /usr/bin/python3
       - path: /usr/bin/curl
 
-  # 4. Local Ollama Inference (CPU Tier-1 / GPU Tier-2)
+  # 4. Local Ollama Inference (CPU Tier-1 / Gatekeeper 3B / GPU Tier-2)
+  #    Note: External webhook egress (e.g., Discord) is intentionally NOT opened to wildcard
+  #    paths here; notifications run on the host or via a webhook-ID-pinned local policy.
   local_ollama:
     name: local-ollama-inference
     endpoints:
@@ -135,25 +165,6 @@ network_policies:
           - allow:
               method: POST
               path: "/api/chat"
-    binaries:
-      - path: /usr/local/bin/python3.12
-      - path: /usr/local/bin/python3
-      - path: /usr/bin/python3
-      - path: /usr/bin/curl
-
-  # 5. Scoped Operator Notifications (Discord Webhook Only)
-  #    All other external hosts (e.g., example.com, arbitrary exfiltration endpoints) are DENIED by default.
-  discord_webhook:
-    name: discord-operator-alerts
-    endpoints:
-      - host: discord.com
-        port: 443
-        protocol: rest
-        enforcement: enforce
-        rules:
-          - allow:
-              method: POST
-              path: "/api/webhooks/**"
     binaries:
       - path: /usr/local/bin/python3.12
       - path: /usr/local/bin/python3

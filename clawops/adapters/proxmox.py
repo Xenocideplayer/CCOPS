@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 import httpx
 
 from clawops.adapters.base import HealthStatus, MutationRefusedError, TargetHealth
 from clawops.config import ClawOpsConfig, ProxmoxTargetConfig
+
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+
+
+def _validate_canary_token(value: str, label: str) -> str:
+    clean = value.strip()
+    if not _SAFE_TOKEN_RE.match(clean) or ".." in clean:
+        raise ValueError(f"Invalid canary {label}: {value!r}")
+    return clean
 
 
 class ProxmoxAdapter:
@@ -61,6 +71,9 @@ class ProxmoxAdapter:
             uptime_s = int(node_data.get("uptime", 0))
 
             zfs_degraded: list[str] = []
+            subcheck_errors: list[str] = []
+
+            # Audit #6 D11: non-200 on enabled ZFS/apt sub-checks must not silently report HEALTHY
             if self.target.check_zfs:
                 zfs_resp = client.get(f"/api2/json/nodes/{node}/disks/zfs")
                 if zfs_resp.status_code == 200:
@@ -68,12 +81,16 @@ class ProxmoxAdapter:
                         health = str(pool.get("health", "ONLINE")).upper()
                         if health != "ONLINE":
                             zfs_degraded.append(f"{pool.get('name', 'zfs')}:{health}")
+                else:
+                    subcheck_errors.append(f"zfs HTTP {zfs_resp.status_code}")
 
             pending_updates = 0
             if self.target.check_updates:
                 upd_resp = client.get(f"/api2/json/nodes/{node}/apt/update")
                 if upd_resp.status_code == 200:
                     pending_updates = len(upd_resp.json().get("data", []))
+                else:
+                    subcheck_errors.append(f"apt/update HTTP {upd_resp.status_code}")
 
             logs: list[str] = []
             logs_resp = client.get(f"/api2/json/nodes/{node}/syslog", params={"limit": 50})
@@ -86,14 +103,9 @@ class ProxmoxAdapter:
             canary_info: dict[str, Any] = {}
             canary_unhealthy = False
             if self.target.canary_service_url:
-                c_resp = client.get(f"{self.target.canary_service_url.rstrip('/')}/health")
-                if c_resp.status_code != 200:
-                    canary_unhealthy = True
-                try:
-                    canary_info = c_resp.json()
-                except ValueError:
-                    canary_info = {"status": "error", "http_code": c_resp.status_code}
-                for line in canary_info.get("recent_logs", []):
+                canary_ok, canary_info = self.get_canary_health()
+                canary_unhealthy = not canary_ok
+                for line in (canary_info.get("recent_logs", []) if isinstance(canary_info, dict) else []):
                     logs.append(str(line))
 
             status = HealthStatus.HEALTHY
@@ -106,6 +118,10 @@ class ProxmoxAdapter:
                 reasons.append(
                     f"canary {canary_info.get('version', '?')} unhealthy (HTTP {canary_info.get('http_code', 503)})"
                 )
+            if subcheck_errors:
+                if status == HealthStatus.HEALTHY:
+                    status = HealthStatus.DEGRADED
+                reasons.append(f"sub-check failed: {', '.join(subcheck_errors)}")
             if cpu_pct >= 90.0 or mem_pct >= 92.0:
                 if status == HealthStatus.HEALTHY:
                     status = HealthStatus.DEGRADED
@@ -134,6 +150,7 @@ class ProxmoxAdapter:
                 details={
                     "node": node,
                     "zfs_degraded": zfs_degraded,
+                    "subcheck_errors": subcheck_errors,
                     "canary": canary_info,
                 },
             )
@@ -156,7 +173,7 @@ class ProxmoxAdapter:
             )
 
     def get_canary_health(self) -> tuple[bool, dict[str, Any]]:
-        """Check canary /health endpoint."""
+        """Check canary /health endpoint; fail closed on missing healthy=True, bad body, or errors (D12)."""
         if not self.target.canary_service_url:
             return False, {"error": "no canary_service_url configured"}
         client, owns_client = self._get_client()
@@ -165,8 +182,13 @@ class ProxmoxAdapter:
             try:
                 body = resp.json()
             except ValueError:
-                body = {"raw": resp.text}
-            return resp.status_code == 200 and body.get("healthy", True), body
+                return False, {"error": "non-json canary response", "http_code": resp.status_code}
+            if not isinstance(body, dict):
+                return False, {"error": "non-object canary response", "http_code": resp.status_code}
+            is_healthy = resp.status_code == 200 and body.get("healthy") is True
+            return is_healthy, body
+        except Exception as exc:
+            return False, {"error": f"canary unreachable: {exc}"}
         finally:
             if owns_client:
                 client.close()
@@ -191,13 +213,14 @@ class ProxmoxAdapter:
     def deploy_canary(self, version: str, mutable_target_id: str = "canary-app") -> dict[str, Any]:
         """Deploy a target version to an explicitly allowlisted canary service."""
         self._require_allowlisted(mutable_target_id)
+        clean_version = _validate_canary_token(version, "version")
         if not self.target.canary_service_url:
             raise ValueError("canary_service_url is not configured")
         client, owns_client = self._get_client()
         try:
             resp = client.post(
                 f"{self.target.canary_service_url.rstrip('/')}/deploy",
-                json={"target": mutable_target_id, "version": version},
+                json={"target": mutable_target_id, "version": clean_version},
             )
             resp.raise_for_status()
             return resp.json()
@@ -210,13 +233,18 @@ class ProxmoxAdapter:
     ) -> dict[str, Any]:
         """Roll back an explicitly allowlisted canary service to its previous snapshot."""
         self._require_allowlisted(mutable_target_id)
+        clean_snap = (
+            _validate_canary_token(snapshot_id, "snapshot_id")
+            if snapshot_id is not None
+            else None
+        )
         if not self.target.canary_service_url:
             raise ValueError("canary_service_url is not configured")
         client, owns_client = self._get_client()
         try:
             resp = client.post(
                 f"{self.target.canary_service_url.rstrip('/')}/rollback",
-                json={"target": mutable_target_id, "snapshot_id": snapshot_id},
+                json={"target": mutable_target_id, "snapshot_id": clean_snap},
             )
             resp.raise_for_status()
             return resp.json()
