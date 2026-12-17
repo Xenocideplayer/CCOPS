@@ -1,0 +1,57 @@
+// OpenClaw Gateway Configuration for ClawOps
+// Copy/merge into ~/.openclaw/openclaw.json5 after running `openclaw onboard`.
+// Never commit real Discord tokens or private LAN IPs.
+{
+  plugins: {
+    entries: {
+      openshell: {
+        enabled: true,
+        config: {
+          mode: "mirror",
+          policyPath: "./openshell/policy.yaml",
+          gateway: "openshell",
+        },
+      },
+    },
+  },
+
+  agents: {
+    defaults: {
+      model: {
+        // Local Tier-2 Supervisor via Ollama (switch to "ollama/qwen3:14b" if preferred)
+        primary: "ollama/qwen2.5:14b",
+      },
+      sandbox: {
+        backend: "openshell",
+        mode: "non-main",
+        workspaceAccess: "rw",
+      },
+      skills: {
+        dirs: ["./openclaw/skills"],
+      },
+    },
+  },
+
+  models: {
+    providers: {
+      ollama: {
+        baseUrl: "http://127.0.0.1:11434/v1",
+        apiKey: "ollama-local",
+        models: [
+          { id: "qwen2.5:14b", name: "Qwen 2.5 14B (Local Tier-2)" },
+          { id: "qwen3:14b", name: "Qwen 3 14B (Local Tier-2 Alt)" },
+          { id: "qwen2.5:1.5b", name: "Qwen 2.5 1.5B (CPU Tier-1)" },
+        ],
+      },
+    },
+  },
+
+  channels: {
+    discord: {
+      enabled: true,
+      // Provide DISCORD_BOT_TOKEN via OpenShell credential provider or host systemd EnvironmentFile
+      token: "${DISCORD_BOT_TOKEN}",
+      allowFrom: ["${DISCORD_OPERATOR_USER_ID}"],
+    },
+  },
+}
