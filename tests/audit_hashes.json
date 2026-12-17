@@ -1,3 +1,4 @@
 {
-  "tests/audit1_repro.py": "c31c280a936773d4004b09f51eb89ce74f78588d7d9ab491fbbf5821859975b4"
+  "tests/audit1_repro.py": "c31c280a936773d4004b09f51eb89ce74f78588d7d9ab491fbbf5821859975b4",
+  "tests/audit2_repro.py": "52ccc3fcc574e524edd749c3e57243f0be2a237a66e85e526a596ecaaa344916"
 }
