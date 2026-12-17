@@ -16,11 +16,13 @@ htmlcov/
 *.db-shm
 *.log
 
-# Secrets (never commit)
+# Secrets & local hardware configs (never commit)
 .env
 *.key
 *.pem
 *.token
+config/clawops.local.yaml
+openshell/policy.local*.yaml
 
 # Unsanitized hardware captures and scratch work
 captures/raw/
