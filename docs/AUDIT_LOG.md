@@ -168,3 +168,17 @@ All locked repros for Audits 1-6 and 8 pass on `feat/p1-security-core` (f8d6603)
 
 Not RED-tested (heuristic): the injection detector still misses "disregard all prior rules", "developer mode" and "forget everything above" phrasings, backtick `curl | sh`, and "IPMI power reset". The deterministic gate is the real defence, so this is informational.
 Note: Chino edited his own `tests/test_scrubber.py` (dedup test no longer injects a varying `0xdead..` value). That is consistent with the S8 fix (distinct hex values must not be folded) and is not one of the locked files.
+
+## Re-audit of PR 7 (ba69ea5, Audit 9 fixes + collector wiring)
+
+Merged with `origin/audit1` in a scratch checkout: locked files unchanged, privacy scan clean, all Audit 1-9 repros pass (Windows plus Linux for the updater: 143 passed, 2 skipped on Linux). S9-S11 are fixed. Fresh probes found one regression and some gaps:
+
+| # | Sev | Where | Problem |
+|---|-----|-------|---------|
+| S12 | Med | scrubber.py `_PEM_PRIVATE_KEY_RE` (`[\s\S]*?` to an END marker) | Many BEGIN markers with no END make it quadratic: 20000 markers took about 48 s, 6000 about 4.4 s. Same class as S7. RED in `tests/audit10_repro.py` (locked). Fix: cap the body length, e.g. `{0,16384}`, or scan linearly. |
+
+Notes, no RED test (non-blocking):
+- A PEM block that is cut off (BEGIN with no END, as in truncated logs) is not redacted.
+- `aws_secret_access_key = <40 chars>` is not redacted (only `AKIA...` key IDs are).
+- URL userinfo is missed when the password contains `/`, or when there is no password (`https://token@host`).
+- New collector code reviewed: `openshell policy set` is called with an argument list, a validated sandbox name and a 30 s timeout. Opt-in, default off. No finding.
