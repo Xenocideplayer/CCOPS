@@ -71,13 +71,39 @@ The console uses metrics that are present in the stored snapshots. Disk inspecti
 
 The existing `tui` and default `status` commands **poll configured systems** and can trigger collector webhooks. The `--no-llm` flag only disables model triage. Keep full `status --json` and `gate` output local. Gate history saves the verdict and stage without the submitted text. Check the canary result's `final_phase` and `committed` fields. Both a deferral and a rollback can return exit code zero.
 
-## OpenClaw integration draft
+## OpenClaw sandbox simulator
 
-[The template](openclaw/openclaw.json5) is for a dedicated test gateway. Review it before merging into a local configuration. Keep Discord disabled while testing.
+The [test template](openclaw/openclaw.json5) selects the [simulation skill](openclaw/simulator/clawops-simulator/SKILL.md). Keep the separate [stored-data supervisor](openclaw/skills/clawops-supervisor/SKILL.md) out of this profile. Both simulator commands ignore the host configuration and never open the live database. The feed publishes a timestamp and a scenario by atomic file replacement. The query builds the same eight synthetic targets as the demo in memory. It returns JSON with the simulation label and omits sensor details.
 
-- Build the configured image from the combined repository root with `podman build -t localhost/clawops-sandbox:latest -f openshell/Containerfile .` and make it available to the OpenShell runtime. Validating the configuration does not build or start the image.
-- Follow the [OpenShell backend guide](https://docs.openclaw.ai/gateway/openshell) to install the plugin and review the effective sandbox. The policy path is relative to the gateway configuration file. Use an operator-owned policy outside agent workspaces. Verify the packaged CLI and provision a disposable, sanitized state store inside the sandbox.
-- Set [skills.load.extraDirs](https://docs.openclaw.ai/tools/skills-config) to the absolute path of the reviewed skills directory. Check the [Ollama provider](https://docs.openclaw.ai/providers/ollama) and installed model before starting a session. The default remains `ollama/qwen2.5:14b`. The provider list also includes `qwen2.5:3b` for Gatekeeper.
-- Check the [Discord channel settings](https://docs.openclaw.ai/channels/discord) separately. No bot token or operator is configured. Keep credentials outside Git. The collector's optional webhook is independent of this channel.
+### Rehearse without a gateway
+
+In a combined checkout with dependencies installed, run the following in one shell. Use a fresh private directory for each rehearsal.
+
+```sh
+export CLAWOPS_SIM_DIR="$(mktemp -d)"
+uv run clawops sandbox-feed --once
+uv run clawops sandbox-query 'check node 7'
+uv run clawops sandbox-query 'update nodes 1-8'
+uv run clawops sandbox-feed --once --scenario outage
+uv run clawops sandbox-query 'update nodes 1-8'
+uv run clawops sandbox-query review
+```
+
+Normally six rows are available for review. Row 4 is read-only and row 7 reports an expired mesh key and an offline peer. The outage holds all six eligible rows. The review card is an unsent sample. No request approves, queues or runs maintenance.
+
+### Connect a dedicated test gateway
+
+1. Build the image from the combined repository root with `podman build -t localhost/clawops-sandbox:latest -f openshell/Containerfile .` and make it available to the OpenShell runtime. Verify the OpenShell gateway and [Ollama model](https://docs.openclaw.ai/providers/ollama) are available. The template defaults to `ollama/qwen2.5:14b`.
+2. Use an isolated OpenClaw profile. Install the [OpenShell plugin](https://docs.openclaw.ai/gateway/openshell) and apply the template there. In that copy, set `plugins.entries.openshell.config.policy` to the absolute operator-owned path of `openshell/policy.yaml`, and `skills.load.extraDirs` to an array containing the absolute path of `openclaw/simulator`. Keep Discord disabled. Keep host credentials and state stores outside the sandbox.
+3. Run `openclaw config validate`, `openclaw skills info clawops-simulator --json` and `openclaw sandbox explain --json`. Check skill eligibility, OpenShell, session scope, workspace access none and disabled elevation. The profile allows the read and exec tools. A skill is guidance for the model. The execution tool can run other sandbox commands, so use a disposable environment and verify enforcement separately.
+4. Start the test gateway and request simulated fleet status to provision the session. Expect an unavailable response until the feed starts. Identify the matching sandbox with `openclaw sandbox list` and `openshell sandbox list`. In an operator terminal, set `SANDBOX_NAME` to that sandbox and run the following in the foreground.
+
+```sh
+openshell sandbox exec --no-tty "$SANDBOX_NAME" -- clawops sandbox-feed --scenario normal
+```
+
+5. In that same agent session ask why node 7 is critical and preview updates on nodes 1–8. Verify the skill calls and the six reviewable rows. Stop the publisher and wait more than 45 seconds. A new request must report unavailable readings. Restart with `--scenario outage` to show both holds. Return to `normal` and send a new request to verify recovery.
+
+Run one publisher per sandbox. It refreshes every 15 seconds and writes only `/sandbox/.ccops-simulation` by default. Available scenarios are `normal`, `battery`, `wan2`, `outage`, `disk` and `missing`. A missing, malformed, future or expired sample fails closed. A new sandbox needs its own publisher. Configuration validation and local rehearsal alone do not demonstrate live OpenShell enforcement.
 
 See the [two-minute recording guide](docs/DEMO_SCRIPT.md) and [unpublished DEV draft](docs/DEV_SUBMISSION_DRAFT.md).

@@ -179,6 +179,9 @@ def test_dashboard_withholds_flagged_incident(mock_lab):
 def test_template_defaults():
     cfg = json.loads(Path(__file__).with_name("openclaw.json5").read_text())
     assert cfg["channels"]["discord"]["enabled"] is False
+    assert cfg["tools"]["elevated"]["enabled"] is False
+    assert cfg["tools"]["allow"] == cfg["tools"]["sandbox"]["tools"]["allow"] == ["read", "exec"]
+    assert cfg["agents"]["defaults"]["sandbox"]["workspaceAccess"] == "none"
     assert cfg["agents"]["defaults"]["sandbox"]["mode"] == "all"
     sandbox = cfg["plugins"]["entries"]["openshell"]["config"]
     assert sandbox["policy"].endswith("policy.yaml")
@@ -399,3 +402,94 @@ def test_optional_collector_adapters(mock_lab):
     assert "mains" in power and "84% charged" in power
     storage = invoke("chat", "--json", "show storage")
     assert "critical" in storage and "Storage issues 1" in storage and "/dev/" not in storage
+
+
+@pytest.fixture
+def sandbox_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAWOPS_SIM_DIR", str(tmp_path))
+    monkeypatch.setenv("CLAWOPS_CONFIG", str(tmp_path / "missing.yaml"))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Simulator tried to access a host service or store")
+
+    for name in ("load_config", "CollectorEngine", "_build_store", "CommandSafetyGate", "UpdateStateMachine"):
+        monkeypatch.setattr(cli, name, forbidden)
+    return tmp_path
+
+
+def test_sandbox_skill_examples(sandbox_dir):
+    import re
+    import shlex
+
+    root = Path(__file__).parent
+    config = json.loads((root / "openclaw.json5").read_text())
+    assert config["skills"]["load"]["extraDirs"] == ["./openclaw/simulator"]
+    skill = (root / "simulator/clawops-simulator/SKILL.md").read_text(encoding="utf-8")
+    commands = re.findall(r"`(clawops [^`]+)`", skill)
+    assert len(commands) == 9
+    invoke("sandbox-feed", "--once")
+    frame, = sandbox_dir.iterdir()
+    before = frame.read_bytes()
+    for command in commands:
+        binary, verb, request = shlex.split(command)
+        assert (binary, verb) == ("clawops", "sandbox-query")
+        reply = invoke(verb, request)
+        data = json.loads(reply)
+        assert "SIMULATION" in reply and "details" not in data and "node-0" not in reply
+        if request == "review":
+            assert data["allowed_mentions"] == {"parse": []}
+            assert "components" not in data
+        if request == "update nodes 1-8":
+            assert data["groups"] == {"review only": [1, 2, 3, 5, 6, 8], "read-only": [4], "critical": [7]}
+    assert list(sandbox_dir.iterdir()) == [frame] and frame.read_bytes() == before
+
+
+@pytest.mark.parametrize("scenario,expected", [
+    ("battery", "power battery"), ("wan2", "WAN2"), ("outage", "WAN2, power battery"),
+    ("disk", "Degraded"), ("missing", "uplink unknown"),
+])
+def test_sandbox_scenarios_and_recovery(sandbox_dir, scenario, expected):
+    invoke("sandbox-feed", "--once", "--scenario", scenario)
+    reply = invoke("sandbox-query", "update nodes 1-8")
+    assert expected in reply and "No updates queued" in reply
+    invoke("sandbox-feed", "--once")
+    assert "review only" in invoke("sandbox-query", "update node 1")
+
+
+def test_sandbox_refresh_and_expiry(sandbox_dir, monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(cli.time, "time", lambda: now)
+    monkeypatch.setattr(cli.time, "time_ns", lambda: now * 10**9)
+    ticks = []
+
+    def advance(seconds):
+        nonlocal now
+        assert seconds == 15
+        ticks.append(cli._feed_file().read_bytes())
+        if len(ticks) == 2:
+            raise KeyboardInterrupt
+        now += seconds
+
+    monkeypatch.setattr(cli.time, "sleep", advance)
+    invoke("sandbox-feed", code=1)
+    assert ticks[0] != ticks[1]
+    now += 45
+    assert "SIMULATION" in invoke("sandbox-query", "status")
+    now += 1
+    for request in ("update nodes 1-8", "review", "status"):
+        assert "Hold" in invoke("sandbox-query", request, code=1)
+    now -= 47
+    assert "Hold" in invoke("sandbox-query", "status", code=1)
+
+
+def test_sandbox_invalid_data_and_unsupported_requests(sandbox_dir):
+    assert "Hold" in invoke("sandbox-query", "status", code=1)
+    assert not list(sandbox_dir.iterdir())
+    for invalid in (b"private", b"ccops-v1 1800000000000000000 private", b"x" * 100, b"\xff"):
+        cli._feed_file().write_bytes(invalid)
+        result = invoke("sandbox-query", "status", code=1)
+        assert "Hold" in result and "private" not in result
+    invoke("sandbox-feed", "--scenario", "invalid", code=2)
+    invoke("sandbox-feed", "--once")
+    for request in ("card approve", "update nodes 9", "poll", "wan", "sandbox-feed"):
+        assert "Unsupported" in invoke("sandbox-query", request, code=1)

@@ -6,6 +6,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Protocol
 
 from rich import box
 from rich.console import Console, Group
@@ -51,7 +52,14 @@ def _clock(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%H:%M:%S")
 
 
-def recent_decisions(store: StateStore, limit: int = 8) -> list[dict]:
+class PreviewSource(Protocol):
+    """The two read operations required by the operator prompt."""
+
+    def latest_snapshots(self) -> list[dict]: ...
+    def recent_actions(self, limit: int = 20) -> list[dict]: ...
+
+
+def recent_decisions(store: PreviewSource, limit: int = 8) -> list[dict]:
     """Never include raw commands, user scope, model explanations or action details."""
     events = []
     for row in store.recent_actions(limit=50):
@@ -99,7 +107,7 @@ class Fleet:
     battery: str = ""
 
     @classmethod
-    def read(cls, config: ClawOpsConfig, store: StateStore) -> Fleet:
+    def read(cls, config: ClawOpsConfig, store: PreviewSource) -> Fleet:
         rows = store.latest_snapshots()
         now = time.time()
         nodes = [r for r in rows if r["source"] not in ("unifi", "ups")]
@@ -362,7 +370,7 @@ def _inventory(config: ClawOpsConfig, fleet: Fleet, pending: bool) -> dict:
     return {"title": "Pending updates" if pending else "Offline nodes", "lines": lines, "groups": groups}
 
 
-def answer(config: ClawOpsConfig, store: StateStore, fleet: Fleet, request: str) -> dict:
+def answer(config: ClawOpsConfig, store: PreviewSource, fleet: Fleet, request: str) -> dict:
     """Closed grammar. Returns display data only. No execution or approval route."""
     if len(request) > 160:
         raise ValueError("Request too long.")

@@ -22,7 +22,12 @@
       }
     }
   },
-  "skills": { "load": { "extraDirs": ["./openclaw/skills"] } },
+  "tools": {
+    "allow": ["read", "exec"],
+    "elevated": { "enabled": false },
+    "sandbox": { "tools": { "allow": ["read", "exec"] } }
+  },
+  "skills": { "load": { "extraDirs": ["./openclaw/simulator"] } },
   "models": {
     "providers": {
       "ollama": {
