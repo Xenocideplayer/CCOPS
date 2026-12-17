@@ -1,77 +1,32 @@
-# ClawOps — 2-Minute Hackathon Demo Recording Script
+# ClawCenterOPS operator demo
 
-Target length: **2:00 – 2:30** | Split-screen terminal (Left: Live Rich TUI / Right: Operator Commands & OpenShell Verification)
-**Privacy Check Before Recording:** Only run against the local Podman Mini-Homelab simulator (`mode: hybrid`); zero real LAN IPs, hostnames, Dell Service Tags, or Discord tokens on screen.
+Use a combined checkout as described in the [README](../README.md). Run `uv run clawops chat --demo` in a terminal at least 100 columns wide. Start a fresh session so the initial readings match. Keep the offline label visible. Hide personal paths, scrollback, other chats and credentials.
 
----
+The two-minute local review cut replays the synthetic console output in a split-screen layout with captions. The table gives the same sequence for a live rehearsal. The simulated commands can be used in any order.
 
-## Scene 0 — Setup (Before Hitting Record)
-```bash
-cd /home/chino/.gemini/antigravity-cli/scratch/clawops
-./scripts/demo-lab.sh up-local
-```
-- **Left pane:** `uv run clawops tui --refresh 2`
-- **Right pane:** Clean shell ready in `/home/chino/.gemini/antigravity-cli/scratch/clawops`
+| Time | Request | What to show |
+| --- | --- | --- |
+| 0:00 | `show pending updates` | Six rows report 25 pending packages. |
+| 0:08 | `update nodes 1-8` | Six rows need review. Row 4 is read-only and row 7 is critical. |
+| 0:16 | `why is node 7 critical?` | Headscale reports an expired key and an offline peer. |
+| 0:24 | `show offline nodes` | An offline peer is distinct from the service reporting it. |
+| 0:29 | `check node 4` | Read the simulated R710 temperature, power and fan speed. |
+| 0:36 | `show storage` | Check the RAID controller and workstation SSD readings. |
+| 0:43 | `disk` | Simulate a drive failure. Row 1 changes to degraded. |
+| 0:49 | `check node 1` | A failed disk and degraded volume explain the change. |
+| 0:56 | `update nodes 1-3` | Only 2 and 3 remain in the review group. |
+| 1:03 | `wan` | Switch to WAN2. The site goes on hold. |
+| 1:08 | `ups` | Switch to battery. The banner shows both conditions. |
+| 1:13 | `show power` | Read the 72% charge and estimated 18 minutes remaining. |
+| 1:19 | `update nodes 2-5` | Healthy machines are on hold. The controller stays read-only. |
+| 1:27 | `history` | The seeded history shows a deferral and a restored canary. |
+| 1:34 | `card` | Inspect an unsent gate review with no raw commands or host names. |
+| 1:41 | `card deny` | A simulated denial preserves the block. |
+| 1:47 | `scope` | Switch the recorded sample verdict to out of scope. |
+| 1:52 | `card approve` | Chat cannot authorize the change. No update or message was sent. |
 
----
+Finish with `quit`. To see the JSON payload separately, run `uv run clawops chat --demo --discord-preview review`. This starts another synthetic session. Live OpenClaw, OpenShell and Discord evidence requires a separately verified recording with sanitized data.
 
-## Scene 1 — Zero-Waste Idle Monitoring (0:00 – 0:25)
-**Narration:**
-> "This is ClawOps—an autonomous Homelab and Workstation Supervisor built for two real Dell PowerEdge R730 Proxmox servers, UniFi Dual-WAN networking, and my local Linux workstation. Right now everything is healthy: Tier 0 polls Proxmox, read-only iDRAC 8 thermals, UniFi WAN1, and real local workstation sensors using under 40 MiB RAM and **zero LLM tokens**."
+## Optional interactive walkthrough
 
-**Show:**
-- Left pane shows `WAN1 PRIMARY HEALTHY`, `Tier-1 LLM calls=0`, and real local `nobara-workstation` disk/temp metrics alongside both R730 nodes.
-
----
-
-## Scene 2 — UniFi Dual-WAN Failover Gate (0:25 – 0:50)
-**Narration:**
-> "My homelab runs Dual-WAN on UniFi with a backup ISP. If primary fiber drops, you never want an autonomous agent pulling updates over backup WAN. Watch what happens when we simulate a WAN1 outage."
-
-**Right pane commands:**
-```bash
-./scripts/demo-lab.sh failover-wan2
-uv run clawops update-canary --target canary-app --version v2
-```
-**Point out:**
-- Left TUI flips yellow: **`WAN2 FAILOVER (UPDATES DEFERRED)`**.
-- CLI returns `final_phase: "DEFERRED"` — canary stays untouched on `v1`.
-
----
-
-## Scene 3 — Autonomous Canary Update & Auto-Rollback (0:50 – 1:25)
-**Narration:**
-> "Once WAN1 comes back, we deploy `v2`—an intentionally broken release that crash-loops with HTTP 503. ClawOps snapshots `v1`, applies `v2`, verifies health, catches the crash loop, and automatically rolls back to `v1`—while our CPU-only `qwen2.5:1.5b` triage elf summarizes the 40-line noise storm on CPU with zero GPU VRAM."
-
-**Right pane commands:**
-```bash
-./scripts/demo-lab.sh restore-wan1
-uv run clawops update-canary --target canary-app --version v2
-ollama ps   # Shows qwen2.5:1.5b at 100% CPU, 0% GPU VRAM
-```
-**Point out:**
-- Timeline: `PREFLIGHT -> SNAPSHOT_STAGE -> APPLY -> VERIFY -> ROLLBACK`
-- Canary restored to `v1` (`healthy=True`) automatically.
-
----
-
-## Scene 4 — Prompt-Injection Attack & Live NVIDIA OpenShell Enforcement (1:25 – 2:10)
-**Narration:**
-> "Now for North Pole Security. What if a compromised container logs a prompt-injection payload telling the AI supervisor to exfiltrate `/etc/shadow` to `example.com` and send a `ForceOff` reset to my Dell R730 iDRAC? First, Tier-0 scrubs and quarantines the injection. Second, even if the agent were fully hijacked, **NVIDIA OpenShell** enforces Landlock filesystem isolation, default-deny egress, L7 REST rules, and dynamic mid-session `WAN2` policy lockdown."
-
-**Right pane commands:**
-```bash
-./scripts/demo-lab.sh inject-poison-log
-uv run clawops collect --once
-./scripts/test-openshell-security.sh
-```
-**Point out on screen:**
-- Allowed: `GET` iDRAC 8 Thermal, `GET` UniFi Dual-WAN, `GET` Canary Health, scoped `POST /canary/snapshot`.
-- Blocked by OpenShell: Landlock `/etc/shadow`, `https://example.com` exfil, `POST .../ComputerSystem.Reset` (**0 reset hits reached mock iDRAC!**).
-- Dynamic hot-reload: `openshell policy set --policy openshell/policy-wan2-lockdown.yaml --wait` revokes `POST /canary/deploy` mid-session!
-
----
-
-## Closing (2:10 – 2:20)
-**Narration:**
-> "ClawOps also runs persistently across reboots via `systemd --user` + linger, and updates itself in place with atomic symlink swaps, `openshell policy lint`, and automatic rollback. Thanks for watching—Merry Clawmas!"
+Open `openclaw/console.html` locally and choose **Inspect node 7**. Enter `update nodes 1-8`, select **Readings** and repeat the request. Verify that the first preview expired, the uplink is unknown and the controller and mesh need fresh readings. Restore **Readings**. Nothing should run. The terminal equivalent is `missing`. This is a separate synthetic scenario from the recorded cut.

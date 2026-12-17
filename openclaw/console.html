@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>ClawCenterOPS · Fleet overview</title>
+<style>
+:root{color-scheme:dark;--bg:#0a111a;--panel:#101c2a;--inset:#0c1622;--line:#263849;--ink:#ebf4ff;--sub:#a2b6cb;--mint:#5ee3c3;--cyan:#72c8ff;--amber:#ffcb7c;--red:#ff908e;--mono:ui-monospace,"DejaVu Sans Mono",monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,sans-serif}
+button,input{font:inherit;color:inherit}
+button{display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;background:none;border:1px solid transparent;border-radius:7px;padding:7px 11px;font-weight:550}
+button:hover{background:#203348;color:white}
+button:disabled{cursor:default;opacity:.52}
+button:focus-visible,input:focus-visible{outline:3px solid var(--cyan);outline-offset:2px}
+h1,h2,p{margin:0}
+svg{width:19px;height:19px;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;fill:none;flex-shrink:0}
+.wrap{width:min(94%,1420px);margin:auto}
+header{background:#0e1925;border-bottom:1px solid var(--line)}
+.flex,.bar,.brand,.row,.actions,.intro,.tabbar,.composer,.prompt,.metric,.split,.by{display:flex;align-items:center}
+.bar,.intro,.split,.actions{justify-content:space-between;gap:10px}
+.bar{height:66px}
+.brand{gap:11px;font-size:22px;letter-spacing:-.8px;font-weight:720}
+.brand b{color:var(--mint)}
+.brand svg{width:35px;height:35px;stroke-width:3;stroke:var(--mint)}
+.badge,.kicker,.colnames,time{font:600 11px/1.4 var(--mono);letter-spacing:.7px;text-transform:uppercase}
+.badge,.chip{display:inline-flex;align-items:center;gap:7px;border-radius:5px;padding:5px 9px;font-size:12px;white-space:nowrap}
+.badge{background:#183445;color:#95d9ff}
+.badge:before,.dot:before,.chip:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;flex-shrink:0}
+.bar .flex{gap:20px}
+.bar button{color:var(--sub);padding:6px 0;font-size:13px}
+.bar button:hover{background:none;color:var(--mint)}
+.intro{margin:24px 0 18px}
+h1{font-size:30px;letter-spacing:-1px;line-height:1.25}
+h2{font-size:17px;font-weight:660;letter-spacing:-.3px}
+.sub,.kicker,.colnames,time,.activity span{color:var(--sub)}
+#summary{margin-top:5px}
+#summary b{font-weight:570}
+#site{font-weight:600;display:flex;gap:8px;align-items:center}
+.good{color:var(--mint)}.bad{color:var(--red)}.warn{color:var(--amber)}.info{color:var(--cyan)}
+.conditions{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+.condition,.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;min-width:0}
+.condition{gap:13px;padding:14px 16px;text-align:left;justify-content:flex-start}
+.condition span{display:block}
+.condition strong{font-size:16px;font-weight:620}
+.condition .kicker{margin-bottom:2px}
+.condition[aria-pressed=true]{border-color:#916c3e;background:#2a2520}
+.sym{width:38px;height:38px;display:grid;place-items:center;border-radius:9px;background:#162c37;color:var(--mint);flex-shrink:0}
+.sym svg{width:22px;height:22px}
+.condition[aria-pressed=true] .sym{color:var(--amber);background:#403424}
+.condition>svg{margin-left:auto;color:var(--sub);width:17px}
+.layout{display:grid;grid-template-columns:minmax(0,1.63fr) minmax(390px,1fr);gap:16px}
+.panel{display:flex;flex-direction:column}
+.panel .split,.tabbar{min-height:57px;padding:0 18px;border-bottom:1px solid var(--line)}
+.switches{display:flex;gap:3px;padding:3px;background:var(--inset);border-radius:8px}
+.switches button{font-size:12px;padding:4px 11px;color:var(--sub)}
+.switches button[aria-pressed=true]{background:#23374a;color:var(--ink)}
+.row{display:grid;grid-template-columns:21px 1.33fr 1fr 1.58fr 53px 22px;gap:10px;padding:0 18px;min-height:53px;border-bottom:1px solid #213244;font-size:13px}
+.row:hover{background:#142639}
+.row.picked{background:#143039}
+.colnames,.colnames:hover{font-size:10.5px;background:var(--inset);min-height:35px;color:var(--sub)}
+.row>button{padding:0;justify-content:flex-start;min-height:40px;text-align:left;gap:9px;border:0}
+.row>button:hover{background:none;color:var(--mint)}
+.row>button:last-child{justify-content:center;color:var(--sub)}
+.row>button:last-child:hover{color:var(--mint)}
+.row .host{display:flex;flex-direction:column;font-weight:630}
+.host small{font-size:11px;font-weight:450;color:var(--sub)}
+.hostIcon{color:#93afca}
+input[type=checkbox]{margin:0;accent-color:var(--mint);width:16px;height:16px;cursor:pointer}
+.chip{font-weight:570;justify-self:start;padding:3px 8px;background:color-mix(in srgb,currentColor 9%, transparent)}
+.metric{color:var(--sub);font-size:12px;line-height:1.4;flex-wrap:wrap;gap:3px 7px;font-variant-numeric:tabular-nums}
+.meter{width:44px;height:5px;background:#314358;border-radius:10px;overflow:hidden}
+.meter i{display:block;height:100%;background:var(--cyan)}
+.pkg{text-align:right;font:13px var(--mono)}
+.actions{padding:12px 17px;margin-top:auto;background:var(--inset);font-size:13px}
+.actions .flex{gap:6px}
+.main,.main:hover{background:var(--mint);color:#08241f}
+.main:hover{background:#8ef3d9}
+.alt{background:#162739;border-color:#32465b}
+.tabbar{gap:16px;justify-content:flex-start}
+.tabbar button{padding:0 1px;height:56px;border-radius:0;border:0;border-bottom:2px solid transparent;gap:7px;font-size:14px;color:var(--sub)}
+.tabbar button.active{border-color:var(--mint);color:var(--mint)}
+.tabbar button:hover{color:var(--ink);background:none}
+#thread,#log,#review{overflow:auto;flex:1 1 0;height:0;min-height:300px;padding:19px;scrollbar-color:#365165 transparent;scrollbar-width:thin}
+#thread{overflow-wrap:anywhere}
+.by{font-size:13px;font-weight:650;gap:8px;margin-bottom:8px}
+.by svg{color:var(--mint)}
+.message{margin:0 0 20px;line-height:1.6;white-space:pre-line}
+.message:last-child{margin-bottom:0}
+.user{width:fit-content;max-width:92%;margin-left:auto;background:#1b3948;padding:9px 13px;border-radius:12px 12px 2px 12px}
+.reply{font-size:14px;color:#d1e0ee}
+.reply strong{color:var(--ink)}
+.tile{margin-top:13px;border-radius:9px;border:1px solid #2d4659;background:var(--inset);padding:14px}
+.tile b{display:block;color:var(--ink);margin-bottom:3px}
+.tile>svg{display:block;width:100%;max-width:365px;height:auto;margin:8px auto}.insight svg{width:16px;height:16px}
+.tile .flex{gap:5px 13px;font-size:12px;flex-wrap:wrap}
+.dot{display:inline-flex;align-items:center;gap:6px}
+.insight{width:100%;justify-content:space-between;color:var(--cyan);margin-top:12px;padding:8px 0 0;border-top:1px solid var(--line);border-radius:0;font-size:13px}
+.insight:hover{background:none;color:var(--mint)}
+.composer{border-top:1px solid var(--line);padding:13px 15px;align-items:stretch;flex-direction:column;gap:11px}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chips button{font-size:12px;border-radius:16px;color:#c2dbf0;padding:5px 10px;border-color:#324961}
+.prompt{background:var(--inset);gap:5px;border:1px solid #39536b;border-radius:9px;padding:5px 6px 5px 13px}
+.prompt:focus-within{border-color:var(--mint)}
+.prompt input{flex:1;width:1px;min-width:0;border:0;outline:none;background:none;padding:5px 0}
+.prompt input::placeholder{color:#91a9bf}
+.prompt button{padding:8px}
+.activity{border-bottom:1px solid var(--line);padding:13px 0;display:grid;gap:4px}
+.activity time{font-weight:400}
+#review .tile{border-left:3px solid var(--amber);line-height:1.6}
+#review .flex{gap:6px;flex-wrap:wrap;margin:13px 0}
+#review .sub{margin-top:12px}
+#outcome{margin-top:12px}
+footer{padding:15px 0 22px;color:var(--sub);font-size:12px}
+footer button{padding:3px;color:var(--cyan)}
+[hidden]{display:none!important}
+@media(max-width:1190px){.layout{grid-template-columns:minmax(0,1.55fr) minmax(340px,1fr)}.row{grid-template-columns:18px 1.12fr 1fr 1.35fr 39px 16px;gap:6px;padding:0 12px}.hostIcon,.meter{display:none}.condition{padding:12px;gap:9px}.tabbar{gap:12px;padding:0 12px}.tabbar button{font-size:13px}.composer{padding:11px}.chips button{font-size:11px;padding:5px 8px}.condition strong{font-size:14px}.chip{font-size:11.5px}}
+#jump{display:none}
+@media(max-width:940px){#jump{display:flex;margin-bottom:12px;width:100%}.layout{grid-template-columns:1fr}.conditions{grid-template-columns:1fr 1fr;gap:8px}.hostIcon,.meter{display:block}.row{grid-template-columns:20px 1.2fr 1fr 1.5fr 55px 20px;min-height:48px}.chat{min-height:520px}.intro{margin:16px 0}.conditions{margin-bottom:12px}.condition{padding:10px 14px}.wrap{width:94%}#thread,#log,#review{min-height:335px}}
+@media(max-width:620px){body{font-size:13px}.wrap{width:94%}.bar{height:55px}.brand{font-size:18px;gap:5px}.brand svg{width:25px}.bar .flex{gap:10px}.bar button{font-size:0;gap:0}.badge{font-size:10px;padding:4px 6px}.intro{display:block}h1{font-size:24px}#site{margin-top:8px}#site svg{width:16px}.sym{display:none}.condition{padding:9px 10px;gap:3px}.condition strong{font-size:13px}.kicker{font-size:10px}.row{grid-template-columns:18px minmax(80px,1fr) .88fr 38px 15px;padding:1px 9px;gap:5px;min-height:51px}.metric,.hostIcon,.meter,.colnames .reading{display:none}.row .host{font-size:12px}.host small{font-size:10px}.chip{font-size:11px;gap:5px;padding:3px 6px}.chip:before{width:6px;height:6px}.actions,.panel .split{padding:10px;gap:5px}.actions{font-size:12px}.actions button{padding:6px 8px;font-size:12px}h2{font-size:15px}.switches button{padding:4px 7px}.tabbar{gap:12px}.tabbar button{font-size:13px}footer{flex-wrap:wrap}#thread,#log,#review{padding:15px}.bar button svg{width:17px}.tabbar button svg{display:none}.chat{min-height:490px}.colnames{font-size:10px;min-height:32px}}
+</style>
+<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><path d="M3 20v-5m7 12V9m8 24V3m8 23V10m7 10v-5"/></svg><span>ClawCenter<b>OPS</b></span></div>
+<div class="flex"><span class="badge">Offline demo</span><button id="reset" aria-label="Reset demo" data-icon="reset">Reset demo</button></div></div></header>
+<main class="wrap">
+<div class="intro"><div><h1>Fleet overview</h1><p class="sub" id="summary"></p></div><div id="site" role="status"></div></div>
+<button class="alt" id="jump" data-icon="chat">Open operator chat</button>
+<div class="conditions" id="conditions" aria-label="Simulate a change"></div>
+<div class="layout">
+<section class="panel" aria-label="Fleet"><div class="split"><h2>Targets</h2><div class="switches"><button id="all">All 8</button><button id="attention">Needs attention</button></div></div>
+<div class="row colnames"><input type="checkbox" id="selectAll" aria-label="Select visible nodes"><span>Target</span><span>Health</span><span class="reading">Reading</span><span class="pkg">Pkgs</span><span></span></div>
+<div id="rows"></div>
+<div class="actions"><span id="selected"></span><div class="flex"><button id="clear">Clear</button><button id="preview" class="main">Preview update</button></div></div>
+</section>
+<section class="panel chat" id="chat" aria-label="Operator console">
+<div class="tabbar"><button id="tab-thread" data-icon="chat">Operator chat</button><button id="tab-log">Activity</button><button id="tab-review">Discord preview</button></div>
+<div id="thread" role="log" aria-label="Operator chat"></div>
+<div id="log" hidden></div>
+<div id="review" hidden><div class="kicker">Unsent · sample gate verdict</div><div class="tile"><b id="verdict"></b><p id="reason"></p><div class="flex"><button class="alt" id="deny">Try denial</button><button class="alt" id="approve">Try approval</button></div><p id="outcome" role="status"></p></div>
+<button id="scope" class="alt" style="margin-top:15px">Switch verdict</button><p class="sub">Rehearsal only. Neither response can authorize a change or send a message.</p></div>
+<div class="composer"><div class="chips"><button data-request="update nodes 1-8">Update nodes 1–8</button><button data-request="show storage">Storage</button><button data-request="show pending updates">Pending updates</button></div>
+<form class="prompt"><input id="prompt" aria-label="Ask about the fleet" autocomplete="off" placeholder="Try “why is node 7 critical?”" maxlength="160"><button class="main" aria-label="Send local request" data-icon="send"></button></form></div>
+</section>
+</div>
+<footer class="split"><span>Click a site condition to simulate a change. All data stays in this tab.</span><button data-request="help">Command guide</button></footer>
+</main>
+<script>
+"use strict";
+// Synthetic readings mirror clawops.cli._demo_readings. No network or persistence.
+const $ = id => document.getElementById(id);
+const icons = {
+  reset:'M3 10a9 9 0 1 1 2 8 M3 4v6h6',
+  swap:'M3 7h17l-4-4m4 14H3l4 4',
+  wan:'M2 8q10-9 20 0M5 12q7-6 14 0M8 16q4-3 8 0M12 20h.1',
+  ups:'M13 2 4 14h7l-1 8 10-12h-8Z',
+  disk:'M6 4h12l4 10v6H2v-6ZM2 14h20M6 17h1m3 0h1',
+  missing:'M2 13h5l3-9 4 16 3-10 2 3h3',
+  shield:'M12 2 3 6v5q0 7 9 11 9-4 9-11V6Zm-4 10 3 3 5-6',
+  chat:'M4 4h16q2 0 2 2v11q0 2-2 2H8l-6 3V6q0-2 2-2ZM7 10h10M7 14h6',
+  send:'M12 20V4m-7 7 7-7 7 7', arrow:'m9 5 7 7-7 7',
+  server:'M3 3h18v7H3ZM3 14h18v7H3ZM7 6.5h.1M7 17.5h.1',
+  pc:'M2 4h20v13H2ZM12 17v4m-5 0h10',
+  mesh:'M10 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0M12 8v5M5 17v-4h14v4M3 17h4v4H3ZM17 17h4v4h-4Z',
+  brand:'M2 14V9m5 10V5m5 17V2m5 17V5m5 9V9'
+};
+const icon = name => '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+icons[name]+'"/></svg>';
+for(const b of document.querySelectorAll('[data-icon]')) b.insertAdjacentHTML('afterbegin',icon(b.dataset.icon));
+const ids = [1,2,3,4,5,6,7,8], selected = new Set();
+const conditions = {
+  wan:['Uplink','WAN1 primary','WAN2 backup'],
+  ups:['Power','Mains · 100%','Battery · 72%'],
+  disk:['Storage','RAID healthy','Disk failure'],
+  missing:['Readings','Verified','Incomplete']
+};
+const flags = new Set();
+let filtered=false, pending=false, scoped=false;
+const missing = () => flags.has('missing');
+const lost = n => missing() && (n===4 || n===7);
+const health = n => lost(n)?'Unknown':n===7?'Critical':n===1 && flags.has('disk')?'Degraded':'Healthy';
+const tone = state => state==='Critical'?'bad':state==='Healthy'?'good':'warn';
+const holds = () => [missing()?'Uplink unknown':flags.has('wan')?'WAN2':'',flags.has('ups')?'On battery':''].filter(Boolean);
+const label = n => 'Node '+String(n).padStart(2,'0');
+const type = n => ({1:'R730 · Proxmox',4:'R710 · Read-only',6:'Workstation',7:'Headscale'})[n] || 'Proxmox';
+const packages = n => n===4 || n===7 ? '—' : n;
+const visible = () => ids.filter(n=>!filtered || health(n)!=='Healthy');
+const selection = () => ids.filter(n=>selected.has(n));
+function reason(n){
+  if(health(n)!=='Healthy')return health(n);
+  if(n===4)return 'Read-only';
+  return holds().length?'Site hold':'Review only';
+}
+function reading(n){
+  if(lost(n))return 'No verified data';
+  if(n===7)return '5/6 online · 1 expired';
+  if(n===4)return '42 °C · 127 W';
+  if(n===6)return 'SSD wear 21%';
+  if(health(n)==='Degraded')return '1 failed disk';
+  return 'CPU '+(10+8*n)+'% · RAM '+(28+5*n)+'%';
+}
+function details(n){
+  if(lost(n))return (n===4?'Controller readings unavailable.':'Mesh counts unavailable.')+' Fresh readings required.';
+  if(n===7)return '1 expired key and 1 offline peer. Headscale is still reporting. Check the expired key locally.';
+  if(n===4)return 'Read-only IPMI controller · 42 °C · 127 W · fan 3,200 rpm';
+  if(n===6)return 'Root disk 63% · Drive 39 °C · SSD endurance used 21% · 6 pending updates';
+  return (health(n)==='Degraded'?'1 failed disk · 1 degraded RAID volume. ':'')+
+    'CPU '+(10+8*n)+'% · RAM '+(28+5*n)+'% · '+n+' pending update'+(n===1?'':'s');
+}
+function element(tag,cls,text){
+  const item=document.createElement(tag);
+  item.className=cls;
+  if(text!==undefined)item.textContent=text;
+  return item;
+}
+function render(){
+  const issues=ids.filter(n=>health(n)!=='Healthy').length;
+  $('summary').textContent='8 targets  ·  '+issues+' flagged  ·  25 pending updates';
+  $('site').className=holds().length?'warn':'good';
+  $('site').innerHTML=icon('shield');
+  $('site').append(holds().length?'Site hold · '+holds().join(' + '):'Preview only · No execution');
+  for(const [key,[title,normal,alert]] of Object.entries(conditions)){
+    const b=$(key), on=flags.has(key);
+    b.setAttribute('aria-pressed',on);
+    b.querySelector('strong').textContent=key==='wan'&&missing()?'Unknown':on?alert:normal;
+    b.querySelector('strong').className=(on || key==='wan'&&missing())?'warn':'';
+    b.disabled=key==='wan'&&missing();
+  }
+  $('attention').textContent='Attention '+issues;
+  $('all').setAttribute('aria-pressed',!filtered);
+  $('attention').setAttribute('aria-pressed',filtered);
+  for(const n of ids){
+    const row=$('row'+n), status=health(n);
+    row.hidden=!visible().includes(n);
+    row.classList.toggle('picked',selected.has(n));
+    row.querySelector('input').checked=selected.has(n);
+    const chip=row.querySelector('.chip');
+    chip.className='chip '+tone(status);chip.textContent=status;
+    const metric=row.querySelector('.metric');
+    metric.textContent=reading(n);
+    if(![4,6,7].includes(n)&&status==='Healthy'){
+      const meter=element('span','meter'),fill=element('i','');
+      fill.style.width=(10+n*8)+'%';meter.append(fill);metric.prepend(meter);
+    }
+  }
+  const checked=visible().filter(n=>selected.has(n)).length;
+  $('selectAll').checked=checked===visible().length;
+  $('selectAll').indeterminate=checked>0 && checked<visible().length;
+  const hidden=selected.size-checked;
+  $('selected').textContent=selected.size?selected.size+' selected'+(hidden?' ('+hidden+' hidden)':''):'Select targets';
+  $('clear').disabled=!selected.size;
+  $('preview').disabled=!selected.size||hidden>0;
+  $('preview').title=hidden?'Show all targets or clear the selection first.':'Preview selected targets';
+  $('verdict').textContent=scoped?'Out of scope':'Dangerous · blocked';
+  $('reason').textContent=scoped?'Check scope and site conditions before resubmitting.':'Human review required locally. Chat cannot grant approval.';
+}
+function pane(which,scroll=true){
+  for(const id of ['thread','log','review']){
+    $(id).hidden=which!==id;
+    $('tab-'+id).classList.toggle('active',which===id);
+    $('tab-'+id).setAttribute('aria-pressed',which===id);
+  }
+  if(which==='thread')$('thread').scrollTop=$('thread').scrollHeight;
+  if(scroll && innerWidth<=940)$('chat').scrollIntoView({block:'nearest'});
+}
+function activity(title,text){
+  const entry=element('div','activity');
+  entry.append(element('time','',new Date().toTimeString().slice(0,8)+' · DEMO'),element('b','',title),element('span','',text));
+  $('log').prepend(entry);
+  if($('log').childElementCount>40)$('log').lastChild.remove();
+}
+function say(text,user=false){
+  const entry=element('div','message '+(user?'user':'reply'));
+  if(!user){
+    const by=element('div','by good','ClawCenterOPS');
+    by.insertAdjacentHTML('afterbegin',icon('brand'));
+    entry.append(by);
+  }
+  entry.append(text);
+  $('thread').append(entry);
+  if($('thread').childElementCount>60)$('thread').firstChild.remove();
+  $('thread').scrollTop=$('thread').scrollHeight;
+  return entry;
+}
+function meshTile(entry){
+  const card=element('div','tile');
+  card.innerHTML='<div class="kicker">Node 07 · Headscale</div><b>5 of 6 peers online</b>';
+  const dots=ids.slice(0,6).map((n,i)=>{
+    const x=26+56*i,color=n===6?'var(--red)':'var(--mint)';
+    return '<path d="M166 6v10H'+x+'v18" stroke="'+(n===6?'#a4595c':'#347c73')+'" '+(n===6?'stroke-dasharray="4 4"':'')+'/>'+
+     '<rect x="'+(x-13)+'" y="34" width="26" height="20" rx="4" fill="#162939" stroke="'+color+'"/>'+
+     '<path d="M'+(x-6)+' 44h12" stroke="'+color+'"/>';
+  });
+  card.innerHTML+='<svg viewBox="0 0 332 62" aria-hidden="true">'+dots.join('')+'<circle cx="166" cy="6" r="4" fill="var(--cyan)" stroke="none"/></svg>'+
+    '<div class="flex"><span class="dot good">5 online</span><span class="dot bad">1 offline</span><span class="dot warn">1 expired key</span></div>';
+  const more=element('button','insight','Inspect node 7');
+  more.insertAdjacentHTML('beforeend',icon('arrow'));
+  more.onclick=()=>request('why is node 7 critical?');
+  card.append(more);entry.append(card);
+}
+function expire(){
+  if(pending){
+    pending=false;
+    say('Previous preview expired. Request a fresh preview to use the new conditions.');
+    activity('Preview expired','Selection or site conditions changed.');
+  }
+}
+function setSelection(ns){
+  selected.clear();ns.forEach(n=>selected.add(n));
+  render();
+}
+function changeFlag(key){
+  if(key==='wan'&&missing()){say('Restore readings before switching uplinks.');return}
+  flags.has(key)?flags.delete(key):flags.add(key);
+  expire();render();
+  const msg=conditions[key][0]+' · '+$(key).querySelector('strong').textContent+
+    (holds().length?'\nSite hold · '+holds().join(' + '):'\nNo site hold. Node restrictions still apply.');
+  say(msg);activity('Simulated change',msg);
+  if(!$('review').hidden)pane('thread',false);
+}
+function parseScope(scope){
+  if(scope==='selected')return selection().every(n=>visible().includes(n))?selection():[];
+  if(scope==='all')return ids;
+  const ns=new Set();
+  for(const item of scope.split(',')){
+    const match=item.trim().match(/^([0-9]{1,5})(?:\s*(?:-|to|through)\s*([0-9]{1,5}))?$/);
+    if(!match)return [];
+    const a=Number(match[1]),b=Number(match[2]||match[1]);
+    if(a<1 || b<a || b>8)return [];
+    for(let n=a;n<=b;n++)ns.add(n);
+  }
+  return ids.filter(n=>ns.has(n));
+}
+function group(ns,classify){
+  const groups=new Map();
+  for(const n of ns){
+    const key=classify(n);
+    if(!groups.has(key))groups.set(key,[]);
+    groups.get(key).push(n);
+  }
+  return [...groups].map(([s,list])=>s+' · '+list.join(', ')).join('\n');
+}
+function request(raw){
+  const cmd=raw.trim().toLowerCase().replace(/[–—]/g,'-').replace(/\s+/g,' ');
+  if(!cmd)return;
+  pane('thread');say(raw,true);
+  if(Object.hasOwn(conditions,cmd))return changeFlag(cmd);
+  if(cmd==='history')return pane('log');
+  if(cmd==='review'||cmd==='card'||cmd==='scope'){
+    if(cmd==='scope')switchVerdict();
+    return pane('review');
+  }
+  if(['card approve','card deny'].includes(cmd)){pane('review');return respond(cmd==='card approve')}
+  if(cmd==='help')return say('Inspect: check node 4, why is node 7 critical?, show offline nodes, show pending updates, show power, show storage.\nPreview: update nodes 1-8, update nodes 1,3-5, update selected.\nTry wan, ups, disk, missing, history or card.');
+  if(cmd==='cancel'){
+    pending=false;setSelection([]);activity('Preview cleared','No actions taken.');
+    return say('Selection and preview cleared.');
+  }
+  if(cmd==='status')return say(group(ids,health)+'\n'+$('site').textContent);
+  if(cmd==='show offline nodes'||cmd==='offline nodes'||cmd==='offline')return say(missing()?'Unverified rows · 4, 7':'Node 7 · Headscale reports 1 offline peer. The service is reporting.');
+  if(cmd==='show pending updates'||cmd==='pending updates'||cmd==='updates')return say('25 reported updates across 6 nodes\n'+ids.filter(n=>Number.isInteger(packages(n))).map(n=>label(n)+' · '+n+' pending').join('\n'));
+  if(cmd==='show power'||cmd==='power')return say(flags.has('ups')?'On battery · 72% charged · 18 min estimated':'Mains · 100% charged');
+  if(cmd==='show storage'||cmd==='storage')return say('Node 1 · '+(flags.has('disk')?'Degraded RAID · 1 failed disk':'RAID healthy')+'\nNode 6 · SMART healthy\nRoot disk 63% · Drive 39 °C · SSD endurance used 21%');
+  const why=cmd.match(/^why (?:is )?node (\d{1,5})(?: (?:critical|degraded|offline|stale|unhealthy))?\??$/);
+  const m=cmd.match(/^(update|check|health|status) (?:nodes? )?(.+)$/);
+  if(!m&&!why)return say('Request unavailable. Type help for supported commands.');
+  const ns=parseScope(why?why[1]:m[2]);
+  if(!ns.length)return say('Select one or more targets or enter a valid range from 1 to 8.');
+  if(!why&&m[1]==='update'){
+    filtered=false;
+    setSelection(ns);
+    const msg=(holds().length?'Site hold · '+holds().join(' + ')+'\n':'')+group(ns,reason)+'\nNo updates queued or executed.';
+    pending=true;activity('Update preview',msg);return say(msg);
+  }
+  if(ns.length>1)return say(group(ns,health));
+  const n=ns[0];
+  say(label(n)+' · '+health(n)+'\n'+details(n)+'\nMaintenance · '+reason(n));
+}
+function switchVerdict(){
+  scoped=!scoped;$('outcome').textContent='';render();
+  activity('Sample gate verdict',$('verdict').textContent);
+}
+function respond(approve){
+  const msg=approve?'Approval unavailable. The block stands.':'Denial preview. The block stands.';
+  $('outcome').textContent=msg;activity('Unsent response',msg);
+}
+function reset(){
+  flags.clear();pending=filtered=scoped=false;
+  for(const key of ['outcome','thread','log'])$(key).replaceChildren();
+  $('prompt').value='';
+  setSelection([]);
+  pane('thread',false);
+  activity('Sample gate · dangerous','Human review required. No approval through chat.');
+  activity('Canary deferred','The sample update waited for the primary uplink.');
+  activity('Canary rollback · restored','Node 1 returned to v1 after the sample v2 check failed.');
+  const msg=say('Node 7 needs attention. Headscale reports an expired key and one offline peer.');
+  meshTile(msg);$('thread').scrollTop=0;
+}
+for(const [key,[title]] of Object.entries(conditions)){
+  const b=element('button','condition');b.id=key;
+  b.innerHTML='<div class="sym">'+icon(key)+'</div><span><span class="kicker">'+title+'</span><strong></strong></span>'+icon('swap');
+  b.title='Simulate a change to '+title.toLowerCase();
+  b.onclick=()=>changeFlag(key);$('conditions').append(b);
+}
+for(const n of ids){
+  const row=element('div','row');row.id='row'+n;
+  const cb=element('input','');cb.type='checkbox';cb.setAttribute('aria-label','Select node '+n);
+  cb.onchange=()=>{expire();cb.checked?selected.add(n):selected.delete(n);render()};
+  const name=element('button','');
+  name.innerHTML='<span class="hostIcon">'+icon(n===7?'mesh':n===6?'pc':'server')+'</span>';
+  const text=element('span','host',label(n));text.append(element('small','',type(n)));name.append(text);
+  const open=element('button','sub');open.innerHTML=icon('arrow');open.setAttribute('aria-label','Inspect node '+n);
+  open.onclick=name.onclick=()=>request('check node '+n);
+  row.append(cb,name,element('span','chip'),element('span','metric'),element('span','pkg',String(packages(n))),open);
+  $('rows').append(row);
+}
+$('selectAll').onchange=e=>{
+  expire();for(const n of visible())e.target.checked?selected.add(n):selected.delete(n);
+  render();
+};
+$('clear').onclick=()=>{expire();setSelection([])};
+$('preview').onclick=()=>request('update nodes '+selection().join(', '));
+$('reset').onclick=reset;
+$('jump').onclick=()=>{pane('thread');$('prompt').focus({preventScroll:true})};
+$('all').onclick=()=>{filtered=false;render()};
+$('attention').onclick=()=>{filtered=true;render()};
+$('scope').onclick=switchVerdict;
+$('approve').onclick=()=>respond(true);
+$('deny').onclick=()=>respond(false);
+for(const id of ['thread','log','review'])$('tab-'+id).onclick=()=>pane(id);
+for(const b of document.querySelectorAll('[data-request]'))b.onclick=()=>request(b.dataset.request);
+document.querySelector('.prompt').onsubmit=event=>{
+  event.preventDefault();request($('prompt').value);$('prompt').value='';
+};
+reset();
+</script>
+</html>

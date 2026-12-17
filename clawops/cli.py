@@ -6,11 +6,14 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.panel import Panel
+from rich.text import Text
 
 from clawops import __version__
 from clawops.adapters.proxmox import ProxmoxAdapter
@@ -20,7 +23,9 @@ from clawops.config import ClawOpsConfig, load_config
 from clawops.gatekeeper import CommandSafetyGate
 from clawops.state_machine import UpdateStateMachine
 from clawops.store import StateStore
-from clawops.tui import render_dashboard, run_tui
+from clawops.tui import (
+    HELP, Fleet, answer, discord_preview, recent_decisions, render_dashboard, run_tui,
+)
 from clawops.updater import AtomicSelfUpdater
 
 
@@ -46,7 +51,11 @@ def _build_store(config: ClawOpsConfig) -> StateStore:
 def main(ctx: click.Context, config_path: Path | None) -> None:
     """ClawOps — Autonomous Homelab & Workstation Supervisor."""
     ctx.ensure_object(dict)
-    ctx.obj["config"] = load_config(config_path)
+    if ctx.invoked_subcommand == "chat":
+        # The offline demo must not even read a host config or its credentials.
+        ctx.obj["config_path"] = config_path
+    else:
+        ctx.obj["config"] = load_config(config_path)
 
 
 @main.command()
@@ -92,6 +101,7 @@ def status(ctx: click.Context, as_json: bool, poll: bool) -> None:
             "snapshots": store.latest_snapshots(),
             "incidents": store.recent_incidents(limit=10),
             "deployments": store.recent_deployments(limit=10),
+            "decisions": recent_decisions(store),
         }
         click.echo(json.dumps(payload, indent=2, sort_keys=True))
         return
@@ -115,6 +125,167 @@ def tui(ctx: click.Context, once: bool, refresh: float, no_llm: bool) -> None:
         refresh_seconds=refresh,
         enable_llm_triage=not no_llm,
     )
+
+
+def _demo_id(n: int) -> str:
+    return f"node-{n:02}" + {1: "-R730", 4: "-R710"}.get(n, "")
+
+
+def _demo_readings(store: StateStore, backup: bool, battery: bool, disk: bool, missing: bool = False) -> None:
+    for n in range(1, 9):
+        source = {4: "idrac", 6: "workstation", 7: "headscale"}.get(n, "proxmox")
+        metrics = {"cpu_pct": 10 + 8 * n, "mem_pct": 28 + 5 * n}
+        if n == 1:
+            metrics.update(degraded_vds=int(disk), failed_pds=int(disk), bbu_issues=0)
+        elif n == 4:
+            metrics = {"transport": "ipmi", "max_temp_c": 42, "power_watts": 127, "max_fan_rpm": 3200}
+        elif n == 6:
+            metrics = {"disk_root_pct": 63, "percentage_used": 21, "temp_c": 39,
+                       "passed": True, "media_errors": 0, "reallocated_sectors": 0}
+        elif n == 7:
+            metrics = {"online_nodes": 5, "total_nodes": 6, "offline_count": 1, "expired_key_count": 1}
+        if missing and n in (4, 7):
+            metrics = {}
+        status = "critical" if n == 7 and not missing else "degraded" if n == 1 and disk else "healthy"
+        store.record_snapshot(_demo_id(n), source, status, "Sample workload",
+                              {"metrics": metrics, "pending_updates": 0 if n in (4, 7) else n})
+    store.record_snapshot("uplink", "unifi", "degraded" if backup else "healthy", "Sample WAN",
+                          {"metrics": {} if missing else {
+                              "wan_state": "backup_failover" if backup else "primary_healthy",
+                              "active_wan": "WAN2" if backup else "WAN1", "wan1_up": not backup,
+                          }})
+    store.record_snapshot("power", "ups", "degraded" if battery else "healthy", "Sample UPS",
+                          {"metrics": {"status": "OB" if battery else "OL",
+                                       "battery_charge_pct": 72 if battery else 100,
+                                       "battery_runtime_s": 1080 if battery else 3600}})
+
+
+def _simulate_card(config: ClawOpsConfig, store: StateStore, fleet: Fleet, line: str) -> dict:
+    """Rehearse a response only against the seeded, temporary demo store."""
+    result = answer(config, store, fleet, "review")
+    if line == "card approve":
+        feedback = "Approval unavailable. The block stands."
+    elif line == "card deny":
+        feedback = "Denial preview. The block stands."
+    else:
+        feedback = "Try card deny or card approve. No response will be sent."
+    result["lines"].append(feedback)
+    return result
+
+
+def _chat_session(config: ClawOpsConfig, request: str, demo: bool, as_json: bool, card: bool) -> None:
+    store = _build_store(config)
+    backup = battery = disk = missing = False
+    if demo:
+        store.record_action("operator", "gate", "dangerous", {"stage": "fail_closed"})
+        store.record_action(_demo_id(1), "canary_update", "deferred", {})
+        store.record_action(_demo_id(1), "canary_rollback", "restored", {})
+        store.record_deployment(_demo_id(1), "v1", "v2", "rolled_back", "Check failed, v1 restored")
+        _demo_readings(store, backup, battery, disk, missing)
+        refreshed = time.monotonic()
+
+    interactive = not request
+    console = Console()
+    fleet = Fleet.read(config, store)
+    if interactive:
+        console.print(render_dashboard(config, store, fleet=fleet, demo=demo))
+        click.echo(HELP)
+        if demo:
+            click.echo("Demo · wan, ups, disk, missing and scope toggle faults · card previews a review")
+
+    while True:
+        if interactive:
+            try:
+                request = click.prompt("ops", prompt_suffix=" › ", type=str)
+            except click.Abort:
+                return
+            line = request.strip().lower()
+            if line in ("exit", "quit"):
+                return
+            if demo:
+                if line == "wan":
+                    backup = not backup
+                if line == "ups":
+                    battery = not battery
+                if line == "disk":
+                    disk = not disk
+                if line == "missing":
+                    missing = not missing
+                if line == "scope":
+                    last = answer(config, store, fleet, "review").get("verdict")
+                    outcome = "dangerous" if last == "out_of_scope" else "out_of_scope"
+                    stage = "fail_closed" if outcome == "dangerous" else "deterministic_prefilter"
+                    store.record_action("operator", "gate", outcome, {"stage": stage})
+                    request = "review"
+                toggled = line in ("wan", "ups", "disk", "missing")
+                if toggled or time.monotonic() - refreshed >= config.poll_interval_seconds:
+                    _demo_readings(store, backup, battery, disk, missing)
+                    refreshed = time.monotonic()
+                if toggled:
+                    line = "status"
+            previous = [row["target_id"] for row in fleet.rows]
+            fleet = Fleet.read(config, store)
+            if previous != [row["target_id"] for row in fleet.rows]:
+                click.echo("Fleet changed. Check the new numbers and repeat your request.")
+                line = "status"
+            if line == "status":
+                console.print(render_dashboard(config, store, fleet=fleet, demo=demo))
+                continue
+        try:
+            command = request.strip().lower()
+            simulate = demo and command in ("card", "card approve", "card deny")
+            if simulate:
+                result = _simulate_card(config, store, fleet, command)
+            else:
+                result = answer(config, store, fleet, request)
+            if demo:
+                result["title"] = "OFFLINE DEMO · " + result["title"]
+            if card or as_json:
+                click.echo(json.dumps(discord_preview(result) if card else result, indent=2))
+            elif simulate:
+                embed = discord_preview(result)["embeds"][0]
+                console.print(Panel(
+                    Text(embed["description"]), title=Text(embed["title"]),
+                    subtitle=Text(embed["footer"]["text"]), border_style=f"#{embed['color']:06x}",
+                    title_align="left", subtitle_align="left",
+                ))
+            else:
+                console.print(result["title"], style="bold cyan", markup=False)
+                for message in result["lines"]:
+                    console.print(message, markup=False)
+                if details := result.get("details"):
+                    for detail in details:
+                        console.print(detail, style="cyan", markup=False)
+        except ValueError as exc:
+            if not interactive:
+                raise click.ClickException(str(exc)) from exc
+            click.echo(str(exc))
+        if not interactive:
+            return
+
+
+@main.command()
+@click.argument("words", nargs=-1)
+@click.option("--demo", is_flag=True, help="Use eight synthetic nodes in a temporary store.")
+@click.option("--json", "as_json", is_flag=True, help="Print structured response data.")
+@click.option("--discord-preview", "card", is_flag=True, help="Print an unsent Discord card as JSON.")
+@click.pass_context
+def chat(ctx: click.Context, words: tuple[str, ...], demo: bool, as_json: bool, card: bool) -> None:
+    """Inspect stored readings and preview node ranges. Omit the request for interactive mode."""
+    request = " ".join(words).strip()
+    if (as_json or card) and not request:
+        raise click.UsageError("Provide a request for JSON or Discord output.")
+    if as_json and card:
+        raise click.UsageError("Choose one output format.")
+    if demo:
+        with tempfile.TemporaryDirectory() as scratch:
+            config = ClawOpsConfig(
+                mode="mock", workstation={"enabled": False}, storage={"data_dir": Path(scratch)},
+                gating={"allowlisted_mutable_targets": [_demo_id(n) for n in range(1, 9) if n not in (4, 7)]},
+            )
+            _chat_session(config, request, True, as_json, card)
+    else:
+        _chat_session(load_config(ctx.obj["config_path"]), request, False, as_json, card)
 
 
 @main.command("update-canary")
@@ -220,6 +391,8 @@ def gate(
         ups_on_battery=ups_battery,
         enable_llm=not no_llm,
     )
+    # Do not persist operator text, scope, allowed targets or model explanations.
+    _build_store(config).record_action("operator", "gate", verdict.verdict, {"stage": verdict.stage})
     click.echo(verdict.model_dump_json(indent=2))
     if verdict.verdict != "safe":
         sys.exit(2)
