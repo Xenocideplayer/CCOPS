@@ -1,0 +1,34 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# State
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Secrets (never commit)
+.env
+*.key
+*.pem
+*.token
+
+# Unsanitized hardware captures and scratch work
+captures/raw/
+scratch/
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

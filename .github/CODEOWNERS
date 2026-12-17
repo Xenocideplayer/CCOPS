@@ -1,0 +1,26 @@
+# Ownership per docs/MASTER_PLAN.md section 4.
+# Security core: Chino
+/openshell/                      @ChinoCappuchino
+/clawops/gatekeeper.py           @ChinoCappuchino
+/clawops/node_agent.py           @ChinoCappuchino
+/clawops/scrubber.py             @ChinoCappuchino
+/clawops/triage/                 @ChinoCappuchino
+/clawops/updater.py              @ChinoCappuchino
+/clawops/adapters/               @ChinoCappuchino
+/deploy/                         @ChinoCappuchino
+/tests/ci_gate.py                @ChinoCappuchino
+/tests/dogfood_fuzz.py           @ChinoCappuchino
+
+# Auditing, testing, sim: Xenocideplayer
+/tests/audit*_repro.py           @Xenocideplayer
+/tests/fixtures/                 @Xenocideplayer
+/docs/AUDIT_LOG.md               @Xenocideplayer
+/sim/                            @Xenocideplayer
+
+# UX, TUI, docs, demo: Keebler
+/clawops/tui.py                  @keebler3232
+/clawops/cli.py                  @keebler3232
+/openclaw/                       @keebler3232
+/README.md                       @keebler3232
+/docs/DEMO_SCRIPT.md             @keebler3232
+/docs/DEV_SUBMISSION_DRAFT.md    @keebler3232
