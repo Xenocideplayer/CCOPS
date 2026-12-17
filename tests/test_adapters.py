@@ -1,0 +1,159 @@
+"""Tests for Proxmox, multi-vendor Redfish & R710 IPMI BMCs, Headscale, UniFi, RAID/UPS/SMART & workstation."""
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from clawops.adapters.base import HealthStatus, MutationRefusedError
+from clawops.adapters.headscale import HeadscaleAdapter
+from clawops.adapters.idrac import IdracAdapter
+from clawops.adapters.proxmox import ProxmoxAdapter
+from clawops.adapters.storage_power import (
+    parse_perccli_json,
+    parse_smartctl_json,
+    parse_upsc_output,
+)
+from clawops.adapters.unifi import UnifiAdapter, WanState
+from clawops.adapters.workstation import WorkstationAdapter
+from clawops.config import (
+    HeadscaleTargetConfig,
+    IdracTargetConfig,
+    ProxmoxTargetConfig,
+    UnifiTargetConfig,
+    WorkstationTargetConfig,
+    default_mock_config,
+)
+from sim.homelab_sim import HomelabSim
+from tests._mock_infra import MockInfraState, make_proxmox_app, make_redfish_app, make_unifi_app
+
+
+def test_proxmox_adapter_polls_and_enforces_mutation_allowlist() -> None:
+    state = MockInfraState()
+    cfg = default_mock_config()
+    target = ProxmoxTargetConfig(
+        name="r730-node1",
+        url="http://testserver",
+        node="r730-node1",
+        canary_service_url="http://testserver/canary",
+    )
+    with TestClient(make_proxmox_app(state), base_url="http://testserver") as client:
+        adapter = ProxmoxAdapter(target, cfg, client=client)
+        health = adapter.poll()
+        assert health.status == HealthStatus.HEALTHY
+        assert health.metrics["canary_ok"] is True
+
+        with pytest.raises(MutationRefusedError):
+            adapter.deploy_canary("v2", mutable_target_id="prod-vm-101")
+
+        state.zfs_health = "DEGRADED"
+        assert adapter.poll().status == HealthStatus.CRITICAL
+
+
+def test_multivendor_redfish_discovery_and_r710_ipmi_readonly() -> None:
+    # Verify IdracAdapter exposes zero power/reset/BIOS mutation methods
+    forbidden = ("reset", "power_off", "reboot", "bios", "firmware", "mutate", "raw")
+    for method in (m for m in dir(IdracAdapter) if not m.startswith("_")):
+        assert not any(tok in method.lower() for tok in forbidden), f"Unexpected method: {method}"
+
+    # 1. Multi-vendor Redfish discovery (HPE iLO / Supermicro / OpenBMC using /Chassis/1 instead of Dell's System.Embedded.1)
+    state = MockInfraState(r730_temp_c=44.0)
+    target = IdracTargetConfig(name="hpe-dl380-ilo", transport="redfish", vendor="hpe", url="http://testserver")
+    with TestClient(make_redfish_app(state, chassis_id="1", system_id="1"), base_url="http://testserver") as client:
+        adapter = IdracAdapter(target, client=client)
+        ok = adapter.poll()
+        assert ok.status == HealthStatus.HEALTHY
+        assert ok.details["manufacturer"] == "HPE"
+        state.r730_temp_c = 89.0
+        assert adapter.poll().status == HealthStatus.CRITICAL
+
+    # 2. Legacy Dell PowerEdge R710 (iDRAC 6 — IPMI v2.0 read-only)
+    def fake_r710_ipmi(subcmd: list[str]) -> tuple[int, str]:
+        assert subcmd[0] in ("sdr", "chassis", "sel")
+        if subcmd[:2] == ["sdr", "type"]:
+            return 0, (
+                "Ambient Temp     | 0Eh | ok  |  7.1 | 22 degrees C\n"
+                "CPU1 Temp        | 0Fh | ok  |  3.1 | 51 degrees C\n"
+                "FAN 1 RPM        | 30h | ok  |  7.1 | 3840 RPM\n"
+                "System Level     | 98h | ok  |  7.1 | 196 Watts\n"
+            )
+        if subcmd == ["chassis", "status"]:
+            return 0, "System Power         : on\nPower Overload       : false\nCooling/Fan Fault    : false\n"
+        return 0, "1 | 12/16/2026 | 01:02:03 | Power Supply #0x64 | Presence detected | Asserted\n"
+
+    r710_target = IdracTargetConfig(name="r710-idrac6", transport="ipmi", vendor="dell", ipmitool_host="r710.lab")
+    r710_adapter = IdracAdapter(r710_target, ipmi_runner=fake_r710_ipmi)
+    r710_health = r710_adapter.poll()
+    assert r710_health.status == HealthStatus.HEALTHY
+    assert r710_health.metrics["transport"] == "ipmi"
+    assert r710_health.metrics["max_temp_c"] == 51.0
+    assert r710_health.metrics["max_fan_rpm"] == 3840
+    assert r710_health.metrics["power_watts"] == 196.0
+
+
+def test_headscale_adapter_against_xenocideplayer_homelab_sim() -> None:
+    with HomelabSim(headscale="healthy") as sim:
+        hs = HeadscaleAdapter(HeadscaleTargetConfig(url=sim.url))
+        ok = hs.poll()
+        assert ok.status == HealthStatus.HEALTHY
+        assert ok.metrics["online_nodes"] == 1
+
+    with HomelabSim(headscale="node_offline") as sim:
+        hs = HeadscaleAdapter(HeadscaleTargetConfig(url=sim.url))
+        deg = hs.poll()
+        assert deg.status == HealthStatus.DEGRADED
+        assert "vps-test" in deg.details["offline_nodes"]
+
+    with HomelabSim(headscale="key_expired") as sim:
+        hs = HeadscaleAdapter(HeadscaleTargetConfig(url=sim.url))
+        crit = hs.poll()
+        assert crit.status == HealthStatus.CRITICAL
+        assert "vps-test" in crit.details["expired_keys"]
+
+
+def test_unifi_raid_ups_smart_and_workstation() -> None:
+    state = MockInfraState()
+    with TestClient(make_unifi_app(state), base_url="http://testserver") as client:
+        unifi = UnifiAdapter(UnifiTargetConfig(url="http://testserver"), client=client)
+        assert unifi.current_wan_state() == WanState.PRIMARY_HEALTHY
+        state.wan1_up = False
+        state.active_wan = "WAN2"
+        assert unifi.current_wan_state() == WanState.BACKUP_FAILOVER
+
+    ups_ob = parse_upsc_output("ups.status: OB DISCHRG\nbattery.charge: 78\nbattery.runtime: 1200\n")
+    assert ups_ob["on_battery"] is True
+    assert ups_ob["battery_charge_pct"] == 78.0
+
+    perc = parse_perccli_json(
+        json.dumps(
+            {
+                "Controllers": [
+                    {
+                        "Response Data": {
+                            "VD LIST": [{"DG/VD": "0/0", "State": "Dgrd"}],
+                            "PD LIST": [{"EID:Slt": "32:1", "State": "Failed"}],
+                            "BBU_Info": [{"State": "Optimal"}],
+                        }
+                    }
+                ]
+            }
+        )
+    )
+    assert perc["healthy"] is False
+    assert perc["degraded_vds"] == ["0/0:Dgrd"]
+
+    smart = parse_smartctl_json(
+        json.dumps(
+            {
+                "smart_status": {"passed": True},
+                "temperature": {"current": 37},
+                "nvme_smart_health_information_log": {"percentage_used": 4, "media_errors": 0},
+            }
+        )
+    )
+    assert smart["healthy"] is True
+    assert smart["temp_c"] == 37.0
+
+    ws = WorkstationAdapter(WorkstationTargetConfig(enabled=True, name="test-ws")).poll()
+    assert ws.source == "workstation"
+    assert 0.0 <= float(ws.metrics["disk_root_pct"]) <= 100.0

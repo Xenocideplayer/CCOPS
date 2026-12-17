@@ -1,0 +1,17 @@
+FROM docker.io/library/python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 clawops \
+    && useradd -m -u 1000 -g 1000 -s /bin/bash clawops
+
+WORKDIR /app
+COPY pyproject.toml README.md /app/
+COPY clawops /app/clawops
+
+RUN pip install --no-cache-dir .
+
+USER 1000:1000
+WORKDIR /sandbox
+CMD ["sleep", "infinity"]

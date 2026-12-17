@@ -1,0 +1,28 @@
+[Unit]
+Description=ClawOps Remote Node Agent (Typed Maintenance API bound strictly to tailscale0)
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+# Required environment file holding CLAWOPS_NODE_BIND (100.64.x.x) and CLAWOPS_NODE_TOKEN (chmod 600)
+EnvironmentFile=/etc/clawops-node.env
+ExecStart=/usr/local/bin/clawops-node
+Restart=on-failure
+RestartSec=5
+MemoryMax=96M
+CPUQuota=15%
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "clawops"
+version = "0.2.0"
+description = "CCOPS / ClawOps — Autonomous Homelab, Workstation & Headscale VPS Supervisor secured by NVIDIA OpenShell and OpenClaw"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "click>=8.1",
+    "fastapi>=0.115",
+    "httpx>=0.27",
+    "pydantic>=2.9",
+    "pyyaml>=6.0",
+    "rich>=13.9",
+    "uvicorn>=0.32",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+]
+
+[project.scripts]
+clawops = "clawops.cli:main"
+clawops-node = "clawops.node_agent:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["clawops"]

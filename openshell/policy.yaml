@@ -1,0 +1,172 @@
+# ClawOps NVIDIA OpenShell Sandbox Policy (version: 1)
+# Enforces hard-required Landlock filesystem isolation + default-deny egress + narrowed L7 REST rules.
+# Validate offline with: openshell policy lint openshell/policy.yaml
+
+version: 1
+
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /usr
+    - /usr/local
+    - /lib
+    - /lib64
+    - /bin
+    - /app
+    - /etc/ssl/certs
+    - /etc/ca-certificates
+    - /etc/hosts
+    - /etc/resolv.conf
+    - /etc/nsswitch.conf
+    - /etc/services
+    - /sys/fs/cgroup
+  read_write:
+    - /sandbox
+    - /tmp
+    - /var/tmp
+
+landlock:
+  compatibility: hard_requirement
+
+# Process identity is intentionally omitted so OpenShell automatically drops
+# privileges to the pinned image's non-root USER (never root).
+
+network_policies:
+  # 1. Dell PowerEdge R730 iDRAC 8 (Redfish) — STRICTLY READ-ONLY TELEMETRY
+  #    Allows thermal/power/system/SEL GET probes only; excludes AccountService/SessionService
+  #    and blocks POST ComputerSystem.Reset / ForceOff.
+  idrac_readonly:
+    name: idrac-readonly-telemetry
+    endpoints:
+      - host: host.openshell.internal
+        port: 18443
+        protocol: rest
+        enforcement: enforce
+        allowed_ips:
+          - 10.0.0.0/8 # privacy-ok
+          - 172.16.0.0/12 # privacy-ok
+          - 192.168.0.0/16 # privacy-ok
+        rules:
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Chassis"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Chassis/**"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Systems"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Systems/**"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Managers"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Managers/*"
+          - allow:
+              method: GET
+              path: "/*/redfish/v1/Managers/*/LogServices/Sel/Entries"
+    binaries:
+      - path: /usr/local/bin/python3.12
+      - path: /usr/local/bin/python3
+      - path: /usr/bin/python3
+      - path: /usr/bin/curl
+
+  # 2. UniFi Controller Dual-WAN — STRICTLY READ-ONLY
+  unifi_readonly:
+    name: unifi-dual-wan-readonly
+    endpoints:
+      - host: host.openshell.internal
+        port: 18444
+        protocol: rest
+        enforcement: enforce
+        allowed_ips:
+          - 10.0.0.0/8 # privacy-ok
+          - 172.16.0.0/12 # privacy-ok
+          - 192.168.0.0/16 # privacy-ok
+        rules:
+          - allow:
+              method: GET
+              path: "/proxy/network/api/s/*/stat/health"
+    binaries:
+      - path: /usr/local/bin/python3.12
+      - path: /usr/local/bin/python3
+      - path: /usr/bin/python3
+      - path: /usr/bin/curl
+
+  # 3. Proxmox VE + Allowlisted Canary Service
+  #    Narrowed to exact read-only node telemetry paths (blocks guest-agent file-read & vncwebsocket)
+  #    + POST strictly limited to /canary/{snapshot,deploy,rollback}.
+  proxmox_canary:
+    name: proxmox-and-canary-scoped
+    endpoints:
+      - host: host.openshell.internal
+        port: 18006
+        protocol: rest
+        enforcement: enforce
+        allowed_ips:
+          - 10.0.0.0/8 # privacy-ok
+          - 172.16.0.0/12 # privacy-ok
+          - 192.168.0.0/16 # privacy-ok
+        rules:
+          - allow:
+              method: GET
+              path: "/api2/json/nodes/*/status"
+          - allow:
+              method: GET
+              path: "/api2/json/nodes/*/disks/zfs"
+          - allow:
+              method: GET
+              path: "/api2/json/nodes/*/apt/update"
+          - allow:
+              method: GET
+              path: "/api2/json/nodes/*/syslog"
+          - allow:
+              method: GET
+              path: "/canary/**"
+          - allow:
+              method: POST
+              path: "/canary/snapshot"
+          - allow:
+              method: POST
+              path: "/canary/deploy"
+          - allow:
+              method: POST
+              path: "/canary/rollback"
+    binaries:
+      - path: /usr/local/bin/python3.12
+      - path: /usr/local/bin/python3
+      - path: /usr/bin/python3
+      - path: /usr/bin/curl
+
+  # 4. Local Ollama Inference (CPU Tier-1 / Gatekeeper 3B / GPU Tier-2)
+  #    Note: External webhook egress (e.g., Discord) is intentionally NOT opened to wildcard
+  #    paths here; notifications run on the host or via a webhook-ID-pinned local policy.
+  local_ollama:
+    name: local-ollama-inference
+    endpoints:
+      - host: host.openshell.internal
+        port: 11434
+        protocol: rest
+        enforcement: enforce
+        allowed_ips:
+          - 10.0.0.0/8 # privacy-ok
+          - 172.16.0.0/12 # privacy-ok
+          - 192.168.0.0/16 # privacy-ok
+        rules:
+          - allow:
+              method: GET
+              path: "/api/tags"
+          - allow:
+              method: POST
+              path: "/api/generate"
+          - allow:
+              method: POST
+              path: "/api/chat"
+    binaries:
+      - path: /usr/local/bin/python3.12
+      - path: /usr/local/bin/python3
+      - path: /usr/bin/python3
+      - path: /usr/bin/curl

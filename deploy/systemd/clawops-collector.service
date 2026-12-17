@@ -1,0 +1,19 @@
+[Unit]
+Description=ClawOps Tier-0 Homelab & Workstation Collector
+After=network-online.target podman.socket openshell-gateway.service
+Wants=network-online.target podman.socket
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/clawops/current
+ExecStart=%h/.local/bin/uv run --project %h/.local/share/clawops/current clawops collect --interval 15
+Restart=on-failure
+RestartSec=5
+MemoryMax=96M
+CPUQuota=15%
+NoNewPrivileges=true
+PrivateTmp=true
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

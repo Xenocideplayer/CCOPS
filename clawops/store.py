@@ -1,0 +1,312 @@
+"""Local-only SQLite WAL state store + size-rotated JSONL event log."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    target_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_snapshots_target_ts ON snapshots(target_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    target_id TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    category TEXT NOT NULL,
+    dedup_key TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    triage_json TEXT,
+    injection_detected INTEGER NOT NULL DEFAULT 0,
+    resolved INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_incidents_ts ON incidents(ts DESC);
+
+CREATE TABLE IF NOT EXISTS actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    target_id TEXT NOT NULL,
+    action_type TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    details_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_actions_ts ON actions(ts DESC);
+
+CREATE TABLE IF NOT EXISTS deployments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    target_id TEXT NOT NULL,
+    from_version TEXT NOT NULL,
+    to_version TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deployments_ts ON deployments(ts DESC);
+"""
+
+
+class StateStore:
+    """Zero-dependency local SQLite WAL database + rotating JSONL audit log."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        retention_days: int = 14,
+        max_jsonl_bytes: int = 10 * 1024 * 1024,
+        max_jsonl_backups: int = 7,
+    ) -> None:
+        self.data_dir = Path(data_dir).expanduser()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_dir / "clawops.db"
+        self.events_path = self.data_dir / "events.jsonl"
+        self.retention_days = retention_days
+        self.max_jsonl_bytes = max_jsonl_bytes
+        self.max_jsonl_backups = max_jsonl_backups
+        self._init_db()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a SQLite WAL connection, commit/rollback, and ALWAYS close in finally (Audit #8 T1)."""
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+
+    def _rotate_jsonl_if_needed(self) -> None:
+        if not self.events_path.exists():
+            return
+        if self.events_path.stat().st_size < self.max_jsonl_bytes:
+            return
+        for idx in range(self.max_jsonl_backups - 1, 0, -1):
+            src = self.data_dir / f"events.jsonl.{idx}"
+            dst = self.data_dir / f"events.jsonl.{idx + 1}"
+            if src.exists():
+                src.replace(dst)
+        self.events_path.replace(self.data_dir / "events.jsonl.1")
+
+    def append_event(self, kind: str, payload: dict[str, Any]) -> None:
+        """Append a structured event line to events.jsonl with size-based rotation."""
+        self._rotate_jsonl_if_needed()
+        record = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "kind": kind,
+            **payload,
+        }
+        with self.events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+    def record_snapshot(
+        self,
+        target_id: str,
+        source: str,
+        status: str,
+        summary: str,
+        payload: dict[str, Any],
+    ) -> int:
+        ts = time.time()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO snapshots (ts, target_id, source, status, summary, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (ts, target_id, source, status, summary, json.dumps(payload, sort_keys=True)),
+            )
+            row_id = int(cur.lastrowid or 0)
+        self.append_event(
+            "snapshot",
+            {"target_id": target_id, "source": source, "status": status, "summary": summary},
+        )
+        return row_id
+
+    def latest_snapshots(self) -> list[dict[str, Any]]:
+        """Return the latest snapshot per target_id."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.*
+                FROM snapshots s
+                INNER JOIN (
+                    SELECT target_id, MAX(id) AS max_id
+                    FROM snapshots
+                    GROUP BY target_id
+                ) latest ON s.id = latest.max_id
+                ORDER BY s.target_id ASC
+                """
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item.pop("payload_json"))
+            results.append(item)
+        return results
+
+    def record_incident(
+        self,
+        target_id: str,
+        severity: str,
+        category: str,
+        dedup_key: str,
+        summary: str,
+        triage: dict[str, Any] | None = None,
+        injection_detected: bool = False,
+    ) -> int:
+        ts = time.time()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO incidents (
+                    ts, target_id, severity, category, dedup_key,
+                    summary, triage_json, injection_detected
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    target_id,
+                    severity,
+                    category,
+                    dedup_key,
+                    summary,
+                    json.dumps(triage, sort_keys=True) if triage is not None else None,
+                    1 if injection_detected else 0,
+                ),
+            )
+            row_id = int(cur.lastrowid or 0)
+        self.append_event(
+            "incident",
+            {
+                "id": row_id,
+                "target_id": target_id,
+                "severity": severity,
+                "category": category,
+                "summary": summary,
+                "injection_detected": injection_detected,
+            },
+        )
+        return row_id
+
+    def recent_incidents(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM incidents ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            raw_triage = item.pop("triage_json")
+            item["triage"] = json.loads(raw_triage) if raw_triage else None
+            item["injection_detected"] = bool(item["injection_detected"])
+            item["resolved"] = bool(item["resolved"])
+            results.append(item)
+        return results
+
+    def record_action(
+        self, target_id: str, action_type: str, outcome: str, details: dict[str, Any]
+    ) -> int:
+        ts = time.time()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO actions (ts, target_id, action_type, outcome, details_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (ts, target_id, action_type, outcome, json.dumps(details, sort_keys=True)),
+            )
+            row_id = int(cur.lastrowid or 0)
+        self.append_event(
+            "action",
+            {
+                "id": row_id,
+                "target_id": target_id,
+                "action_type": action_type,
+                "outcome": outcome,
+                "details": details,
+            },
+        )
+        return row_id
+
+    def recent_actions(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM actions ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["details"] = json.loads(item.pop("details_json"))
+            results.append(item)
+        return results
+
+    def record_deployment(
+        self,
+        target_id: str,
+        from_version: str,
+        to_version: str,
+        state: str,
+        reason: str,
+    ) -> int:
+        ts = time.time()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO deployments (ts, target_id, from_version, to_version, state, reason)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (ts, target_id, from_version, to_version, state, reason),
+            )
+            row_id = int(cur.lastrowid or 0)
+        self.append_event(
+            "deployment",
+            {
+                "id": row_id,
+                "target_id": target_id,
+                "from_version": from_version,
+                "to_version": to_version,
+                "state": state,
+                "reason": reason,
+            },
+        )
+        return row_id
+
+    def recent_deployments(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM deployments ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def prune_old_records(self, now: float | None = None) -> dict[str, int]:
+        """Remove records older than retention_days to keep disk usage bounded."""
+        cutoff = (now if now is not None else time.time()) - (self.retention_days * 86400)
+        deleted: dict[str, int] = {}
+        with self._connect() as conn:
+            for table in ("snapshots", "incidents", "actions", "deployments"):
+                cur = conn.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,))
+                deleted[table] = cur.rowcount
+        return deleted

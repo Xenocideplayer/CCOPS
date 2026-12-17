@@ -1,0 +1,620 @@
+"""Lightweight remote Linux/VPS maintenance daemon (clawops-node) bound to Headscale tailscale0.
+
+By design, this daemon exposes ZERO arbitrary shell execution endpoint. Every remote action
+is strictly typed, uses list argv (shell=False), requires Bearer token auth (fail-closed),
+disables unauthenticated docs/OpenAPI, logs an audit record, and is validated against the
+target host's own local allowlist with automatic rollback on verification failure.
+"""
+
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import logging
+import os
+import re
+import shutil
+import subprocess
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import uvicorn
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel
+
+from clawops.scrubber import redact_text
+
+logger = logging.getLogger("clawops.node_agent")
+
+_UNIT_NAME_RE = re.compile(r"^[a-zA-Z0-9._@-]{1,64}$")
+_PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,63}$")
+# Strict version token: cannot start with '-' or contain '..' or '@' (Audit #4 N3)
+_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+
+
+class RestartRequest(BaseModel):
+    service: str
+
+
+class UpgradeRequest(BaseModel):
+    target: str
+    to_version: str = "latest"
+
+
+class InstallRequest(BaseModel):
+    package: str
+    dry_run: bool = False
+
+
+@dataclass
+class NodeAgentPolicy:
+    """Target-local allowlist enforced independently on the remote VPS/host."""
+
+    node_name: str = "vps-node"
+    allowlisted_services: set[str] = field(default_factory=lambda: {"nginx", "caddy"})
+    allowlisted_upgrades: set[str] = field(default_factory=lambda: {"canary-app"})
+    allowlisted_packages: set[str] = field(default_factory=lambda: {"htop", "jq", "btop", "ripgrep"})
+    bearer_token: str | None = None
+    dry_run_default: bool = False
+
+
+def is_safe_bind_address(host: str) -> bool:
+    """Allow loopback (127.0.0.1 / ::1) or Headscale CGNAT (100.64.0.0/10)."""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    tailnet = ipaddress.ip_network("100.64.0.0/10")
+    return isinstance(addr, ipaddress.IPv4Address) and addr in tailnet
+
+
+_RFC1918_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),  # privacy-ok
+    ipaddress.ip_network("172.16.0.0/12"),  # privacy-ok
+    ipaddress.ip_network("192.168.0.0/16"),  # privacy-ok
+)
+
+
+def is_lan_or_tailnet_bind_address(host: str) -> bool:
+    """Allow loopback, Headscale 100.64.0.0/10, or exact RFC1918 LAN IP (never 0.0.0.0/public/docs)."""
+    if is_safe_bind_address(host):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return isinstance(addr, ipaddress.IPv4Address) and any(addr in net for net in _RFC1918_NETWORKS)
+
+
+def detect_package_manager(which_fn: Callable[[str], str | None] = shutil.which) -> str | None:
+    """Detect native Linux package manager (dnf, apt-get, or apk)."""
+    for mgr in ("dnf", "apt-get", "apk"):
+        if which_fn(mgr):
+            return mgr
+    return None
+
+
+class PackageInstallerRunner:
+    """Safe, serialized, non-shell (shell=False) package installer with snapshot & rollback."""
+
+    def __init__(
+        self,
+        *,
+        pkg_manager: str | None = None,
+        run_fn: Callable[[list[str]], tuple[int, str]] | None = None,
+    ) -> None:
+        self.pkg_manager = pkg_manager or detect_package_manager()
+        self._run = run_fn or self._default_run
+        # Audit #7 R4: serialize all package-manager invocations across concurrent requests
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _default_run(cmd: list[str]) -> tuple[int, str]:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+            out = (proc.stdout + "\n" + proc.stderr).strip()
+            return proc.returncode, out
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            return 127, str(exc)
+
+    def query_package_state(self, package: str) -> tuple[str, str | None]:
+        """Return tri-state ('installed', version) | ('absent', None) | ('unknown', None).
+
+        Audit #7 R2: never confuse a failed query (rc 127, locked DB, timeout) with 'absent'.
+        Audit #7 R3: for apk, extract actual version from `apk info -v` instead of package name.
+        """
+        if self.pkg_manager == "dnf":
+            rc, out = self._run(["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", package])
+            text = out.strip()
+            if rc == 0 and text:
+                return "installed", text
+            if rc == 1 and "not installed" in text.lower():
+                return "absent", None
+            return "unknown", None
+
+        if self.pkg_manager == "apt-get":
+            rc, out = self._run(["dpkg-query", "-W", "-f=${Status}|${Version}", package])
+            text = out.strip()
+            if rc == 0 and text.startswith("install ok installed|"):
+                ver = text.split("|", 1)[1].strip()
+                return ("installed", ver) if ver else ("unknown", None)
+            if rc == 0 and text.startswith(("deinstall ", "purge ", "unknown ")):
+                return "absent", None
+            lower = text.lower()
+            if rc == 1 and ("no packages found" in lower or "not installed" in lower):
+                return "absent", None
+            return "unknown", None
+
+        if self.pkg_manager == "apk":
+            rc, out = self._run(["apk", "info", "-v", package])
+            text = out.strip()
+            if rc == 0 and text:
+                prefix = f"{package}-"
+                for line in text.splitlines():
+                    entry = line.strip()
+                    if entry.startswith(prefix):
+                        ver = entry[len(prefix) :].split()[0].strip()
+                        if ver and ver != package:
+                            return "installed", ver
+                return "unknown", None
+            lower = text.lower()
+            if rc == 1 and "error:" not in lower and "busy" not in lower and "lock" not in lower:
+                return "absent", None
+            return "unknown", None
+
+        return "unknown", None
+
+    def query_installed_version(self, package: str) -> str | None:
+        """Return installed package version string or None if absent/unknown."""
+        state, ver = self.query_package_state(package)
+        return ver if state == "installed" else None
+
+    def _install_cmd(self, package: str, *, to_version: str | None = None) -> list[str]:
+        pinned = to_version.strip() if to_version and to_version.strip() != "latest" else None
+        if self.pkg_manager == "dnf":
+            target = f"{package}-{pinned}" if pinned else package
+            return ["dnf", "install", "-y", target]
+        if self.pkg_manager == "apt-get":
+            if pinned:
+                return ["apt-get", "install", "-y", "--allow-downgrades", f"{package}={pinned}"]
+            return ["apt-get", "install", "-y", package]
+        if self.pkg_manager == "apk":
+            target = f"{package}={pinned}" if pinned else package
+            return ["apk", "add", "--no-cache", target]
+        raise RuntimeError("No supported package manager (dnf, apt-get, apk) detected")
+
+    def _rollback_cmd(
+        self,
+        package: str,
+        previous_state: str,
+        previous_version: str | None,
+    ) -> list[str] | None:
+        """Build rollback command ONLY when prior package state is positively known (R2/R3)."""
+        if previous_state == "absent":
+            if self.pkg_manager == "dnf":
+                return ["dnf", "remove", "-y", package]
+            if self.pkg_manager == "apt-get":
+                return ["apt-get", "remove", "-y", package]
+            if self.pkg_manager == "apk":
+                return ["apk", "del", package]
+            return None
+        if previous_state == "installed" and previous_version and previous_version != package:
+            if self.pkg_manager == "dnf":
+                return ["dnf", "downgrade", "-y", f"{package}-{previous_version}"]
+            if self.pkg_manager == "apt-get":
+                return [
+                    "apt-get",
+                    "install",
+                    "-y",
+                    "--allow-downgrades",
+                    f"{package}={previous_version}",
+                ]
+            if self.pkg_manager == "apk":
+                return ["apk", "add", "--no-cache", f"{package}={previous_version}"]
+        return None
+
+    def install_or_upgrade(
+        self,
+        package: str,
+        *,
+        to_version: str | None = None,
+        dry_run: bool = False,
+        verify_fn: Callable[[str], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Run serialized PREFLIGHT -> RECORD_STATE -> APPLY -> VERIFY -> COMMIT or AUTO-ROLLBACK."""
+        with self._lock:
+            timeline: list[str] = ["PREFLIGHT"]
+            target_version = to_version.strip() if to_version else "latest"
+            if not self.pkg_manager:
+                return {
+                    "package": package,
+                    "to_version": target_version,
+                    "committed": False,
+                    "rolled_back": False,
+                    "reason": "no supported package manager detected",
+                    "timeline": timeline,
+                }
+
+            timeline.append("RECORD_STATE")
+            prev_state, prev_ver = self.query_package_state(package)
+
+            if dry_run:
+                return {
+                    "package": package,
+                    "to_version": target_version,
+                    "pkg_manager": self.pkg_manager,
+                    "previous_state": prev_state,
+                    "previous_version": prev_ver,
+                    "installed_version": prev_ver,
+                    "committed": False,
+                    "rolled_back": False,
+                    "dry_run": True,
+                    "reason": (
+                        f"dry-run: would run "
+                        f"{' '.join(self._install_cmd(package, to_version=target_version))}"
+                    ),
+                    "timeline": timeline + ["DRY_RUN"],
+                }
+
+            # Audit #7 R2/R3: fail closed before mutating when prior package state is unknown
+            if prev_state == "unknown":
+                return {
+                    "package": package,
+                    "to_version": target_version,
+                    "pkg_manager": self.pkg_manager,
+                    "previous_state": prev_state,
+                    "previous_version": None,
+                    "installed_version": None,
+                    "committed": False,
+                    "rolled_back": False,
+                    "reason": (
+                        f"unable to determine prior package state for {package}; "
+                        "refusing install to avoid unsafe rollback"
+                    ),
+                    "timeline": timeline,
+                }
+
+            timeline.append("APPLY")
+            rc, apply_out = self._run(self._install_cmd(package, to_version=target_version))
+            if rc != 0:
+                rb_cmd = self._rollback_cmd(package, prev_state, prev_ver)
+                if rb_cmd is not None:
+                    timeline.append("ROLLBACK")
+                    rb_rc, _ = self._run(rb_cmd)
+                    rolled_back = rb_rc == 0
+                else:
+                    rolled_back = False
+                return {
+                    "package": package,
+                    "to_version": target_version,
+                    "pkg_manager": self.pkg_manager,
+                    "previous_state": prev_state,
+                    "previous_version": prev_ver,
+                    "installed_version": self.query_installed_version(package),
+                    "committed": False,
+                    "rolled_back": rolled_back,
+                    "reason": f"install exited {rc}: {redact_text(apply_out[:200])[0]}",
+                    "timeline": timeline,
+                }
+
+            timeline.append("VERIFY")
+            new_state, new_ver = self.query_package_state(package)
+            verified = new_state == "installed" and new_ver is not None and (
+                verify_fn(package) if verify_fn else True
+            )
+            if verified:
+                timeline.append("COMMIT")
+                return {
+                    "package": package,
+                    "to_version": target_version,
+                    "pkg_manager": self.pkg_manager,
+                    "previous_state": prev_state,
+                    "previous_version": prev_ver,
+                    "installed_version": new_ver,
+                    "committed": True,
+                    "rolled_back": False,
+                    "reason": f"verified {package} ({new_ver}) via {self.pkg_manager}",
+                    "timeline": timeline,
+                }
+
+            rb_cmd = self._rollback_cmd(package, prev_state, prev_ver)
+            if rb_cmd is not None:
+                timeline.append("ROLLBACK")
+                rb_rc, rb_out = self._run(rb_cmd)
+                rolled_back = rb_rc == 0
+                rb_detail = f"rollback exit={rb_rc} ({redact_text(rb_out[:160])[0]})"
+            else:
+                rolled_back = False
+                rb_detail = "rollback skipped (prior state unknown)"
+            return {
+                "package": package,
+                "to_version": target_version,
+                "pkg_manager": self.pkg_manager,
+                "previous_state": prev_state,
+                "previous_version": prev_ver,
+                "installed_version": self.query_installed_version(package),
+                "committed": False,
+                "rolled_back": rolled_back,
+                "reason": f"post-install verify failed for {package}; {rb_detail}",
+                "timeline": timeline,
+            }
+
+
+def _default_diagnose(unit: str) -> list[str]:
+    lines: list[str] = []
+    for cmd in (
+        ["systemctl", "status", unit, "--no-pager", "-n", "10"],
+        ["journalctl", "-u", unit, "-n", "20", "--no-pager", "-o", "short-iso"],
+    ):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+            lines.extend(proc.stdout.splitlines()[:25])
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            pass
+    return lines
+
+
+def _default_restart(service: str) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            ["systemctl", "restart", service],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return True, f"restarted {service}"
+        return False, (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        return False, str(exc)
+
+
+def create_node_agent_app(
+    policy: NodeAgentPolicy | None = None,
+    *,
+    diagnose_fn: Callable[[str], list[str]] | None = None,
+    restart_fn: Callable[[str], tuple[bool, str]] | None = None,
+    upgrade_fn: Callable[[str, str], dict[str, Any]] | None = None,
+    package_runner: PackageInstallerRunner | None = None,
+) -> FastAPI:
+    """Build the strictly typed clawops-node FastAPI application (fail-closed auth, zero /exec)."""
+    cfg = policy or NodeAgentPolicy()
+    # Audit #4 N1 & Audit #7 R1: fail closed if no Bearer token is configured
+    if not (cfg.bearer_token and cfg.bearer_token.strip()):
+        raise ValueError("NodeAgentPolicy.bearer_token is required (auth cannot fail open)")
+
+    expected_bytes = f"Bearer {cfg.bearer_token.strip()}".encode("utf-8")
+    diag_cb = diagnose_fn or _default_diagnose
+    restart_cb = restart_fn or _default_restart
+    pkg_runner = package_runner or PackageInstallerRunner()
+
+    # Audit #4 N4: disable unauthenticated OpenAPI/Swagger/ReDoc endpoints
+    app = FastAPI(
+        title="ClawOps Node Agent (Zero-Exec Typed Maintenance API)",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+
+    def _check_auth(authorization: str | None) -> None:
+        if not authorization:
+            raise HTTPException(status_code=401, detail="unauthorized")
+        # Audit #4 N2: compare bytes so non-ASCII headers return 401 instead of TypeError 500
+        try:
+            got_bytes = authorization.encode("utf-8")
+        except UnicodeEncodeError:
+            raise HTTPException(status_code=401, detail="unauthorized")
+        if not hmac.compare_digest(got_bytes, expected_bytes):
+            raise HTTPException(status_code=401, detail="unauthorized")
+
+    def _validate_unit(name: str, allowlist: set[str]) -> str:
+        clean = name.strip().removesuffix(".service")
+        if not _UNIT_NAME_RE.match(clean) or clean.startswith("-") or ".." in clean:
+            raise HTTPException(status_code=400, detail="invalid service/target name")
+        if clean not in allowlist:
+            raise HTTPException(
+                status_code=403,
+                detail=f"'{clean}' is not in this node's local allowlist",
+            )
+        return clean
+
+    def _validate_package(name: str) -> str:
+        clean = name.strip()
+        if not _PKG_NAME_RE.match(clean):
+            raise HTTPException(status_code=400, detail="invalid package name")
+        if clean not in cfg.allowlisted_packages:
+            raise HTTPException(
+                status_code=403,
+                detail=f"package '{clean}' is not in this node's local allowlisted_packages",
+            )
+        return clean
+
+    def _validate_version(version: str) -> str:
+        clean = version.strip()
+        if not _VERSION_RE.match(clean) or ".." in clean:
+            raise HTTPException(status_code=400, detail="invalid version format")
+        return clean
+
+    @app.get("/v1/health")
+    def health(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _check_auth(authorization)
+        usage = shutil.disk_usage("/")
+        disk_pct = round((usage.used / usage.total) * 100.0, 1) if usage.total else 0.0
+        status = "degraded" if disk_pct >= 90.0 else "ok"
+        return {
+            "node": cfg.node_name,
+            "status": status,
+            "disk_root_pct": disk_pct,
+            "pkg_manager": pkg_runner.pkg_manager,
+            "allowlisted_services": sorted(cfg.allowlisted_services),
+            "allowlisted_upgrades": sorted(cfg.allowlisted_upgrades),
+            "allowlisted_packages": sorted(cfg.allowlisted_packages),
+        }
+
+    @app.get("/v1/diagnose")
+    def diagnose(
+        unit: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization)
+        clean_unit = _validate_unit(unit, cfg.allowlisted_services)
+        raw_lines = diag_cb(clean_unit)
+        redacted_lines = [redact_text(line)[0] for line in raw_lines[:40]]
+        return {
+            "node": cfg.node_name,
+            "unit": clean_unit,
+            "lines": redacted_lines,
+        }
+
+    @app.post("/v1/maintenance/restart")
+    def maintenance_restart(
+        req: RestartRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization)
+        clean_svc = _validate_unit(req.service, cfg.allowlisted_services)
+        logger.info("node=%s action=restart service=%s status=started", cfg.node_name, clean_svc)
+        ok, detail = restart_cb(clean_svc)
+        logger.info(
+            "node=%s action=restart service=%s ok=%s detail=%s",
+            cfg.node_name,
+            clean_svc,
+            ok,
+            redact_text(detail)[0],
+        )
+        if not ok:
+            raise HTTPException(status_code=500, detail=f"restart failed: {detail}")
+        return {"node": cfg.node_name, "service": clean_svc, "restarted": True, "detail": detail}
+
+    @app.post("/v1/maintenance/install")
+    def maintenance_install(
+        req: InstallRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization)
+        clean_pkg = _validate_package(req.package)
+        dry_run = req.dry_run or cfg.dry_run_default
+        logger.info(
+            "node=%s action=install package=%s dry_run=%s status=started",
+            cfg.node_name,
+            clean_pkg,
+            dry_run,
+        )
+        result = pkg_runner.install_or_upgrade(clean_pkg, dry_run=dry_run)
+        logger.info(
+            "node=%s action=install package=%s committed=%s rolled_back=%s",
+            cfg.node_name,
+            clean_pkg,
+            result.get("committed"),
+            result.get("rolled_back"),
+        )
+        return {"node": cfg.node_name, **result}
+
+    @app.post("/v1/maintenance/upgrade")
+    def maintenance_upgrade(
+        req: UpgradeRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization)
+        clean_target = _validate_unit(req.target, cfg.allowlisted_upgrades)
+        clean_ver = _validate_version(req.to_version)
+        logger.info(
+            "node=%s action=upgrade target=%s to_version=%s status=started",
+            cfg.node_name,
+            clean_target,
+            clean_ver,
+        )
+        if upgrade_fn is not None:
+            res = upgrade_fn(clean_target, clean_ver)
+            logger.info(
+                "node=%s action=upgrade target=%s to_version=%s result=%s",
+                cfg.node_name,
+                clean_target,
+                clean_ver,
+                res.get("committed"),
+            )
+            return res
+        if clean_target in cfg.allowlisted_packages:
+            # Audit #7 R5: honor explicit to_version (pass pinned version to package manager)
+            result = pkg_runner.install_or_upgrade(
+                clean_target,
+                to_version=clean_ver,
+                dry_run=cfg.dry_run_default,
+            )
+            logger.info(
+                "node=%s action=upgrade target=%s to_version=%s committed=%s rolled_back=%s",
+                cfg.node_name,
+                clean_target,
+                clean_ver,
+                result.get("committed"),
+                result.get("rolled_back"),
+            )
+            return {"node": cfg.node_name, **result}
+        return {
+            "node": cfg.node_name,
+            "target": clean_target,
+            "to_version": clean_ver,
+            "committed": False,
+            "rolled_back": False,
+            "reason": "no host upgrade runner configured on this node",
+        }
+
+    return app
+
+
+def main() -> None:
+    bind_host = os.environ.get("CLAWOPS_NODE_BIND", "127.0.0.1")
+    port = int(os.environ.get("CLAWOPS_NODE_PORT", "18445"))
+    allow_lan = os.environ.get("CLAWOPS_NODE_ALLOW_LAN_BIND", "0") == "1"
+    allow_insecure = os.environ.get("CLAWOPS_NODE_ALLOW_ANY_BIND", "0") == "1"
+    token = os.environ.get("CLAWOPS_NODE_TOKEN", "").strip()
+
+    # Audit #4 N1 & Audit #7 R1: never start without Bearer token, even with LAN bind opt-in
+    if not token:
+        raise SystemExit(
+            "Refusing to start clawops-node without CLAWOPS_NODE_TOKEN (auth cannot fail open)."
+        )
+
+    bind_ok = (
+        allow_insecure
+        or (allow_lan and is_lan_or_tailnet_bind_address(bind_host))
+        or is_safe_bind_address(bind_host)
+    )
+    if not bind_ok:
+        raise SystemExit(
+            f"Refusing to bind clawops-node on '{bind_host}': must be loopback or "
+            "Headscale/Tailscale 100.64.0.0/10 (or set CLAWOPS_NODE_ALLOW_LAN_BIND=1 for private LAN)."
+        )
+
+    services = {
+        s.strip()
+        for s in os.environ.get("CLAWOPS_NODE_SERVICES", "nginx,caddy").split(",")
+        if s.strip()
+    }
+    upgrades = {
+        u.strip()
+        for u in os.environ.get("CLAWOPS_NODE_UPGRADES", "canary-app,htop,jq").split(",")
+        if u.strip()
+    }
+    packages = {
+        p.strip()
+        for p in os.environ.get("CLAWOPS_NODE_PACKAGES", "htop,jq,btop,ripgrep").split(",")
+        if p.strip()
+    }
+    policy = NodeAgentPolicy(
+        node_name=os.environ.get("CLAWOPS_NODE_NAME", "staging-node"),
+        allowlisted_services=services,
+        allowlisted_upgrades=upgrades,
+        allowlisted_packages=packages,
+        bearer_token=token,
+        dry_run_default=os.environ.get("CLAWOPS_NODE_DRY_RUN", "0") == "1",
+    )
+    uvicorn.run(create_node_agent_app(policy), host=bind_host, port=port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

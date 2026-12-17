@@ -1,0 +1,27 @@
+// Headscale ACL Policy Template for CCOPS / ClawOps
+// Enforces least-privilege WireGuard mesh isolation:
+//   - Only tag:clawops-supervisor may reach tag:clawops-node on port 18445 (and optional mTLS OpenShell 17670)
+//   - Managed VPS nodes CANNOT initiate connections to each other or back into the home LAN.
+{
+  "tagOwners": {
+    "tag:clawops-supervisor": ["autogroup:admin"],
+    "tag:clawops-node": ["autogroup:admin"],
+    "tag:headscale-api": ["autogroup:admin"]
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["tag:clawops-supervisor"],
+      "dst": [
+        "tag:clawops-node:18445",
+        "tag:clawops-node:17670",
+        "tag:headscale-api:18446"
+      ]
+    },
+    {
+      "action": "accept",
+      "src": ["autogroup:admin"],
+      "dst": ["*:*"]
+    }
+  ]
+}
