@@ -95,3 +95,30 @@ Also noted, no repro:
 - The plan says UPS on-battery defers updates; the updater has no UPS input at all (only WAN).
 - `clawops-update.service` runs `ExecStartPost=... try-restart clawops-collector` even when the update was rolled back or failed.
 - There is no signature or tag verification: whatever the branch head is gets deployed and then executed by `uv run`.
+
+## Audit 6: `clawops/adapters/*` (commit 52c15f7)
+
+Repros in `tests/audit6_repro.py` (SHA-256 locked): 18 cases RED on both Windows and Ubuntu, each failing for the stated reason. The adapters talk to real local HTTP servers (stdlib) or are fed realistic tool output.
+
+**Systemic pattern:** every adapter defaults a missing, empty or failed reading to a healthy value. HEALTHY, `PRIMARY_HEALTHY` and `on_battery=False` are the signals that allow updates, so an unreachable or unrecognised source should produce UNKNOWN (or raise), never those states. A shared "required field present" check would fix most rows at once.
+
+| # | Sev | Location | Trigger | Violated invariant |
+|---|-----|----------|---------|--------------------|
+| D1 | High | idrac.py:272-274, :38-75 | `ipmitool` returns non-zero (bad creds, unreachable) or empty output | Runner converts it to `""`; parsers give `max_temp=0`, no faults => HEALTHY. |
+| D2 | Med | idrac.py:61-62 | `180 degrees C` reading | Out-of-range temperatures are silently dropped instead of flagged => HEALTHY. |
+| D3 | Med | idrac.py:210-214 | PSU `{"State":"Absent","Health":null}` | `str(None).upper()` is `"NONE"` != `"OK"` => false CRITICAL, which blocks updates and spams alerts. |
+| D4 | High | idrac.py:191-217 | Redfish Thermal/Power/System bodies are `{}` | Every field defaults healthy => HEALTHY with no data. |
+| D5 | High | idrac.py:144-154, :169 | A BMC returns `@odata.id` = `http://other-host/...` | The URI is used as-is; httpx sends the request, including Basic-auth credentials, to the other host. Accept only paths under `/redfish/v1/` on the configured host. |
+| D6 | High | unifi.py:55-62 | `stat/health` has no `wan` subsystem, or `active_wan` is WAN2 with both links up | `wan1_up`/`wan2_up` default True => `PRIMARY_HEALTHY`, the signal that permits updates and self-update. |
+| D7 | Med | headscale.py:62 | `200 {}` or an error document | `"nodes"` defaults to `[]` => "mesh healthy (0/0)". |
+| D8 | High | storage_power.py:20-22 | `ups.status: OB DISCHRG` with `battery.charge: n/a` | `float()` raises before the on-battery flag is returned, so the UPS gate never sees it. |
+| D9 | Med | storage_power.py:41-43, :76 | storcli `Status: Failure` document; smartctl open failure; NVMe `percentage_used: 100` | Error documents and end-of-life drives are reported healthy. |
+| D10 | Med | workstation.py:117-129 | `systemctl`/`journalctl` cannot run (exit 127) | Exit codes are ignored => HEALTHY with `failed_units=0`. |
+| D11 | Med | proxmox.py:66-77 | ZFS endpoint returns 403 (token lacks permission) | The sub-check is skipped silently => HEALTHY with ZFS unchecked. |
+| D12 | High | proxmox.py:158-172; state_machine.py:138 | Canary returns 200 without `healthy`; a non-object body; or is unreachable | Default `healthy=True`; the other two raise, and `state_machine` calls it right after deploy with no guard, so no rollback runs. |
+
+Not covered by repros, to verify:
+- **UniFi field names:** `wan1_up`, `wan2_up`, `latency_ms`, `packet_loss_pct` and `recent_logs` look invented for the simulator. A real controller's `stat/health` `wan` entry probably has none of them, in which case D6 means the gate is always "healthy" in production. Check against real output from the dual-WAN controller.
+- **IPMI status classes:** `nc` (non-critical) is counted as a fault sensor => CRITICAL (idrac.py:55-56). Confirm against real R710 captures before changing.
+- **TLS:** `verify_tls` defaults to `False` in all seven target configs, including those that send BMC, Proxmox and API credentials.
+- **Deploy:** `snapshot_canary` / `deploy_canary` / `rollback_canary` do not validate the `version` string they forward.
