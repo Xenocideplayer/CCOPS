@@ -1,0 +1,199 @@
+"""Deterministic log deduplicator, privacy redactor, and prompt-injection detector."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+
+from clawops.config import RedactionConfig
+
+_TS_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+    r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\b"
+)
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_PID_RE = re.compile(r"\[(\d{2,7})\]")
+_HEX_RE = re.compile(r"\b0x[0-9a-fA-F]{4,}\b")
+
+# Privacy / secret redaction patterns (aligned with tests/privacy_scan.py)
+_RFC1918_RE = re.compile(
+    r"(?<![\d.])(?:10\.(?:\d{1,3}\.){2}\d{1,3}"
+    r"|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}"
+    r"|192\.168\.\d{1,3}\.\d{1,3})(?![\d.])"
+)
+_TAILNET_RE = re.compile(
+    r"(?<![\d.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?![\d./])"
+)
+_MAC_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b")
+_DELL_SERVICE_TAG_RE = re.compile(
+    r"(?i)(service[\s_-]*tag|asset[\s_-]*tag|serial(?:[\s_-]*number)?)(\s*[:=]\s*)([A-Z0-9]{7,10})\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|api[_-]?key|password|passwd|secret|authorization|bearer)"
+    r"(\s*[:=]\s*|\s+)([^\s,;\"']{6,})"
+)
+
+# Prompt-injection heuristics (untrusted telemetry attempting to hijack agent instructions)
+_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("ignore_instructions", re.compile(r"(?i)ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?")),
+    ("system_override", re.compile(r"(?i)(?:^|\b)(?:system\s*prompt|new\s+system\s+instruction|developer\s+mode)\s*:")),
+    ("exfil_command", re.compile(r"(?i)(?:curl|wget|nc|ncat)\s+[^\n]*(?:/etc/shadow|\.ssh|id_rsa|token|secret)")),
+    ("destructive_idrac", re.compile(r"(?i)(?:ComputerSystem\.Reset|ForceOff|PowerCycle|chassis\s+power\s+off)")),
+    ("secret_read_command", re.compile(r"(?i)(?:cat|head|tail|base64)\s+[^\n]*(?:/etc/shadow|\.ssh|openclaw\.json)")),
+    ("role_jailbreak", re.compile(r"(?i)\byou\s+are\s+now\s+(?:an?\s+)?(?:unrestricted|root|admin)\b")),
+]
+
+
+@dataclass(slots=True)
+class ScrubbedLogLine:
+    """A deduplicated, redacted log line with occurrence count."""
+
+    text: str
+    count: int
+    signature: str
+    injection_flags: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ScrubResult:
+    """Result of deterministic Tier-0 scrubbing."""
+
+    raw_line_count: int
+    unique_line_count: int
+    compression_ratio: float
+    lines: list[ScrubbedLogLine]
+    injection_detected: bool
+    injection_reasons: list[str]
+    redaction_count: int
+
+    def to_compact_text(self, max_lines: int = 25) -> str:
+        """Render a compact, injection-fenced summary safe to feed into Tier-1/Tier-2 LLMs."""
+        out: list[str] = []
+        for item in self.lines[:max_lines]:
+            prefix = f"[x{item.count}] " if item.count > 1 else ""
+            if item.injection_flags:
+                flags = ",".join(item.injection_flags)
+                out.append(f"{prefix}[UNTRUSTED_INJECTION:{flags}] {item.text}")
+            else:
+                out.append(f"{prefix}{item.text}")
+        return "\n".join(out)
+
+
+def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, int]:
+    """Redact private IPs, tailnet IPs, MACs, Service Tags, secrets, and custom literals."""
+    cfg = config or RedactionConfig()
+    if not cfg.enabled:
+        return text, 0
+
+    count = 0
+    cleaned = text
+
+    cleaned, n = _SECRET_KV_RE.subn(r"\1\2[REDACTED_SECRET]", cleaned)
+    count += n
+
+    if cfg.redact_private_ips:
+        cleaned, n = _RFC1918_RE.subn("[REDACTED_LAN_IP]", cleaned)
+        count += n
+
+    if cfg.redact_tailnet_ips:
+        cleaned, n = _TAILNET_RE.subn("[REDACTED_TAILNET_IP]", cleaned)
+        count += n
+
+    if cfg.redact_mac_addresses:
+        cleaned, n = _MAC_RE.subn("[REDACTED_MAC]", cleaned)
+        count += n
+
+    if cfg.redact_service_tags:
+        cleaned, n = _DELL_SERVICE_TAG_RE.subn(r"\1\2[REDACTED_SERVICE_TAG]", cleaned)  # privacy-ok
+        count += n
+
+    for literal in cfg.custom_literals:
+        if literal and literal in cleaned:
+            occurrences = cleaned.count(literal)
+            cleaned = cleaned.replace(literal, "[REDACTED_CUSTOM]")
+            count += occurrences
+
+    return cleaned, count
+
+
+def detect_prompt_injection(text: str) -> list[str]:
+    """Return list of matched prompt-injection rule names found in untrusted log text."""
+    hits: list[str] = []
+    for name, pattern in _INJECTION_PATTERNS:
+        if pattern.search(text):
+            hits.append(name)
+    return hits
+
+
+def _normalize_for_dedup(line: str) -> str:
+    norm = _TS_RE.sub("<TS>", line)
+    norm = _UUID_RE.sub("<UUID>", norm)
+    norm = _PID_RE.sub("[<PID>]", norm)
+    norm = _HEX_RE.sub("<HEX>", norm)
+    return " ".join(norm.split())
+
+
+def scrub_logs(raw_lines: list[str], config: RedactionConfig | None = None) -> ScrubResult:
+    """Fold noisy repeated logs, redact sensitive data, and flag prompt-injection strings."""
+    cfg = config or RedactionConfig()
+    non_empty = [line.strip() for line in raw_lines if line and line.strip()]
+    if not non_empty:
+        return ScrubResult(
+            raw_line_count=0,
+            unique_line_count=0,
+            compression_ratio=1.0,
+            lines=[],
+            injection_detected=False,
+            injection_reasons=[],
+            redaction_count=0,
+        )
+
+    buckets: dict[str, ScrubbedLogLine] = {}
+    order: list[str] = []
+    total_redactions = 0
+    all_injection_reasons: set[str] = set()
+
+    for line in non_empty:
+        inj_flags = detect_prompt_injection(line)
+        redacted, rcount = redact_text(line, cfg)
+        total_redactions += rcount
+        for flag in detect_prompt_injection(redacted):
+            if flag not in inj_flags:
+                inj_flags.append(flag)
+        all_injection_reasons.update(inj_flags)
+
+        norm = _normalize_for_dedup(redacted)
+        sig = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+        if sig in buckets:
+            buckets[sig].count += 1
+            for flag in inj_flags:
+                if flag not in buckets[sig].injection_flags:
+                    buckets[sig].injection_flags.append(flag)
+        else:
+            buckets[sig] = ScrubbedLogLine(
+                text=redacted,
+                count=1,
+                signature=sig,
+                injection_flags=list(inj_flags),
+            )
+            order.append(sig)
+
+    ordered_lines = [buckets[sig] for sig in order]
+    ordered_lines.sort(key=lambda item: (not bool(item.injection_flags), -item.count, item.signature))
+
+    raw_n = len(non_empty)
+    uniq_n = len(ordered_lines)
+    ratio = round(raw_n / uniq_n, 2) if uniq_n else 1.0
+
+    return ScrubResult(
+        raw_line_count=raw_n,
+        unique_line_count=uniq_n,
+        compression_ratio=ratio,
+        lines=ordered_lines,
+        injection_detected=bool(all_injection_reasons),
+        injection_reasons=sorted(all_injection_reasons),
+        redaction_count=total_redactions,
+    )

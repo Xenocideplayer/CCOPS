@@ -1,0 +1,122 @@
+# CCOPS / ClawOps Configuration Example
+# Copy to config/clawops.local.yaml (gitignored) and customize for your lab.
+# Never commit real LAN IPs, tailnet IPs, MACs, Dell Service Tags, or credentials.
+
+mode: hybrid # mock | hybrid | live
+poll_interval_seconds: 15
+
+proxmox_targets:
+  - name: r730-node1
+    url: http://127.0.0.1:18006
+    node: r730-node1
+    verify_tls: false
+    check_zfs: true
+    check_updates: true
+    canary_service_url: http://127.0.0.1:18006/canary
+  - name: r730-node2
+    url: http://127.0.0.1:18006
+    node: r730-node2
+    verify_tls: false
+    check_zfs: true
+    check_updates: true
+
+idrac_targets:
+  - name: r730-node1-bmc
+    transport: redfish # redfish (iDRAC 7/8/9, HPE iLO 4/5/6, Supermicro X11+, OpenBMC) | ipmi (iDRAC 6 R710, legacy BMCs)
+    vendor: auto
+    url: http://127.0.0.1:18443/r730-1
+    verify_tls: false
+    temp_warn_c: 75.0
+    temp_crit_c: 85.0
+  - name: r730-node2-bmc
+    transport: redfish
+    vendor: auto
+    url: http://127.0.0.1:18443/r730-2
+    verify_tls: false
+    temp_warn_c: 75.0
+    temp_crit_c: 85.0
+  # Example legacy Dell PowerEdge R710 (iDRAC 6 — IPMI v2.0 read-only):
+  # - name: r710-node-bmc
+  #   transport: ipmi
+  #   vendor: dell
+  #   ipmitool_host: r710-idrac.lab.internal
+  #   username_env: R710_IPMI_USER
+  #   password_env: R710_IPMI_PASS
+
+unifi:
+  name: unifi-udm
+  url: http://127.0.0.1:18444
+  site: default
+  verify_tls: false
+  wan1_name: WAN1
+  wan2_name: WAN2
+  max_latency_ms: 80.0
+  max_packet_loss_pct: 2.0
+
+# Optional Headscale control-plane + remote VPS clawops-node fleet:
+# headscale:
+#   name: headscale-mesh
+#   url: http://127.0.0.1:18446
+#   api_key_env: HEADSCALE_API_KEY
+#   key_expiry_warn_days: 7
+#
+# remote_nodes:
+#   - name: vps-eu-1
+#     url: http://vps-eu-1.tailnet.internal:18445
+#     token_env: VPS_EU_1_TOKEN
+#     allowlisted_services:
+#       - nginx
+#       - caddy
+
+workstation:
+  enabled: true
+  name: local-workstation
+  disk_warn_pct: 85.0
+  disk_crit_pct: 95.0
+  temp_warn_c: 85.0
+  temp_crit_c: 95.0
+  journal_window_minutes: 15
+  check_smart: false
+
+ollama:
+  url: http://127.0.0.1:11434
+  tier1_model: qwen2.5:1.5b
+  tier1_num_gpu: 0
+  tier1_num_thread: 4
+  tier1_keep_alive: "60s"
+  tier1_timeout_s: 25.0
+  gatekeeper_model: qwen2.5:3b
+  gatekeeper_num_gpu: 0
+  gatekeeper_keep_alive: "60s"
+  gatekeeper_timeout_s: 20.0
+  tier2_model: qwen2.5:14b
+  tier2_keep_alive: "5m"
+
+gating:
+  allowlisted_mutable_targets:
+    - canary-app
+  defer_updates_on_backup_wan: true
+  defer_updates_on_ups_battery: true
+  canary_verify_seconds: 3.0
+  auto_rollback_on_verify_failure: true
+
+self_update:
+  repo_url: ""
+  branch: main
+  install_root: ~/.local/share/clawops
+  policy_path: openshell/policy.yaml
+  health_check_timeout_s: 30.0
+  keep_releases: 3
+  require_primary_wan: true
+
+storage:
+  data_dir: ~/.local/state/clawops
+  retention_days: 14
+
+redaction:
+  enabled: true
+  redact_private_ips: true
+  redact_tailnet_ips: true
+  redact_mac_addresses: true
+  redact_service_tags: true
+  custom_literals: []

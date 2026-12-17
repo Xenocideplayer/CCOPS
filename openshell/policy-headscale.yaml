@@ -1,0 +1,108 @@
+# ClawOps NVIDIA OpenShell Policy — Headscale Mesh + Remote VPS Maintenance (version: 1)
+# Scopes outbound traffic strictly to Headscale/Tailscale WireGuard CGNAT (100.64.0.0/10)
+# and local host Ollama. Blocks public internet exfiltration and cloud metadata (169.254.169.254).
+# Validate offline with: openshell policy lint openshell/policy-headscale.yaml
+
+version: 1
+
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /usr
+    - /usr/local
+    - /lib
+    - /lib64
+    - /bin
+    - /app
+    - /etc/ssl/certs
+    - /etc/ca-certificates
+    - /etc/hosts
+    - /etc/resolv.conf
+    - /etc/nsswitch.conf
+    - /etc/services
+    - /sys/fs/cgroup
+  read_write:
+    - /sandbox
+    - /tmp
+    - /var/tmp
+
+landlock:
+  compatibility: best_effort
+
+network_policies:
+  # 1. Headscale Control Plane — STRICTLY READ-ONLY (node & key-expiry discovery only)
+  headscale_readonly:
+    name: headscale-control-readonly
+    endpoints:
+      - host: headscale.tailnet.internal
+        port: 18446
+        protocol: rest
+        enforcement: enforce
+        allowed_ips:
+          - 100.64.0.0/10
+        rules:
+          - allow:
+              method: GET
+              path: "/api/v1/node"
+    binaries:
+      - path: /usr/local/bin/python3.12
+      - path: /usr/local/bin/python3
+      - path: /usr/bin/python3
+      - path: /usr/bin/curl
+
+  # 2. Remote VPS clawops-node — Typed Maintenance REST API ONLY (zero arbitrary shell /exec)
+  vps_node_maintenance:
+    name: headscale-vps-maintenance
+    endpoints:
+      - host: vps1.tailnet.internal
+        port: 18445
+        protocol: rest
+        enforcement: enforce
+        allowed_ips:
+          - 100.64.0.0/10
+        rules:
+          - allow:
+              method: GET
+              path: "/v1/health"
+          - allow:
+              method: GET
+              path: "/v1/diagnose"
+          - allow:
+              method: POST
+              path: "/v1/maintenance/upgrade"
+          - allow:
+              method: POST
+              path: "/v1/maintenance/restart"
+    binaries:
+      - path: /usr/local/bin/python3.12
+      - path: /usr/local/bin/python3
+      - path: /usr/bin/python3
+      - path: /usr/bin/curl
+
+  # 3. Local Ollama Inference (CPU Tier-1 / Gatekeeper 3B / Tier-2)
+  local_ollama:
+    name: local-ollama-inference
+    endpoints:
+      - host: host.openshell.internal
+        port: 11434
+        protocol: rest
+        enforcement: enforce
+        allowed_ips:
+          - 10.0.0.0/8 # privacy-ok
+          - 172.16.0.0/12 # privacy-ok
+          - 192.168.0.0/16 # privacy-ok
+        rules:
+          - allow:
+              method: GET
+              path: "/api/tags"
+          - allow:
+              method: POST
+              path: "/api/generate"
+          - allow:
+              method: POST
+              path: "/api/chat"
+    binaries:
+      - path: /usr/local/bin/python3.12
+      - path: /usr/local/bin/python3
+      - path: /usr/bin/python3
+      - path: /usr/bin/curl

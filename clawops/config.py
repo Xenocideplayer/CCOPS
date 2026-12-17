@@ -1,0 +1,230 @@
+"""Typed configuration loader for ClawOps / CCOPS."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field, field_validator
+
+
+class ProxmoxTargetConfig(BaseModel):
+    """Configuration for a Proxmox VE node (e.g., Dell R730)."""
+
+    name: str
+    url: str
+    token_id_env: str = "PROXMOX_TOKEN_ID"
+    token_secret_env: str = "PROXMOX_TOKEN_SECRET"
+    node: str = "pve1"
+    verify_tls: bool = False
+    check_zfs: bool = True
+    check_updates: bool = True
+    canary_service_url: str | None = None
+
+
+class IdracTargetConfig(BaseModel):
+    """Configuration for a read-only multi-vendor BMC target (Redfish or IPMI v2.0)."""
+
+    name: str
+    transport: Literal["redfish", "ipmi"] = "redfish"
+    vendor: Literal["auto", "dell", "hpe", "supermicro", "lenovo", "openbmc"] = "auto"
+    url: str = ""
+    ipmitool_host: str | None = None
+    username_env: str = "BMC_USER"
+    password_env: str = "BMC_PASS"
+    verify_tls: bool = False
+    temp_warn_c: float = 75.0
+    temp_crit_c: float = 85.0
+
+
+class UnifiTargetConfig(BaseModel):
+    """Configuration for a UniFi Controller with Dual-WAN telemetry."""
+
+    name: str = "unifi-gateway"
+    url: str
+    api_key_env: str = "UNIFI_API_KEY"
+    site: str = "default"
+    verify_tls: bool = False
+    wan1_name: str = "WAN1"
+    wan2_name: str = "WAN2"
+    max_latency_ms: float = 80.0
+    max_packet_loss_pct: float = 2.0
+
+
+class HeadscaleTargetConfig(BaseModel):
+    """Configuration for read-only Headscale control-plane monitoring."""
+
+    name: str = "headscale-mesh"
+    url: str
+    api_key_env: str = "HEADSCALE_API_KEY"
+    verify_tls: bool = False
+    key_expiry_warn_days: int = 7
+
+
+class RemoteNodeConfig(BaseModel):
+    """Configuration for a remote Linux/VPS host running clawops-node over Headscale."""
+
+    name: str
+    url: str
+    token_env: str = "CLAWOPS_NODE_TOKEN"
+    verify_tls: bool = False
+    allowlisted_services: list[str] = Field(default_factory=list)
+
+
+class WorkstationTargetConfig(BaseModel):
+    """Configuration for local read-only Linux workstation health probing."""
+
+    enabled: bool = True
+    name: str = "local-workstation"
+    disk_warn_pct: float = 85.0
+    disk_crit_pct: float = 95.0
+    temp_warn_c: float = 85.0
+    temp_crit_c: float = 95.0
+    journal_window_minutes: int = 15
+    check_smart: bool = False
+
+
+class OllamaTierConfig(BaseModel):
+    """Configuration for local Ollama inference tiers (CPU Tier-1 + GPU Tier-2)."""
+
+    url: str = "http://127.0.0.1:11434"
+    tier1_model: str = "qwen2.5:1.5b"
+    tier1_num_gpu: int = 0
+    tier1_num_thread: int = 4
+    tier1_keep_alive: str = "60s"
+    tier1_timeout_s: float = 25.0
+    gatekeeper_model: str = "qwen2.5:3b"
+    gatekeeper_num_gpu: int = 0
+    gatekeeper_keep_alive: str = "60s"
+    gatekeeper_timeout_s: float = 20.0
+    tier2_model: str = "qwen2.5:14b"
+    tier2_keep_alive: str = "5m"
+
+
+class PolicyGatingConfig(BaseModel):
+    """Safety, Dual-WAN & UPS power gating rules."""
+
+    allowlisted_mutable_targets: list[str] = Field(default_factory=lambda: ["canary-app"])
+    defer_updates_on_backup_wan: bool = True
+    defer_updates_on_ups_battery: bool = True
+    canary_verify_seconds: float = 3.0
+    auto_rollback_on_verify_failure: bool = True
+
+
+class SelfUpdateConfig(BaseModel):
+    """Atomic in-place self-updater settings."""
+
+    repo_url: str = ""
+    branch: str = "main"
+    install_root: Path = Field(
+        default_factory=lambda: Path.home() / ".local" / "share" / "clawops"
+    )
+    policy_path: Path = Path("openshell/policy.yaml")
+    health_check_timeout_s: float = 30.0
+    keep_releases: int = 3
+    require_primary_wan: bool = True
+
+
+class StorageConfig(BaseModel):
+    """Local-only SQLite WAL + rotating JSONL settings."""
+
+    data_dir: Path = Field(default_factory=lambda: Path.home() / ".local" / "state" / "clawops")
+    retention_days: int = 14
+    max_jsonl_bytes: int = 10 * 1024 * 1024
+    max_jsonl_backups: int = 7
+
+
+class RedactionConfig(BaseModel):
+    """Privacy redaction rules applied before any LLM or external notification."""
+
+    enabled: bool = True
+    redact_private_ips: bool = True
+    redact_tailnet_ips: bool = True
+    redact_mac_addresses: bool = True
+    redact_service_tags: bool = True
+    custom_literals: list[str] = Field(default_factory=list)
+
+
+class ClawOpsConfig(BaseModel):
+    """Root ClawOps configuration."""
+
+    mode: Literal["mock", "hybrid", "live"] = "mock"
+    poll_interval_seconds: int = 15
+    proxmox_targets: list[ProxmoxTargetConfig] = Field(default_factory=list)
+    idrac_targets: list[IdracTargetConfig] = Field(default_factory=list)
+    unifi: UnifiTargetConfig | None = None
+    headscale: HeadscaleTargetConfig | None = None
+    remote_nodes: list[RemoteNodeConfig] = Field(default_factory=list)
+    workstation: WorkstationTargetConfig = Field(default_factory=WorkstationTargetConfig)
+    ollama: OllamaTierConfig = Field(default_factory=OllamaTierConfig)
+    gating: PolicyGatingConfig = Field(default_factory=PolicyGatingConfig)
+    self_update: SelfUpdateConfig = Field(default_factory=SelfUpdateConfig)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
+    redaction: RedactionConfig = Field(default_factory=RedactionConfig)
+    discord_webhook_env: str = "CLAWOPS_DISCORD_WEBHOOK"
+
+    @field_validator("poll_interval_seconds")
+    @classmethod
+    def _validate_poll_interval(cls, value: int) -> int:
+        if value < 2:
+            raise ValueError("poll_interval_seconds must be >= 2")
+        return value
+
+    def is_mutable_allowed(self, target_id: str) -> bool:
+        """Return True only if target_id is explicitly allowlisted for mutations."""
+        return target_id in set(self.gating.allowlisted_mutable_targets)
+
+
+def default_mock_config(data_dir: Path | None = None) -> ClawOpsConfig:
+    """Return a ready-to-run config targeting local mock services + real workstation probe."""
+    storage = StorageConfig(data_dir=data_dir) if data_dir else StorageConfig()
+    return ClawOpsConfig(
+        mode="hybrid",
+        poll_interval_seconds=15,
+        proxmox_targets=[
+            ProxmoxTargetConfig(
+                name="r730-node1",
+                url="http://127.0.0.1:18006",
+                node="r730-node1",
+                canary_service_url="http://127.0.0.1:18006/canary",
+            ),
+            ProxmoxTargetConfig(
+                name="r730-node2",
+                url="http://127.0.0.1:18006",
+                node="r730-node2",
+            ),
+        ],
+        idrac_targets=[
+            IdracTargetConfig(
+                name="r730-node1-idrac",
+                transport="redfish",
+                vendor="dell",
+                url="http://127.0.0.1:18443/r730-1",
+            ),
+            IdracTargetConfig(
+                name="r730-node2-idrac",
+                transport="redfish",
+                vendor="dell",
+                url="http://127.0.0.1:18443/r730-2",
+            ),
+        ],
+        unifi=UnifiTargetConfig(name="unifi-udm", url="http://127.0.0.1:18444"),
+        workstation=WorkstationTargetConfig(enabled=True, name="local-workstation"),
+        storage=storage,
+    )
+
+
+def load_config(path: str | Path | None = None) -> ClawOpsConfig:
+    """Load ClawOpsConfig from YAML file, CLAWOPS_CONFIG env var, or default mock config."""
+    resolved = path or os.environ.get("CLAWOPS_CONFIG")
+    if not resolved:
+        return default_mock_config()
+
+    cfg_path = Path(resolved).expanduser()
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"ClawOps config not found: {cfg_path}")
+
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    return ClawOpsConfig.model_validate(raw)

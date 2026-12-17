@@ -1,0 +1,21 @@
+[Unit]
+Description=ClawOps Remote Node Agent (Typed Maintenance API bound strictly to tailscale0)
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+# Set CLAWOPS_NODE_BIND to your node's Headscale 100.64.x.x IP in /etc/clawops-node.env
+EnvironmentFile=-/etc/clawops-node.env
+ExecStart=/usr/local/bin/clawops-node
+Restart=on-failure
+RestartSec=5
+MemoryMax=96M
+CPUQuota=15%
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

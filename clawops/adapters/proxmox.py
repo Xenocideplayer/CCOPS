@@ -1,0 +1,225 @@
+"""Proxmox VE adapter: read-only node/ZFS/update telemetry + strictly allowlisted canary ops."""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+import httpx
+
+from clawops.adapters.base import HealthStatus, MutationRefusedError, TargetHealth
+from clawops.config import ClawOpsConfig, ProxmoxTargetConfig
+
+
+class ProxmoxAdapter:
+    """Queries Proxmox VE REST API and manages strictly allowlisted canary services."""
+
+    def __init__(
+        self,
+        target: ProxmoxTargetConfig,
+        root_config: ClawOpsConfig,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self.target = target
+        self.root_config = root_config
+        self._client = client
+
+    def _headers(self) -> dict[str, str]:
+        token_id = os.environ.get(self.target.token_id_env, "")
+        token_secret = os.environ.get(self.target.token_secret_env, "")
+        if token_id and token_secret:
+            return {"Authorization": f"PVEAPIToken={token_id}={token_secret}"}
+        return {}
+
+    def _get_client(self) -> tuple[httpx.Client, bool]:
+        if self._client is not None:
+            return self._client, False
+        return (
+            httpx.Client(
+                base_url=self.target.url.rstrip("/"),
+                verify=self.target.verify_tls,
+                timeout=8.0,
+                headers=self._headers(),
+            ),
+            True,
+        )
+
+    def poll(self) -> TargetHealth:
+        """Collect read-only Proxmox node, ZFS, apt update, and canary health."""
+        client, owns_client = self._get_client()
+        try:
+            node = self.target.node
+            status_resp = client.get(f"/api2/json/nodes/{node}/status")
+            status_resp.raise_for_status()
+            node_data: dict[str, Any] = status_resp.json().get("data", {})
+
+            cpu_pct = round(float(node_data.get("cpu", 0.0)) * 100.0, 1)
+            mem = node_data.get("memory", {})
+            mem_used = float(mem.get("used", 0))
+            mem_total = float(mem.get("total", 1)) or 1.0
+            mem_pct = round((mem_used / mem_total) * 100.0, 1)
+            uptime_s = int(node_data.get("uptime", 0))
+
+            zfs_degraded: list[str] = []
+            if self.target.check_zfs:
+                zfs_resp = client.get(f"/api2/json/nodes/{node}/disks/zfs")
+                if zfs_resp.status_code == 200:
+                    for pool in zfs_resp.json().get("data", []):
+                        health = str(pool.get("health", "ONLINE")).upper()
+                        if health != "ONLINE":
+                            zfs_degraded.append(f"{pool.get('name', 'zfs')}:{health}")
+
+            pending_updates = 0
+            if self.target.check_updates:
+                upd_resp = client.get(f"/api2/json/nodes/{node}/apt/update")
+                if upd_resp.status_code == 200:
+                    pending_updates = len(upd_resp.json().get("data", []))
+
+            logs: list[str] = []
+            logs_resp = client.get(f"/api2/json/nodes/{node}/syslog", params={"limit": 50})
+            if logs_resp.status_code == 200:
+                for entry in logs_resp.json().get("data", []):
+                    line = entry.get("t") if isinstance(entry, dict) else str(entry)
+                    if line:
+                        logs.append(str(line))
+
+            canary_info: dict[str, Any] = {}
+            canary_unhealthy = False
+            if self.target.canary_service_url:
+                c_resp = client.get(f"{self.target.canary_service_url.rstrip('/')}/health")
+                if c_resp.status_code != 200:
+                    canary_unhealthy = True
+                try:
+                    canary_info = c_resp.json()
+                except ValueError:
+                    canary_info = {"status": "error", "http_code": c_resp.status_code}
+                for line in canary_info.get("recent_logs", []):
+                    logs.append(str(line))
+
+            status = HealthStatus.HEALTHY
+            reasons: list[str] = []
+            if zfs_degraded:
+                status = HealthStatus.CRITICAL
+                reasons.append(f"ZFS degraded ({', '.join(zfs_degraded)})")
+            if canary_unhealthy:
+                status = HealthStatus.CRITICAL
+                reasons.append(
+                    f"canary {canary_info.get('version', '?')} unhealthy (HTTP {canary_info.get('http_code', 503)})"
+                )
+            if cpu_pct >= 90.0 or mem_pct >= 92.0:
+                if status == HealthStatus.HEALTHY:
+                    status = HealthStatus.DEGRADED
+                reasons.append(f"high load cpu={cpu_pct}% mem={mem_pct}%")
+
+            summary = (
+                "; ".join(reasons)
+                if reasons
+                else f"node={node} cpu={cpu_pct}% mem={mem_pct}% updates={pending_updates}"
+            )
+            return TargetHealth(
+                target_id=self.target.name,
+                source="proxmox",
+                status=status,
+                summary=summary,
+                metrics={
+                    "cpu_pct": cpu_pct,
+                    "mem_pct": mem_pct,
+                    "uptime_s": uptime_s,
+                    "zfs_degraded_count": len(zfs_degraded),
+                    "canary_version": str(canary_info.get("version", "n/a")),
+                    "canary_ok": not canary_unhealthy,
+                },
+                logs=logs,
+                pending_updates=pending_updates,
+                details={
+                    "node": node,
+                    "zfs_degraded": zfs_degraded,
+                    "canary": canary_info,
+                },
+            )
+        except Exception as exc:
+            return TargetHealth(
+                target_id=self.target.name,
+                source="proxmox",
+                status=HealthStatus.UNKNOWN,
+                summary=f"unreachable: {exc}",
+            )
+        finally:
+            if owns_client:
+                client.close()
+
+    def _require_allowlisted(self, mutable_target_id: str) -> None:
+        if not self.root_config.is_mutable_allowed(mutable_target_id):
+            raise MutationRefusedError(
+                f"Target '{mutable_target_id}' is not in gating.allowlisted_mutable_targets "
+                f"({self.root_config.gating.allowlisted_mutable_targets}); mutation refused."
+            )
+
+    def get_canary_health(self) -> tuple[bool, dict[str, Any]]:
+        """Check canary /health endpoint."""
+        if not self.target.canary_service_url:
+            return False, {"error": "no canary_service_url configured"}
+        client, owns_client = self._get_client()
+        try:
+            resp = client.get(f"{self.target.canary_service_url.rstrip('/')}/health")
+            try:
+                body = resp.json()
+            except ValueError:
+                body = {"raw": resp.text}
+            return resp.status_code == 200 and body.get("healthy", True), body
+        finally:
+            if owns_client:
+                client.close()
+
+    def snapshot_canary(self, mutable_target_id: str = "canary-app") -> dict[str, Any]:
+        """Create a pre-update snapshot of an explicitly allowlisted canary service."""
+        self._require_allowlisted(mutable_target_id)
+        if not self.target.canary_service_url:
+            raise ValueError("canary_service_url is not configured")
+        client, owns_client = self._get_client()
+        try:
+            resp = client.post(
+                f"{self.target.canary_service_url.rstrip('/')}/snapshot",
+                json={"target": mutable_target_id},
+            )
+            resp.raise_for_status()
+            return resp.json()
+        finally:
+            if owns_client:
+                client.close()
+
+    def deploy_canary(self, version: str, mutable_target_id: str = "canary-app") -> dict[str, Any]:
+        """Deploy a target version to an explicitly allowlisted canary service."""
+        self._require_allowlisted(mutable_target_id)
+        if not self.target.canary_service_url:
+            raise ValueError("canary_service_url is not configured")
+        client, owns_client = self._get_client()
+        try:
+            resp = client.post(
+                f"{self.target.canary_service_url.rstrip('/')}/deploy",
+                json={"target": mutable_target_id, "version": version},
+            )
+            resp.raise_for_status()
+            return resp.json()
+        finally:
+            if owns_client:
+                client.close()
+
+    def rollback_canary(
+        self, snapshot_id: str | None = None, mutable_target_id: str = "canary-app"
+    ) -> dict[str, Any]:
+        """Roll back an explicitly allowlisted canary service to its previous snapshot."""
+        self._require_allowlisted(mutable_target_id)
+        if not self.target.canary_service_url:
+            raise ValueError("canary_service_url is not configured")
+        client, owns_client = self._get_client()
+        try:
+            resp = client.post(
+                f"{self.target.canary_service_url.rstrip('/')}/rollback",
+                json={"target": mutable_target_id, "snapshot_id": snapshot_id},
+            )
+            resp.raise_for_status()
+            return resp.json()
+        finally:
+            if owns_client:
+                client.close()
