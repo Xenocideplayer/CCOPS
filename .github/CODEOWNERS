@@ -24,3 +24,8 @@
 /README.md                       @keebler3232
 /docs/DEMO_SCRIPT.md             @keebler3232
 /docs/DEV_SUBMISSION_DRAFT.md    @keebler3232
+/tests/audit_lock.py             @Xenocideplayer
+/tests/privacy_scan.py           @Xenocideplayer
+/tests/test_audit_tools.py       @Xenocideplayer
+/tests/audit_repro_template.py.example @Xenocideplayer
+/pytest.ini                      @Xenocideplayer

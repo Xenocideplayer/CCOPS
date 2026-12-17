@@ -1,0 +1,16 @@
+"""Audit <N> repro: <one-line finding title>.
+
+Finding:   docs/AUDIT_LOG.md row <N>
+Location:  <file>:<line>
+Trigger:   <exact input>
+Invariant: <what must hold>
+Oracle:    <REAL external check: openshell policy lint / sim.homelab_sim / git / fixture>
+
+Copy to tests/audit<N>_repro.py. It must FAIL (RED) before the fix. Then:
+  python tests/audit_lock.py lock tests/audit<N>_repro.py
+No mocks of the code under test; no weakening after locking.
+"""
+
+
+def test_finding_is_fixed():
+    raise NotImplementedError("replace with a real assertion against a real oracle")
