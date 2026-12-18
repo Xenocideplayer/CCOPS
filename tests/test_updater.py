@@ -113,3 +113,28 @@ def test_atomic_self_update_clean_upgrade_rollback_blacklist_and_wan2_deferral(
     assert res4.status == "updated"
     assert res4.active_revision == rev4
     assert (install_root / "previous").resolve().name == rev1
+
+
+def test_redteam_w2_updater_rejects_symlink_escaping_staged_repo(tmp_path: Path) -> None:
+    """Wave-2 regression: a malicious git commit containing a symlink pointing outside the
+    staged repository must be rejected before policy lint or symlink swap."""
+    repo = tmp_path / "malicious-repo"
+    outside_file = tmp_path / "outside-secret.txt"
+    outside_file.write_text("SECRET", encoding="utf-8")
+    _init_local_repo(repo, '__version__ = "0.1.0"\n')
+    (repo / "openshell").mkdir(exist_ok=True)
+    (repo / "openshell" / "policy.yaml").symlink_to(outside_file)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "symlink escape")
+
+    store = StateStore(tmp_path / "state")
+    updater = AtomicSelfUpdater(
+        config=SelfUpdateConfig(repo_url=str(repo), branch="main", install_root=tmp_path / "inst"),
+        store=store,
+        wan_state_fn=lambda: WanState.PRIMARY_HEALTHY,
+        policy_lint_fn=lambda _: (True, "ok"),
+        health_check_fn=lambda _: (True, "ok"),
+    )
+    res = updater.apply_update()
+    assert res.status != "updated"
+    assert "symlink" in res.reason.lower()

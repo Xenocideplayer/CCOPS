@@ -125,6 +125,11 @@ class CollectorEngine:
         webhook = os.environ.get(self.config.discord_webhook_env, "").strip()
         if not webhook or not brief.escalate_to_tier2:
             return
+        if not webhook.startswith(
+            ("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")
+        ):
+            logger.warning("Refusing non-Discord webhook URL for %s notification", target_id)
+            return
         safe_cause, _ = redact_text(brief.root_cause_hypothesis, self.config.redaction)
         safe_action, _ = redact_text(brief.recommended_action, self.config.redaction)
         badge = "SECURITY ALERT (PROMPT INJECTION)" if brief.injection_detected else f"{brief.severity.upper()} INCIDENT"
@@ -145,7 +150,18 @@ class CollectorEngine:
         before_calls = self.triage_worker.llm_call_count
 
         for adapter in self._build_adapters():
-            health = adapter.poll()
+            try:
+                health = adapter.poll()
+            except Exception as exc:
+                target_obj = getattr(adapter, "target", None)
+                fallback_id = str(getattr(target_obj, "name", type(adapter).__name__))
+                logger.error("adapter poll failed for %s: %s", fallback_id, exc)
+                health = TargetHealth(
+                    target_id=fallback_id,
+                    source=type(adapter).__name__.lower().removesuffix("adapter") or "adapter",
+                    status=HealthStatus.UNKNOWN,
+                    summary=f"adapter poll error: {type(exc).__name__}: {exc}",
+                )
             scrubbed = scrub_logs(health.logs, self.config.redaction)
             safe_summary, _ = redact_text(health.summary, self.config.redaction)
 

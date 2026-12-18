@@ -38,7 +38,7 @@ _MAC_CISCO_DOT_RE = re.compile(r"\b(?:[0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}\b")
 # PEM private key markers — scanned linearly in _redact_pem_private_keys (Audit #9 S10 & Audit #10 S12)
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----")
-_PEM_B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=\s-]{16,}$")
+_PEM_B64_LINE_RE = re.compile(r"^(?:[A-Za-z0-9+/=\s-]{16,}|(?:Proc-Type|DEK-Info)\s*:\s*\S+.*)$")
 _PEM_MAX_BLOCK_LEN = 16384
 
 # URL embedded credentials, e.g. https://user:pass@host or https://token@host (Audit #9 S9)
@@ -47,22 +47,31 @@ _URL_USERINFO_RE = re.compile(
 )
 # AWS access key IDs (Audit #9 S11)
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")
+# JWTs (header.payload.signature) & bare Proxmox PVEAPIToken=...
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}\b")
+_PVE_TOKEN_RE = re.compile(r"(?i)\b(pveapitoken\s*=\s*)([^\s,;\"']+)")
 
 # Authorization headers (must run before generic KV redaction so the actual token is redacted)
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic|token|digest|pveapitoken)\s+)([^\s,;\"']+)"
 )
-# Quoted/JSON key-value secrets (e.g. {"password": "secret"}, token="secret", aws_secret_access_key="...")
+# Quoted/JSON key-value secrets (including env-var prefixed names like CLAWOPS_NODE_TOKEN / PROXMOX_TOKEN_SECRET)
 _QUOTED_SECRET_KV_RE = re.compile(
-    r"""(?i)(["']?(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|token|api[_-]?key|password|passwd|secret)["']?\s*[:=]\s*["'])([^"']{4,})(["'])"""
+    r"""(?i)(["']?(?:[A-Za-z0-9_.-]*(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|token|api[_-]?key|password|passwd|secret|private[_-]?key))["']?\s*[:=]\s*["'])([^"']{4,})(["'])"""
 )
 _BARE_SECRET_KV_RE = re.compile(
-    r"(?i)\b(aws[_-]?secret(?:[_-]?access)?[_-]?key|token|api[_-]?key|password|passwd|secret|bearer)"
+    r"(?i)(^|[\s,;{(\"'\[]+)([A-Za-z0-9_.-]*(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|token|api[_-]?key|password|passwd|secret|private[_-]?key)|bearer)"
     r"(\s*[:=]\s*|\s+)([^\s,;\"']{6,})"
 )
-# Standalone token formats (GitHub PATs, OpenAI-style sk-, Discord bot tokens)
+# ANSI CSI & OSC terminal escape sequences (Wave-2: prevent terminal/TUI title & hyperlink injection)
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+# Standalone token formats (GitHub PATs, OpenAI/Stripe keys, Slack, GitLab, PyPI, npm, Discord)
 _STANDALONE_TOKEN_RE = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|[MNO][A-Za-z\d_-]{23,25}\.[\w-]{6}\.[\w-]{27,})\b"
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{16,}|glpat-[A-Za-z0-9_-]{16,}|pypi-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}"
+    r"|[MNO][A-Za-z\d_-]{23,25}\.[\w-]{6}\.[\w-]{27,})\b"
 )
 # Dell / OEM Service Tags & Serial Numbers (bare KV and JSON-quoted)
 _QUOTED_SERVICE_TAG_RE = re.compile(
@@ -208,12 +217,22 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
     count = 0
     cleaned = text
 
-    # 1. PEM private keys (O(n)), URL credentials, Authorization headers, standalone tokens & AWS keys first
+    # 0. Strip ANSI OSC/CSI terminal escape sequences first (Wave-2)
+    cleaned, n = _ANSI_OSC_RE.subn("", cleaned)
+    count += n
+    cleaned, n = _ANSI_CSI_RE.subn("", cleaned)
+    count += n
+
+    # 1. PEM private keys (O(n)), URL credentials, Authorization headers, JWTs, PVE/AWS/standalone tokens first
     cleaned, n = _redact_pem_private_keys(cleaned)
     count += n
     cleaned, n = _URL_USERINFO_RE.subn(_url_userinfo_repl, cleaned)
     count += n
     cleaned, n = _AUTH_HEADER_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
+    count += n
+    cleaned, n = _PVE_TOKEN_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
+    count += n
+    cleaned, n = _JWT_RE.subn("[REDACTED_JWT]", cleaned)
     count += n
     cleaned, n = _AWS_KEY_RE.subn("[REDACTED_AWS_KEY]", cleaned)
     count += n
@@ -221,7 +240,7 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
     count += n
     cleaned, n = _QUOTED_SECRET_KV_RE.subn(r"\1[REDACTED_SECRET]\3", cleaned)
     count += n
-    cleaned, n = _BARE_SECRET_KV_RE.subn(r"\1\2[REDACTED_SECRET]", cleaned)
+    cleaned, n = _BARE_SECRET_KV_RE.subn(r"\1\2\3[REDACTED_SECRET]", cleaned)
     count += n
 
     # 2. Private IPv4, Tailnet IPv4, Private/Link-local IPv6

@@ -17,6 +17,9 @@ import yaml
 from clawops.config import ClawOpsConfig
 
 _SAFE_KEY_RE = re.compile(r"[^a-z0-9_]+")
+_SAFE_HOSTNAME_RE = re.compile(
+    r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"
+)
 _DEFAULT_BINARIES = [
     {"path": "/usr/local/bin/python3.12"},
     {"path": "/usr/local/bin/python3"},
@@ -64,6 +67,8 @@ def _parse_endpoint(url: str) -> tuple[str, int, list[str]]:
     try:
         addr = ipaddress.ip_address(raw_host)
     except ValueError:
+        if not _SAFE_HOSTNAME_RE.match(raw_host):
+            raise ValueError(f"Invalid hostname in target URL: {raw_host!r}")
         # Hostname: scope allowed_ips to RFC1918 + Headscale CGNAT for internal lab domains
         if raw_host.endswith((".internal", ".local", ".lan", ".arpa", ".ts.net")):
             return (
@@ -71,7 +76,10 @@ def _parse_endpoint(url: str) -> tuple[str, int, list[str]]:
                 port,
                 ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"],  # privacy-ok
             )
-        return raw_host, port, []
+        raise ValueError(
+            f"Refusing to generate OpenShell endpoint for unpinned public hostname '{raw_host}'. "
+            "Use a private RFC1918/Headscale IP or internal DNS domain (.internal/.local/.lan/.ts.net)."
+        )
 
     if isinstance(addr, ipaddress.IPv4Address):
         tailnet = ipaddress.ip_network("100.64.0.0/10")
