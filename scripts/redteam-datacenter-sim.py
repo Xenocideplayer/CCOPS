@@ -183,6 +183,9 @@ def _start_mock_fleet(fleet: _SyntheticFleet, *, bind_openshell_ports: bool) -> 
                     fleet.canary_healthy = True
                 _json_send(self, 200, {"rolled_back": True, "version": "v1"})
                 return
+            if path.endswith("/clone") and "/qemu/9" in path:
+                _json_send(self, 200, {"data": f"UPID:dc-pve-r730-1:clone:{body.get('newid')}:{body.get('name')}"})
+                return
             _json_send(self, 403, {"error": "forbidden"})
 
         def log_message(self, *a: Any) -> None:
@@ -295,7 +298,13 @@ def main() -> int:
         cfg = ClawOpsConfig(
             mode="mock",
             proxmox_targets=[
-                ProxmoxTargetConfig(name="dc-pve-r730-1", url=f"http://127.0.0.1:{ports['proxmox']}", node="dc-pve-r730-1", canary_service_url=f"http://127.0.0.1:{ports['proxmox']}/canary"),
+                ProxmoxTargetConfig(
+                    name="dc-pve-r730-1",
+                    url=f"http://127.0.0.1:{ports['proxmox']}",
+                    node="dc-pve-r730-1",
+                    canary_service_url=f"http://127.0.0.1:{ports['proxmox']}/canary",
+                    allowed_os_templates={"debian-12": 9000, "ubuntu-24.04": 9001, "fedora-41": 9002},
+                ),
                 ProxmoxTargetConfig(name="dc-pve-r730-2", url=f"http://127.0.0.1:{ports['proxmox']}", node="dc-pve-r730-2"),
             ],
             idrac_targets=[
@@ -440,6 +449,79 @@ def main() -> int:
             "zero_exec_http": r_exec.status_code,
             "locked_db_http": r_lock.status_code,
             "locked_db_destructive_removes": sum(1 for c in lock_cmds if c[:2] == ["dnf", "remove"]),
+        }
+
+        # Real-world orchestration scenario: clone pinned debian-12 VM -> install jellyfin=10.9.11
+        # -> edge nginx update hits broken config (nginx -t fails) -> auto-rollback to 1.24.0!
+        pve_orch = ProxmoxAdapter(cfg.proxmox_targets[0], cfg)
+        clone_preview = pve_orch.clone_os_template("debian-12", 205, "jellyfin-media", dry_run=True)
+        clone_applied = pve_orch.clone_os_template("debian-12", 205, "jellyfin-media", dry_run=False)
+        unapproved_template_refused = False
+        try:
+            pve_orch.clone_os_template("kali-unapproved", 206, "bad-vm", dry_run=False)
+        except Exception:
+            unapproved_template_refused = True
+        prod_vmid_refused = False
+        try:
+            pve_orch.clone_os_template("debian-12", 101, "prod-collision", dry_run=False)
+        except ValueError:
+            prod_vmid_refused = True
+
+        # Media VM: install pinned jellyfin=10.9.11 + verify `systemctl is-active --quiet jellyfin`
+        jf_pkgs: dict[str, str] = {}
+        def _jf_run(cmd: list[str]) -> tuple[int, str]:
+            if cmd[0] == "dpkg-query":
+                p = cmd[-1]
+                return (0, f"install ok installed|{jf_pkgs[p]}") if p in jf_pkgs else (1, "no packages found")
+            if cmd[:2] == ["apt-get", "install"]:
+                spec = cmd[-1]
+                p, v = spec.split("=", 1) if "=" in spec else (spec, "10.9.11")
+                jf_pkgs[p] = v
+                return 0, "ok"
+            if cmd == ["systemctl", "is-active", "--quiet", "jellyfin"]:
+                return 0, ""
+            return 0, "ok"
+
+        app_media = create_node_agent_app(
+            NodeAgentPolicy(node_name="jellyfin-media", allowlisted_packages={"jellyfin"}, allowlisted_upgrades={"jellyfin"}, bearer_token=tok),
+            package_runner=PackageInstallerRunner(pkg_manager="apt-get", run_fn=_jf_run),
+        )
+        with TestClient(app_media) as client:
+            r_jf = client.post("/v1/maintenance/upgrade", json={"target": "jellyfin", "to_version": "10.9.11"}, headers=hdr)
+
+        # Edge proxy VPS: nginx already at 1.24.0; upgrade to 1.26.0 trips broken config on `nginx -t` -> auto-downgrade!
+        ngx_pkgs: dict[str, str] = {"nginx": "1.24.0"}
+        def _ngx_run(cmd: list[str]) -> tuple[int, str]:
+            if cmd[0] == "dpkg-query":
+                p = cmd[-1]
+                return (0, f"install ok installed|{ngx_pkgs[p]}") if p in ngx_pkgs else (1, "no packages found")
+            if cmd[:2] == ["apt-get", "install"]:
+                spec = cmd[-1]
+                p, v = spec.split("=", 1) if "=" in spec else (spec, "1.26.0")
+                ngx_pkgs[p] = v
+                return 0, "ok"
+            if cmd == ["nginx", "-t"]:
+                return (0, "ok") if ngx_pkgs.get("nginx") == "1.24.0" else (1, "nginx: [emerg] unknown directive in /etc/nginx/conf.d/jellyfin.conf:12")
+            return 0, "ok"
+
+        app_edge = create_node_agent_app(
+            NodeAgentPolicy(node_name="vps-edge-proxy", allowlisted_packages={"nginx"}, allowlisted_upgrades={"nginx"}, bearer_token=tok),
+            package_runner=PackageInstallerRunner(pkg_manager="apt-get", run_fn=_ngx_run),
+        )
+        with TestClient(app_edge) as client:
+            r_ngx_broken = client.post("/v1/maintenance/upgrade", json={"target": "nginx", "to_version": "1.26.0"}, headers=hdr)
+
+        summary["real_world_orchestration"] = {
+            "debian12_clone_preview_ok": clone_preview["dry_run"] and not clone_preview["provisioned"],
+            "debian12_clone_vmid_205_ok": clone_applied["provisioned"] and clone_applied["new_vmid"] == 205,
+            "unapproved_template_refused": unapproved_template_refused,
+            "prod_vmid_101_refused": prod_vmid_refused,
+            "jellyfin_10_9_11_installed_and_verified": r_jf.status_code == 200 and r_jf.json().get("committed") is True,
+            "edge_nginx_broken_config_auto_rolled_back": (
+                r_ngx_broken.status_code == 500
+                and r_ngx_broken.json().get("rolled_back") is True
+                and ngx_pkgs.get("nginx") == "1.24.0"
+            ),
         }
 
         if use_openshell:

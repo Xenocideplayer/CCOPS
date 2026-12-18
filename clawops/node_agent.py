@@ -98,6 +98,14 @@ def detect_package_manager(which_fn: Callable[[str], str | None] = shutil.which)
     return None
 
 
+# Fixed, non-shell (shell=False) post-install config/service verifiers for real-world services
+DEFAULT_SERVICE_VERIFIERS: dict[str, list[str]] = {
+    "nginx": ["nginx", "-t"],
+    "caddy": ["caddy", "validate", "--config", "/etc/caddy/Caddyfile"],
+    "jellyfin": ["systemctl", "is-active", "--quiet", "jellyfin"],
+}
+
+
 class PackageInstallerRunner:
     """Safe, serialized, non-shell (shell=False) package installer with snapshot & rollback."""
 
@@ -106,9 +114,13 @@ class PackageInstallerRunner:
         *,
         pkg_manager: str | None = None,
         run_fn: Callable[[list[str]], tuple[int, str]] | None = None,
+        service_verifiers: dict[str, list[str]] | None = None,
     ) -> None:
         self.pkg_manager = pkg_manager or detect_package_manager()
         self._run = run_fn or self._default_run
+        self._service_verifiers = (
+            dict(service_verifiers) if service_verifiers is not None else dict(DEFAULT_SERVICE_VERIFIERS)
+        )
         # Audit #7 R4: serialize all package-manager invocations across concurrent requests
         self._lock = threading.Lock()
 
@@ -303,9 +315,20 @@ class PackageInstallerRunner:
 
             timeline.append("VERIFY")
             new_state, new_ver = self.query_package_state(package)
-            verified = new_state == "installed" and new_ver is not None and (
-                verify_fn(package) if verify_fn else True
-            )
+            verify_error = ""
+            if new_state == "installed" and new_ver is not None:
+                if verify_fn is not None:
+                    verified = bool(verify_fn(package))
+                elif package in self._service_verifiers:
+                    v_cmd = list(self._service_verifiers[package])
+                    v_rc, v_out = self._run(v_cmd)
+                    verified = v_rc == 0
+                    if not verified:
+                        verify_error = f" ({' '.join(v_cmd)} exit={v_rc}: {redact_text(v_out[:120])[0]})"
+                else:
+                    verified = True
+            else:
+                verified = False
             if verified:
                 timeline.append("COMMIT")
                 return {
@@ -339,7 +362,7 @@ class PackageInstallerRunner:
                 "installed_version": self.query_installed_version(package),
                 "committed": False,
                 "rolled_back": rolled_back,
-                "reason": f"post-install verify failed for {package}; {rb_detail}",
+                "reason": f"post-install verify failed for {package}{verify_error}; {rb_detail}",
                 "timeline": timeline,
             }
 

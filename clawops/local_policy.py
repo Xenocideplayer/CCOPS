@@ -130,6 +130,9 @@ def build_openshell_policy(config: ClawOpsConfig, *, lockdown: bool = False) -> 
             if not lockdown:
                 rules.append({"allow": {"method": "POST", "path": "/canary/snapshot"}})
                 rules.append({"allow": {"method": "POST", "path": "/canary/deploy"}})
+        # Opt-in OS template cloning (strictly dedicated template IDs 9000-9999; revoked on WAN2/UPS lockdown)
+        if pve.allowed_os_templates and not lockdown:
+            rules.append({"allow": {"method": "POST", "path": "/api2/json/nodes/*/qemu/9*/clone"}})
         key = f"proxmox_{idx}_{_slug(pve.name)}"
         net[key] = {
             "name": key.replace("_", "-"),
