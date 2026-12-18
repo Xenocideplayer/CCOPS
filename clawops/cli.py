@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import click
@@ -51,7 +53,7 @@ def _build_store(config: ClawOpsConfig) -> StateStore:
 def main(ctx: click.Context, config_path: Path | None) -> None:
     """ClawOps — Autonomous Homelab & Workstation Supervisor."""
     ctx.ensure_object(dict)
-    if ctx.invoked_subcommand == "chat":
+    if ctx.invoked_subcommand in ("chat", "sandbox-feed", "sandbox-query"):
         # The offline demo must not even read a host config or its credentials.
         ctx.obj["config_path"] = config_path
     else:
@@ -131,7 +133,12 @@ def _demo_id(n: int) -> str:
     return f"node-{n:02}" + {1: "-R730", 4: "-R710"}.get(n, "")
 
 
-def _demo_readings(store: StateStore, backup: bool, battery: bool, disk: bool, missing: bool = False) -> None:
+def _sample_rows(backup: bool, battery: bool, disk: bool, missing: bool) -> list[dict]:
+    rows = []
+
+    def add(target_id, source, status, summary, payload):
+        rows.append(dict(target_id=target_id, source=source, status=status, summary=summary, payload=payload))
+
     for n in range(1, 9):
         source = {4: "idrac", 6: "workstation", 7: "headscale"}.get(n, "proxmox")
         metrics = {"cpu_pct": 10 + 8 * n, "mem_pct": 28 + 5 * n}
@@ -147,18 +154,115 @@ def _demo_readings(store: StateStore, backup: bool, battery: bool, disk: bool, m
         if missing and n in (4, 7):
             metrics = {}
         status = "critical" if n == 7 and not missing else "degraded" if n == 1 and disk else "healthy"
-        store.record_snapshot(_demo_id(n), source, status, "Sample workload",
-                              {"metrics": metrics, "pending_updates": 0 if n in (4, 7) else n})
-    store.record_snapshot("uplink", "unifi", "degraded" if backup else "healthy", "Sample WAN",
-                          {"metrics": {} if missing else {
-                              "wan_state": "backup_failover" if backup else "primary_healthy",
-                              "active_wan": "WAN2" if backup else "WAN1", "wan1_up": not backup,
-                          }})
-    store.record_snapshot("power", "ups", "degraded" if battery else "healthy", "Sample UPS",
-                          {"metrics": {"ups_status": "OB DISCHRG" if battery else "OL CHRG",
-                                       "on_battery": battery, "low_battery": False,
-                                       "battery_charge_pct": 72 if battery else 100,
-                                       "battery_runtime_s": 1080 if battery else 3600}})
+        add(_demo_id(n), source, status, "Sample workload",
+            {"metrics": metrics, "pending_updates": 0 if n in (4, 7) else n})
+    add("uplink", "unifi", "degraded" if backup else "healthy", "Sample WAN",
+        {"metrics": {} if missing else {
+            "wan_state": "backup_failover" if backup else "primary_healthy",
+            "active_wan": "WAN2" if backup else "WAN1", "wan1_up": not backup,
+        }})
+    add("power", "ups", "degraded" if battery else "healthy", "Sample UPS",
+        {"metrics": {"ups_status": "OB DISCHRG" if battery else "OL CHRG",
+                     "on_battery": battery, "low_battery": False,
+                     "battery_charge_pct": 72 if battery else 100,
+                     "battery_runtime_s": 1080 if battery else 3600}})
+    return rows
+
+
+def _demo_readings(store: StateStore, backup: bool, battery: bool, disk: bool, missing: bool = False) -> None:
+    for row in _sample_rows(backup, battery, disk, missing):
+        store.record_snapshot(**row)
+
+
+def _sample_config(directory: Path) -> ClawOpsConfig:
+    return ClawOpsConfig(
+        mode="mock", workstation={"enabled": False}, storage={"data_dir": directory},
+        gating={"allowlisted_mutable_targets": [_demo_id(n) for n in range(1, 9) if n not in (4, 7)]},
+    )
+
+
+_SCENARIOS = ("normal", "battery", "wan2", "disk", "missing", "outage")
+_REFRESH_SECONDS = 15
+
+
+def _feed_file() -> Path:
+    return Path(os.environ.get("CLAWOPS_SIM_DIR", "/sandbox")) / ".ccops-simulation"
+
+
+@main.command("sandbox-feed")
+@click.option("--scenario", type=click.Choice(_SCENARIOS), default="normal", show_default=True)
+@click.option("--once", is_flag=True, help="Publish one frame and exit.")
+def sandbox_feed(scenario: str, once: bool) -> None:
+    """Operator only. Publish synthetic readings every 15 seconds until stopped."""
+    path = _feed_file()
+    while True:
+        # Only a scenario and its original sample time cross the process boundary.
+        # Replace atomically so readers see consecutive complete frames.
+        try:
+            with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+                frame = Path(scratch) / "frame"
+                frame.write_text(f"ccops-v1 {time.time_ns()} {scenario}", encoding="ascii")
+                frame.replace(path)
+        except OSError as exc:
+            raise click.ClickException("Simulation directory missing or unwritable.") from exc
+        click.echo(f"Synthetic fleet · {scenario}")
+        if once:
+            return
+        time.sleep(_REFRESH_SECONDS)
+
+
+@dataclass(frozen=True)
+class _Simulation:
+    ts: float
+    scenario: str
+
+    def latest_snapshots(self) -> list[dict]:
+        rows = _sample_rows(self.scenario in ("wan2", "outage"), self.scenario in ("battery", "outage"),
+                            self.scenario == "disk", self.scenario == "missing")
+        return [dict(row, ts=self.ts) for row in rows]
+
+    def recent_actions(self, limit: int = 20) -> list[dict]:
+        return [
+            {"ts": self.ts, "action_type": "canary_rollback", "outcome": "restored", "details": {}},
+            {"ts": self.ts, "action_type": "canary_update", "outcome": "deferred", "details": {}},
+            {"ts": self.ts, "action_type": "gate", "outcome": "dangerous", "details": {"stage": "fail_closed"}},
+        ][:limit]
+
+
+def _read_simulation(path: Path) -> _Simulation:
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError
+        with path.open("rb") as stream:
+            data = stream.read(81)
+        version, stamp, scenario = data.decode("ascii").split(" ")
+        if (len(data) > 80 or version != "ccops-v1" or scenario not in _SCENARIOS
+                or not stamp.isdecimal() or len(stamp) != 19):
+            raise ValueError
+        return _Simulation(int(stamp) / 1_000_000_000, scenario)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException("Simulation unavailable. Hold for a valid operator feed.") from exc
+
+
+@main.command("sandbox-query")
+@click.argument("request")
+def sandbox_query(request: str) -> None:
+    """Return a single synthetic OpenClaw preview without opening a host store."""
+    path = _feed_file()
+    sample = _read_simulation(path)
+    config = _sample_config(path.parent)
+    fleet = Fleet.read(config, sample)
+    if not 0 <= fleet.now - sample.ts <= 3 * config.poll_interval_seconds:
+        raise click.ClickException("Simulation stale or clock invalid. Hold for fresh readings.")
+    try:
+        result = answer(config, sample, fleet, request)
+    except ValueError as exc:
+        raise click.ClickException("Unsupported simulation request.") from exc
+    result.pop("details", None)
+    result["title"] = "SIMULATION · " + result["title"]
+    if request == "review":
+        result = discord_preview(result)
+    click.echo(json.dumps(result))
 
 
 def _simulate_card(config: ClawOpsConfig, store: StateStore, fleet: Fleet, line: str) -> dict:
@@ -282,10 +386,7 @@ def chat(ctx: click.Context, words: tuple[str, ...], demo: bool, as_json: bool, 
         raise click.UsageError("Choose one output format.")
     if demo:
         with tempfile.TemporaryDirectory() as scratch:
-            config = ClawOpsConfig(
-                mode="mock", workstation={"enabled": False}, storage={"data_dir": Path(scratch)},
-                gating={"allowlisted_mutable_targets": [_demo_id(n) for n in range(1, 9) if n not in (4, 7)]},
-            )
+            config = _sample_config(Path(scratch))
             _chat_session(config, request, as_json, card, demo=True)
     else:
         _chat_session(load_config(ctx.obj["config_path"]), request, as_json, card)
