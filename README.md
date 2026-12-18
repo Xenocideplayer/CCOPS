@@ -73,11 +73,13 @@ The existing `tui` and default `status` commands **poll configured systems** and
 
 ## OpenClaw sandbox simulator
 
-The [test template](openclaw/openclaw.json5) selects the [simulation skill](openclaw/simulator/clawops-simulator/SKILL.md). Keep the separate [stored-data supervisor](openclaw/skills/clawops-supervisor/SKILL.md) out of this profile. Both simulator commands ignore the host configuration and never open the live database. The feed publishes a timestamp and a scenario by atomic file replacement. The query builds the same eight synthetic targets as the demo in memory. It returns JSON with the simulation label and omits sensor details.
+The [default profile](openclaw/openclaw.json5) loads the [stored-data supervisor](openclaw/skills/clawops-supervisor/SKILL.md) with [the supervisor policy](openshell/policy.yaml). For a synthetic fleet, use the separate [simulator profile](openclaw/openclaw.simulator.json5). It loads the [simulation skill](openclaw/simulator/clawops-simulator/SKILL.md), disables automatic provider forwarding and uses a [dedicated OpenShell policy](openclaw/simulator-policy.yaml) with no outbound endpoints. Inference runs on the host.
+
+Both simulator commands ignore the host configuration and never open the live database. The feed publishes a timestamp and scenario by atomic file replacement. The query builds eight synthetic targets in memory and labels the result as a simulation. **Any process with write access to the feed can forge a sample.** Use these results only for rehearsal.
 
 ### Try natural language on a CPU
 
-The optional [local router](openclaw/local_router/README.md) uses English embeddings to select one of nine simulator queries. Run these commands from the repository root with Python 3.12–3.14. The first setup installs dependencies and downloads about 128 MiB of verified model files. Inference runs locally.
+The optional [local router](openclaw/local_router/README.md) uses English embeddings to select one of nine simulator queries. Run these commands from the repository root with Python 3.12–3.14. The extra packages are `numpy`, `onnxruntime` and `tokenizers`. The one-time `fetch` downloads about 128 MiB and verifies the model and tokenizer against pinned SHA-256 digests. Inference runs locally.
 
 ```sh
 python3 -m venv scratch/router-env
@@ -109,11 +111,12 @@ Normally six rows are available for review. Row 4 is read-only and row 7 reports
 ### Connect a dedicated test gateway
 
 1. Build the image from the combined repository root with `podman build -t localhost/clawops-sandbox:latest -f openshell/Containerfile .` and make it available to the OpenShell runtime. Verify the OpenShell gateway and [Ollama model](https://docs.openclaw.ai/providers/ollama) are available. The template defaults to `ollama/qwen2.5:14b`.
-2. Use an isolated OpenClaw profile. Install the [OpenShell plugin](https://docs.openclaw.ai/gateway/openshell) and apply the template there. In that copy, set `plugins.entries.openshell.config.policy` to the absolute operator-owned path of `openshell/policy.yaml`, and `skills.load.extraDirs` to an array containing the absolute path of `openclaw/simulator`. Keep Discord disabled. Keep host credentials and state stores outside the sandbox.
+2. Use an isolated OpenClaw profile and a fresh session. Install the [OpenShell plugin](https://docs.openclaw.ai/gateway/openshell) and copy `openclaw/openclaw.simulator.json5` into that profile. Set `plugins.entries.openshell.config.policy` to the absolute operator-owned path of `openclaw/simulator-policy.yaml`, and `skills.load.extraDirs` to an array containing the absolute path of `openclaw/simulator`. Keep Discord disabled. Keep host credentials and state stores outside the sandbox.
 3. Run `openclaw config validate`, `openclaw skills info clawops-simulator --json` and `openclaw sandbox explain --json`. Check skill eligibility, OpenShell, session scope, workspace access none and disabled elevation. The profile allows the read and exec tools. A skill is guidance for the model. The execution tool can run other sandbox commands, so use a disposable environment and verify enforcement separately.
-4. Start the test gateway and request simulated fleet status to provision the session. Expect an unavailable response until the feed starts. Identify the matching sandbox with `openclaw sandbox list` and `openshell sandbox list`. In an operator terminal, set `SANDBOX_NAME` to that sandbox and run the following in the foreground.
+4. Start the test gateway and request simulated fleet status to provision the session. Expect an unavailable response until the feed starts. Identify the matching sandbox with `openclaw sandbox list` and `openshell sandbox list`. In an operator terminal, set `SANDBOX_NAME` to the new guest. Check that the effective policy has no network endpoints before starting the publisher in the foreground.
 
 ```sh
+openshell policy get --full "$SANDBOX_NAME"
 openshell sandbox exec --no-tty "$SANDBOX_NAME" -- clawops sandbox-feed --scenario normal
 ```
 

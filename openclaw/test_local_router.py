@@ -62,6 +62,12 @@ class RouterTests(unittest.TestCase):
 
     def test_isolated_profile(self):
         cfg = provider.profile()
+        plugin = cfg["plugins"]["entries"]["openshell"]["config"]
+        self.assertEqual(plugin["policy"], str(provider.ROOT / "openclaw/simulator-policy.yaml"))
+        self.assertEqual(cfg["skills"]["load"]["extraDirs"], [str(provider.ROOT / "openclaw/simulator")])
+        self.assertEqual(cfg["plugins"]["allow"], ["openshell"])
+        self.assertEqual(cfg["tools"]["allow"], ["read", "exec"])
+        self.assertEqual(cfg["tools"]["sandbox"]["tools"]["allow"], ["read", "exec"])
         defaults = cfg["agents"]["defaults"]
         self.assertEqual(defaults["sandbox"], dict(backend="openshell", mode="all",
                                                    scope="session", workspaceAccess="none"))

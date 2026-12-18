@@ -16,14 +16,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def profile():
-    config = json.loads((ROOT / "openclaw/openclaw.json5").read_text())
-    config["plugins"]["allow"] = ["openshell"]
-    config["plugins"]["entries"]["openshell"]["config"].update(
-        policy=str(ROOT / "openshell/policy.yaml"), autoProviders=False
-    )
-    config["skills"]["load"]["extraDirs"] = [str(ROOT / "openclaw/simulator")]
-    config["skills"]["allowBundled"] = []
-    config["tools"]["exec"] = {"host": "sandbox"}
+    config = json.loads((ROOT / "openclaw/openclaw.simulator.json5").read_text())
+    sandbox = config["plugins"]["entries"]["openshell"]["config"]
+    sandbox["policy"] = str(ROOT / sandbox["policy"])
+    skills = config["skills"]["load"]
+    skills["extraDirs"] = [str(ROOT / path) for path in skills["extraDirs"]]
     config["agents"]["defaults"].update(
         model={"primary": f"ccops/{MODEL}"}, thinkingDefault="off", skipBootstrap=True
     )

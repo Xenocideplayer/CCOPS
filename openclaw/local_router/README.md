@@ -22,7 +22,7 @@ The router accepts a single numbered node or an ascending range from 1 to 8. It 
 
 Use the [gateway setup](../../README.md#connect-a-dedicated-test-gateway) with this provider in place of the Ollama step. You need a running OpenShell gateway with the simulator image and a dedicated test installation of OpenClaw with the matching OpenShell plugin. The lab used OpenClaw 2026.12.13 and OpenShell 0.1.12. Do not use a production profile.
 
-1. From the repository root, activate the demo environment and create a fresh private test profile in an isolated shell. Keep this shell open. The generated JSON uses absolute paths and references the secret by environment variable.
+1. From the repository root, activate the demo environment and create a fresh private test profile in an isolated shell. Keep this shell open. The generator starts with [the simulator profile](../openclaw.simulator.json5), resolves the skill and policy paths and references the secret by environment variable. The [supervisor profile](../openclaw.json5) stays separate.
 
 ```sh
 . scratch/router-env/bin/activate
@@ -36,7 +36,7 @@ export CCOPS_ROUTER_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(
 python -m openclaw.local_router profile > "$OPENCLAW_CONFIG_PATH"
 ```
 
-2. The example pins the [official OpenShell plugin](https://docs.openclaw.ai/gateway/openshell) to the lab version. Match the plugin to your installed OpenClaw release. Check the image reference and policy for your test gateway. Keep `workspaceAccess` set to `none`, execution in the sandbox, automatic provider forwarding off and elevation disabled. The provider listens only on the host loopback interface. Keep the token private.
+2. The example pins the [official OpenShell plugin](https://docs.openclaw.ai/gateway/openshell) to the lab version. Match the plugin to your installed OpenClaw release. Check the image reference and confirm the generated policy path points to `openclaw/simulator-policy.yaml`. This guest needs no network endpoints. Keep `workspaceAccess` set to `none`, execution in the sandbox, automatic provider forwarding off and elevation disabled. The provider listens only on the host loopback interface. Keep the token private.
 
 ```sh
 openclaw config validate
@@ -46,7 +46,7 @@ python -m openclaw.local_router serve &
 router_pid=$!
 ```
 
-3. Wait for the listening message. Use the same session ID throughout. The first request provisions the sandbox and should hold until the operator publishes a sample.
+3. Wait for the listening message. Choose a fresh session ID and use it throughout. An old guest can retain its previous policy. The first request provisions the sandbox and should hold until the operator publishes a sample.
 
 ```sh
 openclaw agent --local --session-id ccops-demo --message "How is the fleet doing?"
@@ -54,9 +54,10 @@ openclaw sandbox list
 openshell sandbox list
 ```
 
-4. In a separate operator terminal, set `SANDBOX_NAME` to the matching test guest. Start one publisher. It refreshes every 15 seconds.
+4. In a separate operator terminal, set `SANDBOX_NAME` to the matching test guest. Confirm there are no network endpoints in the effective policy before starting the publisher. It refreshes every 15 seconds. Processes with write access can forge the synthetic feed.
 
 ```sh
+openshell policy get --full "$SANDBOX_NAME"
 openshell sandbox exec --no-tty "$SANDBOX_NAME" -- clawops sandbox-feed --scenario normal
 ```
 

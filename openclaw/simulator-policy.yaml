@@ -1,0 +1,29 @@
+# Only the disposable CCOPS simulator uses this policy. Inference runs on the host.
+version: 1
+
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /usr
+    - /usr/local
+    - /lib
+    - /lib64
+    - /bin
+    - /app
+    - /etc/ssl/certs
+    - /etc/ca-certificates
+    - /etc/hosts
+    - /etc/resolv.conf
+    - /etc/nsswitch.conf
+    - /etc/services
+    - /sys/fs/cgroup
+  read_write:
+    - /sandbox
+    - /tmp
+    - /var/tmp
+
+landlock:
+  compatibility: hard_requirement
+
+# The guest only needs its synthetic feed. No telemetry or canary endpoints.
+network_policies: {}

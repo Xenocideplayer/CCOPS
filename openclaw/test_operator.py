@@ -4,6 +4,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from clawops import cli, tui
@@ -176,19 +177,40 @@ def test_dashboard_withholds_flagged_incident(mock_lab):
     assert "withheld" in output and "sensitive" not in output
 
 
-def test_template_defaults():
-    cfg = json.loads(Path(__file__).with_name("openclaw.json5").read_text())
+@pytest.mark.parametrize("filename,skills,policy", [
+    ("openclaw.json5", "./openclaw/skills", "./openshell/policy.yaml"),
+    ("openclaw.simulator.json5", "./openclaw/simulator", "./openclaw/simulator-policy.yaml"),
+])
+def test_template_defaults(filename, skills, policy):
+    cfg = json.loads(Path(__file__).with_name(filename).read_text())
+    assert cfg["skills"]["load"]["extraDirs"] == [skills]
     assert cfg["channels"]["discord"]["enabled"] is False
-    assert cfg["tools"]["elevated"]["enabled"] is False
-    assert cfg["tools"]["allow"] == cfg["tools"]["sandbox"]["tools"]["allow"] == ["read", "exec"]
     assert cfg["agents"]["defaults"]["sandbox"]["workspaceAccess"] == "none"
     assert cfg["agents"]["defaults"]["sandbox"]["mode"] == "all"
     sandbox = cfg["plugins"]["entries"]["openshell"]["config"]
-    assert sandbox["policy"].endswith("policy.yaml")
+    assert sandbox["policy"] == policy
     assert sandbox["from"] == "localhost/clawops-sandbox:latest"
     assert cfg["agents"]["defaults"]["model"]["primary"] == "ollama/qwen2.5:14b"
     models = cfg["models"]["providers"]["ollama"]["models"]
     assert "qwen2.5:3b" in {model["id"] for model in models}
+
+
+def test_simulator_isolation():
+    root = Path(__file__).parent
+    cfg = json.loads((root / "openclaw.simulator.json5").read_text())
+    assert cfg["plugins"]["allow"] == ["openshell"]
+    assert cfg["skills"]["allowBundled"] == []
+    assert cfg["tools"]["exec"]["host"] == "sandbox"
+    assert cfg["tools"]["elevated"]["enabled"] is False
+    assert cfg["tools"]["allow"] == cfg["tools"]["sandbox"]["tools"]["allow"] == ["read", "exec"]
+    assert cfg["agents"]["defaults"]["sandbox"]["backend"] == "openshell"
+    assert cfg["agents"]["defaults"]["sandbox"]["scope"] == "session"
+    plugin = cfg["plugins"]["entries"]["openshell"]["config"]
+    assert plugin["autoProviders"] is False
+    policy = yaml.safe_load((root.parent / plugin["policy"]).read_text())
+    assert policy["landlock"]["compatibility"] == "hard_requirement"
+    assert policy["network_policies"] == {}
+    assert set(policy["filesystem_policy"]["read_write"]) == {"/sandbox", "/tmp", "/var/tmp"}
 
 
 def test_stale_power_blocks_current_node(mock_lab, monkeypatch):
@@ -422,7 +444,7 @@ def test_sandbox_skill_examples(sandbox_dir):
     import shlex
 
     root = Path(__file__).parent
-    config = json.loads((root / "openclaw.json5").read_text())
+    config = json.loads((root / "openclaw.simulator.json5").read_text())
     assert config["skills"]["load"]["extraDirs"] == ["./openclaw/simulator"]
     skill = (root / "simulator/clawops-simulator/SKILL.md").read_text(encoding="utf-8")
     commands = re.findall(r"`(clawops [^`]+)`", skill)
