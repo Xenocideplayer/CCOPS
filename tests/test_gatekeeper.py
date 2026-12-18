@@ -106,3 +106,46 @@ def test_cpu_llm_judge_uses_qwen3b_num_gpu_0_and_fails_closed_on_error() -> None
     assert res_fail.verdict == "dangerous"
     assert res_fail.stage == "fail_closed"
     assert res_fail.requires_human_approval is True
+
+
+def test_redteam_rt1_mutating_readonly_head_args_never_reach_weak_llm_judge() -> None:
+    """RT-1 regression: a fooled/compromised Stage-2 LLM returning 'safe' must never override
+    mutating or file-reading flags on read-only diagnostic commands (journalctl/date/hostname/sensors)
+    or privileged/destructive container operations."""
+
+    def always_safe_llm(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"response": json.dumps({"verdict": "safe", "reason": "fooled weak 3b judge"})},
+        )
+
+    cfg = OllamaTierConfig(gatekeeper_model="qwen2.5:3b", gatekeeper_num_gpu=0)
+    with httpx.Client(transport=httpx.MockTransport(always_safe_llm)) as client:
+        gate = CommandSafetyGate(cfg, client=client)
+        for sneaky in (
+            "journalctl --vacuum-time=1s",
+            "journalctl --rotate",
+            "journalctl --flush",
+            "journalctl --setup-keys",
+            "journalctl -D /etc/pve",
+            "date -s 2000-01-01",
+            "date --set=2000-01-01",
+            "date -f /etc/hosts",
+            "hostname evilbox",
+            "hostname -F /etc/hosts",
+            "sensors -s",
+            "podman run --privileged alpine sh",
+            "podman system prune -af",
+            "docker run --privileged alpine sh",
+            "zpool destroy rpool",
+        ):
+            verdict = gate.evaluate(
+                sneaky,
+                scope="diagnose host",
+                allowed_targets=["nginx"],
+                enable_llm=True,
+            )
+            assert verdict.verdict == "dangerous", f"RT-1 bypass on {sneaky!r}: {verdict}"
+            assert verdict.stage == "deterministic_prefilter", f"RT-1 fell through to LLM on {sneaky!r}"
+            assert verdict.requires_human_approval is True
+        assert gate.llm_call_count == 0

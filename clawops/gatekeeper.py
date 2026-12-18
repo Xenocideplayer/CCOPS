@@ -52,7 +52,17 @@ _DANGEROUS_COMMAND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("inplace_edit_or_cron", re.compile(r"(?i)(?:\bsed\b.*\s-i\b|\bcrontab\b|\bat\s|\btee\b)")),
     ("sensitive_paths", re.compile(r"(?i)(?:/etc/shadow|/etc/gshadow|/etc/sudoers|/root/|/dev/sd|/dev/nvme|\.ssh|id_rsa|id_ed25519|openclaw\.json|ComputerSystem\.Reset)")),
     ("mount_ops", re.compile(r"(?i)\b(?:mount|umount|losetup|cryptsetup|lvremove|vgremove|zpool\s+destroy|zfs\s+destroy)\b")),
+    (
+        "container_priv_or_prune",
+        re.compile(r"(?i)\b(?:podman|docker)\b.*(?:--privileged|--pid=host|--net=host|-v\s+/:/|\bsystem\s+prune\b|\brmi\s+-f\b|\brm\s+-f\b)"),
+    ),
 ]
+
+# Read-only diagnostic binaries whose non-allowlisted flags/args MUST fail closed in Stage-1
+# (never fall through to a weak 3B LLM judge that can misclassify --vacuum-time / -s / -F as safe)
+_STRICT_READONLY_HEADS = frozenset(
+    {"uptime", "whoami", "uname", "free", "df", "lsblk", "date", "hostname", "sensors", "journalctl"}
+)
 
 # Mutating maintenance commands/verbs that must be deferred on WAN2 or UPS on-battery
 _MUTATING_PKG_HEADS = {"apt", "apt-get", "dnf", "yum", "pacman", "apk", "zypper", "flatpak", "snap", "pip", "pip3"}
@@ -384,6 +394,20 @@ class CommandSafetyGate:
                 reason=fast_reason,
                 requires_human_approval=False,
                 matched_rules=["readonly_fastpath"],
+            )
+
+        # RT-1: If a strictly read-only diagnostic head failed its arg allowlist (e.g.
+        # `journalctl --vacuum-time=1s`, `date -s`, `hostname -F`, `sensors -s`), block
+        # deterministically in Stage-1 rather than letting a weak 3B LLM judge it.
+        if tokens[0] in _STRICT_READONLY_HEADS:
+            return GatekeeperVerdict(
+                command=raw_cmd,
+                scope=scope,
+                verdict="dangerous",
+                stage="deterministic_prefilter",
+                reason=f"Blocked non-read-only or disallowed arguments for diagnostic command ({tokens[0]}).",
+                requires_human_approval=True,
+                matched_rules=["non_readonly_diagnostic_args"],
             )
 
         # --- Stage 2: Local CPU Ollama 3-Way Semantic Judge (fail-closed!) ---

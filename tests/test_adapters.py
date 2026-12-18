@@ -215,3 +215,16 @@ def test_unifi_real_stat_health_and_ups_storage_adapters() -> None:
     ).poll()
     assert st.status == HealthStatus.CRITICAL
     assert "SMART unhealthy on /dev/nvme0n1" in st.summary
+
+
+def test_redteam_rt2_ups_adapter_survives_na_battery_fields_on_battery() -> None:
+    """RT-2 regression: UpsAdapter.poll() must never raise Pydantic ValidationError when
+    battery.charge or battery.runtime is 'n/a' (None) during an OB DISCHRG power outage."""
+    ups = UpsAdapter(
+        UpsTargetConfig(enabled=True, name="dc-rack-ups", ups_spec="ups@localhost"),
+        run_fn=lambda cmd: (0, "ups.status: OB DISCHRG\nbattery.charge: n/a\nbattery.runtime: n/a\n"),
+    ).poll()
+    assert ups.status == HealthStatus.DEGRADED
+    assert ups.metrics["on_battery"] is True
+    assert "battery_charge_pct" not in ups.metrics
+    assert "battery_runtime_s" not in ups.metrics
