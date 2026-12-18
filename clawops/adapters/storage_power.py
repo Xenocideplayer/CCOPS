@@ -208,18 +208,22 @@ class UpsAdapter:
             status = HealthStatus.HEALTHY
             summary = f"UPS online ({raw_status}, charge={charge}%)"
 
+        metrics: dict[str, float | int | str | bool] = {
+            "ups_status": raw_status,
+            "on_battery": on_battery,
+            "low_battery": low_battery,
+        }
+        if charge is not None:
+            metrics["battery_charge_pct"] = charge
+        if runtime is not None:
+            metrics["battery_runtime_s"] = runtime
+
         return TargetHealth(
             target_id=self.target.name,
             source="ups",
             status=status,
             summary=summary,
-            metrics={
-                "ups_status": raw_status,
-                "on_battery": on_battery,
-                "low_battery": low_battery,
-                "battery_charge_pct": charge,
-                "battery_runtime_s": runtime,
-            },
+            metrics=metrics,
             details=parsed,
         )
 

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
+
+_SAFE_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 class ProxmoxTargetConfig(BaseModel):
@@ -22,6 +25,14 @@ class ProxmoxTargetConfig(BaseModel):
     check_zfs: bool = True
     check_updates: bool = True
     canary_service_url: str | None = None
+
+    @field_validator("node")
+    @classmethod
+    def _validate_node(cls, value: str) -> str:
+        clean = value.strip()
+        if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
+            raise ValueError(f"Invalid Proxmox node name: {value!r}")
+        return clean
 
 
 class IdracTargetConfig(BaseModel):
@@ -51,6 +62,14 @@ class UnifiTargetConfig(BaseModel):
     wan2_name: str = "WAN2"
     max_latency_ms: float = 80.0
     max_packet_loss_pct: float = 2.0
+
+    @field_validator("site")
+    @classmethod
+    def _validate_site(cls, value: str) -> str:
+        clean = value.strip()
+        if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
+            raise ValueError(f"Invalid UniFi site name: {value!r}")
+        return clean
 
 
 class HeadscaleTargetConfig(BaseModel):

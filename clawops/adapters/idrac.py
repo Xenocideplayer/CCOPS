@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import httpx
 
@@ -26,13 +26,32 @@ _RPM_VAL_RE = re.compile(r"(\d+(?:\.\d+)?)\s*RPM", re.I)
 _WATTS_VAL_RE = re.compile(r"(\d+(?:\.\d+)?)\s*Watts?", re.I)
 
 
+_SAFE_REDFISH_PREFIXES = (
+    "/redfish/v1/Chassis/",
+    "/redfish/v1/Systems/",
+    "/redfish/v1/Managers/",
+)
+
+
 def _is_safe_redfish_relative_path(uri: str) -> bool:
-    """Only accept same-host relative Redfish paths starting with /redfish/v1/ (Audit #6 D5)."""
+    """Only accept same-host telemetry Redfish paths under Chassis/Systems/Managers (D5 + Wave-1)."""
     clean = uri.strip()
-    if not clean.startswith("/redfish/v1/") or clean.startswith("//") or ".." in clean:
-        return False
+    decoded = unquote(clean)
+    for variant in (clean, decoded):
+        if (
+            not variant.startswith(_SAFE_REDFISH_PREFIXES)
+            or variant.startswith("//")
+            or ".." in variant
+            or "\\" in variant
+            or "?" in variant
+            or "#" in variant
+            or "@" in variant
+            or "/Actions/" in variant
+            or any(ch.isspace() or ord(ch) < 32 for ch in variant)
+        ):
+            return False
     parsed = urlparse(clean)
-    return not parsed.scheme and not parsed.netloc
+    return not parsed.scheme and not parsed.netloc and not parsed.query and not parsed.fragment
 
 
 def parse_ipmitool_sdr(output: str) -> dict[str, Any]:
@@ -195,7 +214,7 @@ class IdracAdapter:
             sel_resp = client.get(f"{manager_uri.rstrip('/')}/LogServices/Sel/Entries")
             if sel_resp.status_code == 200:
                 sel_body = sel_resp.json()
-                for member in (sel_body.get("Members", []) if isinstance(sel_body, dict) else []):
+                for member in (sel_body.get("Members", [])[:100] if isinstance(sel_body, dict) else []):
                     msg = member.get("Message")
                     if msg:
                         sev = member.get("Severity", "OK")

@@ -188,7 +188,7 @@ class AtomicSelfUpdater:
             shutil.rmtree(tmp_stage, ignore_errors=True)
         try:
             subprocess.run(
-                ["git", "clone", "--branch", branch, "--", repo_url, str(tmp_stage)],
+                ["git", "clone", "--no-recurse-submodules", "--branch", branch, "--", repo_url, str(tmp_stage)],
                 capture_output=True,
                 text=True,
                 timeout=self._git_timeout_s,
@@ -221,6 +221,24 @@ class AtomicSelfUpdater:
                 actual_short = verify_proc.stdout.strip()[:12]
                 if actual_short != revision:
                     raise RuntimeError(f"checked out {actual_short} != expected {revision}")
+
+            # Wave-2: reject any symlink in staged repo pointing outside staged root
+            stage_root = tmp_stage.resolve()
+            for root_str, dirs, files in os.walk(tmp_stage, followlinks=False):
+                # Skip git internal directory
+                if ".git" in dirs:
+                    dirs.remove(".git")
+                root_path = Path(root_str)
+                for entry in dirs + files:
+                    p = root_path / entry
+                    if p.is_symlink():
+                        resolved = p.resolve()
+                        try:
+                            resolved.relative_to(stage_root)
+                        except ValueError as exc:
+                            raise RuntimeError(
+                                f"staged release contains symlink escaping repo root: {p.name}"
+                            ) from exc
 
             final_dir = self.releases_dir / revision
             protected: set[Path] = set()

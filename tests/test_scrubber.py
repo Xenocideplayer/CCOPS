@@ -82,3 +82,38 @@ def test_redacts_url_userinfo_pem_blocks_and_aws_keys() -> None:
         "run ipmi power reset now",
     ):
         assert detect_prompt_injection(phrase), f"expected injection hit for: {phrase!r}"
+
+
+def test_redteam_w1_redacts_jwt_pve_slack_gitlab_env_secrets_and_proc_type_pem() -> None:
+    """Wave-1 regression: JWTs, bare PVEAPIToken, Slack/GitLab tokens, env-var style *_TOKEN/*_SECRET,
+    and truncated PEMs with Proc-Type/DEK-Info headers must all be redacted."""
+    samples = [
+        ("auth eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),  # privacy-ok
+        ("PVEAPIToken=root@pam!monitor=12345678-1234-1234-1234-123456789abc", "12345678-1234-1234-1234-123456789abc"),  # privacy-ok
+        ("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nMIIEpAIBAAKCAQEAsecretbody123456789\n", "MIIEpAIBAAKCAQEAsecretbody123456789"),  # privacy-ok
+        ("hook xoxb-" + "123456789012-123456789012-AbCdEfGhIjKlMnOpQrStUvWx", "AbCdEfGhIjKlMnOpQrStUvWx"),  # privacy-ok
+        ("clone glpat-" + "AbCdEfGhIjKlMnOpQrSt", "AbCdEfGhIjKlMnOpQrSt"),  # privacy-ok
+        ("CLAWOPS_NODE_TOKEN=super_secret_node_tok_998877", "super_secret_node_tok_998877"),  # privacy-ok
+        ("PROXMOX_TOKEN_SECRET=abcd1234-ef56-7890-abcd-1234567890ef", "abcd1234-ef56-7890-abcd-1234567890ef"),  # privacy-ok
+    ]
+    for raw, secret in samples:
+        cleaned, count = redact_text(raw)
+        assert secret not in cleaned, f"Wave-1 leak for {secret!r}: {cleaned!r}"
+        assert count >= 1
+
+
+def test_redteam_w2_strips_ansi_osc_and_redacts_pypi_npm_stripe_tokens() -> None:
+    """Wave-2 regression: strip ANSI/OSC terminal escape injections and redact PyPI, npm, Stripe keys."""
+    raw = (
+        "log \x1b]0;PWNED\x07 and \x1b[31mRED\x1b[0m "
+        "pypi-" + "AgEIcHlwaS5vcmcCJDEyMzQ1Njc4LTlhYmMtZGVmMC0xMjM0 "  # privacy-ok
+        "npm_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 "  # privacy-ok
+        "sk_live_" + "51AbCdEfGhIjKlMnOpQrStUvWxYz012345"  # privacy-ok
+    )
+    cleaned, count = redact_text(raw)
+    assert "\x1b" not in cleaned
+    assert "PWNED" not in cleaned
+    assert "AgEIcHlwaS5vcmcCJDEyMzQ1Njc4LTlhYmMtZGVmMC0xMjM0" not in cleaned
+    assert ("npm_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789") not in cleaned
+    assert ("sk_live_" + "51AbCdEfGhIjKlMnOpQrStUvWxYz012345") not in cleaned
+    assert count >= 5

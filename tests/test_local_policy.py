@@ -93,3 +93,13 @@ def test_local_policy_rejects_public_literal_ip() -> None:
     )
     with pytest.raises(ValueError, match="unsafe/public literal IP"):
         build_openshell_policy(cfg)
+
+
+def test_redteam_w1_local_policy_rejects_unpinned_public_dns_by_default() -> None:
+    """Wave-1 regression: build_openshell_policy must refuse non-internal public DNS hostnames
+    with empty allowed_ips unless explicitly opted in."""
+    cfg = ClawOpsConfig(
+        proxmox_targets=[ProxmoxTargetConfig(name="bad-dns", url="https://evil.example.com:443")],
+    )
+    with pytest.raises(ValueError, match="unpinned public hostname"):
+        build_openshell_policy(cfg)

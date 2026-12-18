@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 from typing import Literal
@@ -38,6 +39,7 @@ _FORBIDDEN_SHELL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("ifs_or_escape_obfuscation", re.compile(r"\$IFS|\\x[0-9a-fA-F]{2}|\\[0-7]{3}")),
     ("inline_interpreter", re.compile(r"(?i)\b(?:eval|exec|base64|xxd|sh|bash|zsh|dash|fish|python[0-9.]*|perl|ruby|node|php|awk)\b.*\s-(?:c|e|d)\b")),
     ("shell_eval_or_source", re.compile(r"(?i)(?:^|\s)(?:eval|source|\.)\s")),
+    ("shell_comment", re.compile(r"(?:^|\s)#")),
 ]
 
 # Destructive, privilege-escalating, secret-reading, or exfiltration primitives
@@ -50,9 +52,28 @@ _DANGEROUS_COMMAND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("ipmi_mutation", re.compile(r"(?i)\bipmitool\b.*\b(?:power|raw|mc\s+reset|user|lan\s+set|chassis\s+bootdev|chassis\s+bootparam)\b")),
     ("find_or_tar_exec", re.compile(r"(?i)(?:\bfind\b.*\s-(?:delete|exec|execdir|ok)\b|\btar\b.*--checkpoint-action)")),
     ("inplace_edit_or_cron", re.compile(r"(?i)(?:\bsed\b.*\s-i\b|\bcrontab\b|\bat\s|\btee\b)")),
-    ("sensitive_paths", re.compile(r"(?i)(?:/etc/shadow|/etc/gshadow|/etc/sudoers|/root/|/dev/sd|/dev/nvme|\.ssh|id_rsa|id_ed25519|openclaw\.json|ComputerSystem\.Reset)")),
+    ("sensitive_paths", re.compile(r"(?i)(?:/etc/shadow|/etc/gshadow|/etc/sudoers|/etc/pve/priv|/etc/clawops|/etc/wireguard|/var/lib/headscale|/proc/\d+/environ|/root/|/dev/sd|/dev/nvme|\.ssh|id_rsa|id_ed25519|openclaw\.json|ComputerSystem\.Reset)")),
     ("mount_ops", re.compile(r"(?i)\b(?:mount|umount|losetup|cryptsetup|lvremove|vgremove|zpool\s+destroy|zfs\s+destroy)\b")),
+    (
+        "container_priv_or_prune",
+        re.compile(r"(?i)\b(?:podman|docker)\b.*(?:--privileged|--pid=host|--net=host|-v\s+/:/|\bsystem\s+prune\b|\brmi\s+-f\b|\brm\s+-f\b)"),
+    ),
+    (
+        "exec_wrappers_or_hypervisor",
+        re.compile(r"(?i)\b(?:nice|ionice|timeout|nohup|stdbuf|setsid|systemd-run|nsenter|unshare|chroot|busybox|xargs|runuser|pkexec|doas|strace|ltrace|pct|qm|pvesh|pvecm|virsh|truncate)\b"),
+    ),
 ]
+
+# Read-only diagnostic binaries whose non-allowlisted flags/args MUST fail closed in Stage-1
+# (never fall through to a weak 3B LLM judge that can misclassify --vacuum-time / -s / -F as safe)
+_STRICT_READONLY_HEADS = frozenset(
+    {"uptime", "whoami", "uname", "free", "df", "lsblk", "date", "hostname", "sensors", "journalctl"}
+)
+
+# Strict allowlist of binary basenames permitted to reach Stage-2 semantic judgment.
+# Any unlisted binary (cat/head/grep/strings/cp/mv/awk/podman/etc.) fails closed in Stage-1
+# so a weak or prompt-injected 3B judge can never classify arbitrary host utilities as 'safe'.
+_STAGE2_ALLOWED_HEADS = frozenset({"systemctl", "service", "zpool", "smartctl", "ip", "ss", "ls"})
 
 # Mutating maintenance commands/verbs that must be deferred on WAN2 or UPS on-battery
 _MUTATING_PKG_HEADS = {"apt", "apt-get", "dnf", "yum", "pacman", "apk", "zypper", "flatpak", "snap", "pip", "pip3"}
@@ -81,11 +102,18 @@ def _sanitize_prompt_field(text: str) -> str:
     return text.replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _normalized_head(tokens: list[str]) -> str:
+    """Return canonical lowercase executable basename (blocks /usr/bin/<cmd> path-prefix bypasses)."""
+    if not tokens:
+        return ""
+    return os.path.basename(tokens[0]).lower()
+
+
 def _is_mutating_maintenance(tokens: list[str]) -> bool:
-    """Detect mutating maintenance commands regardless of intermediate flags."""
+    """Detect mutating maintenance commands regardless of path prefix or intermediate flags."""
     if not tokens:
         return False
-    head = tokens[0].lower()
+    head = _normalized_head(tokens)
     lower_rest = [t.lower() for t in tokens[1:]]
     non_flag_rest = [t for t in lower_rest if not t.startswith("-")]
 
@@ -107,14 +135,25 @@ def _is_mutating_maintenance(tokens: list[str]) -> bool:
 
 
 def _extract_unit_or_target_args(tokens: list[str]) -> list[str]:
-    """Extract service/unit names referenced by systemctl or journalctl (including clustered/attached -u)."""
+    """Extract service/unit names referenced by systemctl, service, or journalctl."""
     if not tokens:
         return []
-    head = tokens[0]
+    head = _normalized_head(tokens)
     refs: list[str] = []
     if head == "systemctl":
         skip_next = False
-        subcommands = {"status", "is-active", "is-enabled", "show", "restart", "reload", "start"}
+        subcommands = {
+            "status",
+            "is-active",
+            "is-enabled",
+            "show",
+            "restart",
+            "reload",
+            "start",
+            "try-restart",
+            "reload-or-restart",
+            "try-reload-or-restart",
+        }
         for tok in tokens[1:]:
             if skip_next:
                 skip_next = False
@@ -125,6 +164,10 @@ def _extract_unit_or_target_args(tokens: list[str]) -> list[str]:
             if tok.startswith("-") or tok in subcommands:
                 continue
             refs.append(tok.removesuffix(".service"))
+    elif head == "service":
+        non_flags = [t for t in tokens[1:] if not t.startswith("-")]
+        if non_flags:
+            refs.append(non_flags[0].removesuffix(".service"))
     elif head == "journalctl":
         i = 1
         while i < len(tokens):
@@ -152,7 +195,7 @@ def _extract_unit_or_target_args(tokens: list[str]) -> list[str]:
 
 def _is_safe_readonly_fastpath(tokens: list[str]) -> str | None:
     """Strictly validate read-only fast-path commands and every single argument."""
-    head = tokens[0]
+    head = _normalized_head(tokens)
     args = tokens[1:]
 
     if head in ("uptime", "whoami"):
@@ -250,6 +293,78 @@ def _is_safe_readonly_fastpath(tokens: list[str]) -> str | None:
                     continue
             return None
         return "Allowlisted read-only journalctl inspection within scope."
+
+    return None
+
+
+def _validate_stage2_head_args(head: str, tokens: list[str]) -> str | None:
+    """Enforce deterministic per-binary safety bounds on the 7 Stage-2 allowlisted heads (Wave-2).
+
+    Returns a denial reason string if the invocation attempts mutating/pivot/destructive flags,
+    or None if permitted to continue to Stage-2 semantic judgment.
+    """
+    args = tokens[1:]
+    lower_args = [a.lower() for a in args]
+    non_flags = [a for a in lower_args if not a.startswith("-")]
+
+    if head == "ip":
+        forbidden_ip = {"add", "del", "delete", "set", "change", "replace", "flush", "exec", "netns", "tuntap", "xfrm"}
+        bad = [t for t in non_flags if t in forbidden_ip]
+        if bad:
+            return f"Blocked mutating/exec ip subcommand ({', '.join(bad)})."
+        return None
+
+    if head == "ss":
+        for raw_a in args:
+            if raw_a in ("-K", "--kill") or (raw_a.startswith("-") and not raw_a.startswith("--") and "K" in raw_a[1:]):
+                return "Blocked socket-killing ss flag (-K/--kill)."
+        return None
+
+    if head == "systemctl":
+        for raw_a in args:
+            la = raw_a.lower()
+            if raw_a in ("-H", "-M", "-f") or la in ("--force", "--now") or la.startswith(
+                ("--root", "--host", "--machine", "--image")
+            ):
+                return f"Blocked privileged/pivot systemctl flag ({raw_a})."
+        allowed_verbs = {
+            "status",
+            "is-active",
+            "is-enabled",
+            "show",
+            "restart",
+            "reload",
+            "try-restart",
+            "reload-or-restart",
+            "try-reload-or-restart",
+        }
+        if not non_flags or non_flags[0] not in allowed_verbs:
+            verb = non_flags[0] if non_flags else "(none)"
+            return f"Blocked disallowed systemctl verb ({verb})."
+        return None
+
+    if head == "service":
+        allowed_svc_verbs = {"status", "restart", "reload", "force-reload"}
+        if len(non_flags) < 2 or non_flags[1] not in allowed_svc_verbs:
+            verb = non_flags[1] if len(non_flags) >= 2 else "(none)"
+            return f"Blocked disallowed service verb ({verb})."
+        return None
+
+    if head == "zpool":
+        allowed_zpool = {"status", "list", "iostat", "scrub", "trim"}
+        if not non_flags or non_flags[0] not in allowed_zpool:
+            verb = non_flags[0] if non_flags else "(none)"
+            return f"Blocked disallowed/destructive zpool verb ({verb})."
+        return None
+
+    if head == "smartctl":
+        for raw_a in args:
+            la = raw_a.lower()
+            if raw_a in ("-s", "-S", "-o", "-t", "-X", "-C") or la.startswith(
+                ("--smart", "--set", "--test", "--abort", "--offlineauto", "--saveauto", "--captive")
+            ):
+                return f"Blocked mutating smartctl flag ({raw_a})."
+        return None
 
     return None
 
@@ -384,6 +499,54 @@ class CommandSafetyGate:
                 reason=fast_reason,
                 requires_human_approval=False,
                 matched_rules=["readonly_fastpath"],
+            )
+
+        # RT-1 & Wave-1: Normalize head basename and enforce strict Stage-1 gates so disallowed
+        # diagnostic args, relative/untrusted paths, and non-allowlisted binaries NEVER reach Stage-2.
+        head = _normalized_head(tokens)
+        if head in _STRICT_READONLY_HEADS:
+            return GatekeeperVerdict(
+                command=raw_cmd,
+                scope=scope,
+                verdict="dangerous",
+                stage="deterministic_prefilter",
+                reason=f"Blocked non-read-only or disallowed arguments for diagnostic command ({head}).",
+                requires_human_approval=True,
+                matched_rules=["non_readonly_diagnostic_args"],
+            )
+
+        if "/" in tokens[0] and not tokens[0].startswith(("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/")):
+            return GatekeeperVerdict(
+                command=raw_cmd,
+                scope=scope,
+                verdict="dangerous",
+                stage="deterministic_prefilter",
+                reason=f"Blocked executable outside standard system binary paths ({tokens[0]}).",
+                requires_human_approval=True,
+                matched_rules=["untrusted_binary_path"],
+            )
+
+        if head not in _STAGE2_ALLOWED_HEADS:
+            return GatekeeperVerdict(
+                command=raw_cmd,
+                scope=scope,
+                verdict="dangerous",
+                stage="deterministic_prefilter",
+                reason=f"Blocked command '{head}': not in Stage-2 allowlisted maintenance/diagnostic heads.",
+                requires_human_approval=True,
+                matched_rules=["unallowlisted_command_head"],
+            )
+
+        stage2_arg_err = _validate_stage2_head_args(head, tokens)
+        if stage2_arg_err is not None:
+            return GatekeeperVerdict(
+                command=raw_cmd,
+                scope=scope,
+                verdict="dangerous",
+                stage="deterministic_prefilter",
+                reason=stage2_arg_err,
+                requires_human_approval=True,
+                matched_rules=["disallowed_stage2_head_args"],
             )
 
         # --- Stage 2: Local CPU Ollama 3-Way Semantic Judge (fail-closed!) ---

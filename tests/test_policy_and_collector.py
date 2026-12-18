@@ -132,3 +132,59 @@ def test_collector_triggers_openshell_lockdown_on_ups_battery(
     second = engine.poll_once(enable_llm_triage=False)
     assert second.lockdown_triggered is True
     assert len(lockdowns) == 1
+
+
+def test_redteam_w1_collector_isolates_single_adapter_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave-1 regression: an unexpected exception in one adapter must not abort polling of
+    remaining targets or prevent UPS/WAN2 lockdown evaluation."""
+    cfg = default_mock_config(data_dir=tmp_path / "state")
+    store = StateStore(cfg.storage.data_dir)
+    engine = CollectorEngine(cfg, store, triage_worker=Tier1TriageWorker(cfg.ollama))
+
+    class _BoomAdapter:
+        def poll(self) -> TargetHealth:
+            raise RuntimeError("unexpected adapter crash")
+
+    monkeypatch.setattr(
+        engine,
+        "_build_adapters",
+        lambda: [
+            _BoomAdapter(),
+            _StaticAdapter(
+                TargetHealth(target_id="survivor-r730", source="proxmox", status=HealthStatus.HEALTHY, summary="ok")
+            ),
+        ],
+    )
+    report = engine.poll_once(enable_llm_triage=False)
+    ids = {s.target_id: s.status for s in report.snapshots}
+    assert "survivor-r730" in ids and ids["survivor-r730"] == HealthStatus.HEALTHY
+    assert any(st == HealthStatus.UNKNOWN for st in ids.values())
+
+
+def test_redteam_w2_discord_notifier_rejects_non_discord_ssrf_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave-2 regression: _notify_discord_if_configured must refuse non-Discord webhook URLs
+    (prevents SSRF to internal iDRAC/metadata endpoints via misconfigured env var)."""
+    from clawops.triage.worker import TriageBrief
+
+    cfg = default_mock_config(data_dir=tmp_path / "state")
+    store = StateStore(cfg.storage.data_dir)
+    engine = CollectorEngine(cfg, store, triage_worker=Tier1TriageWorker(cfg.ollama))
+
+    called: list[str] = []
+    monkeypatch.setenv(cfg.discord_webhook_env, "http://169.254.169.254/latest/meta-data")  # privacy-ok
+    monkeypatch.setattr("clawops.collector.httpx.Client", lambda *a, **k: called.append("POST") or None)
+
+    brief = TriageBrief(
+        severity="critical",
+        category="security",
+        root_cause_hypothesis="test",
+        recommended_action="test",
+        escalate_to_tier2=True,
+        injection_detected=True,
+    )
+    engine._notify_discord_if_configured("r730-1", brief)
+    assert not called, "Discord notifier attempted HTTP request to non-Discord SSRF URL"

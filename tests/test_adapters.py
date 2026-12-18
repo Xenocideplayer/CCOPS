@@ -215,3 +215,42 @@ def test_unifi_real_stat_health_and_ups_storage_adapters() -> None:
     ).poll()
     assert st.status == HealthStatus.CRITICAL
     assert "SMART unhealthy on /dev/nvme0n1" in st.summary
+
+
+def test_redteam_rt2_ups_adapter_survives_na_battery_fields_on_battery() -> None:
+    """RT-2 regression: UpsAdapter.poll() must never raise Pydantic ValidationError when
+    battery.charge or battery.runtime is 'n/a' (None) during an OB DISCHRG power outage."""
+    ups = UpsAdapter(
+        UpsTargetConfig(enabled=True, name="dc-rack-ups", ups_spec="ups@localhost"),
+        run_fn=lambda cmd: (0, "ups.status: OB DISCHRG\nbattery.charge: n/a\nbattery.runtime: n/a\n"),
+    ).poll()
+    assert ups.status == HealthStatus.DEGRADED
+    assert ups.metrics["on_battery"] is True
+    assert "battery_charge_pct" not in ups.metrics
+    assert "battery_runtime_s" not in ups.metrics
+
+
+def test_redteam_w1_redfish_path_validator_blocks_accounts_query_and_encoded_traversal() -> None:
+    """Wave-1 regression: Redfish @odata.id validator must reject AccountService, SessionService,
+    query smuggling, and percent-encoded path traversal."""
+    from clawops.adapters.idrac import _is_safe_redfish_relative_path
+
+    assert _is_safe_redfish_relative_path("/redfish/v1/Chassis/System.Embedded.1") is True
+    assert _is_safe_redfish_relative_path("/redfish/v1/Systems/1") is True
+    assert _is_safe_redfish_relative_path("/redfish/v1/Managers/iDRAC.Embedded.1") is True
+    for bad in (
+        "/redfish/v1/AccountService/Accounts",
+        "/redfish/v1/SessionService/Sessions",
+        "/redfish/v1/Chassis/1?@evil.com",
+        "/redfish/v1/Chassis/%2e%2e/AccountService",
+        "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset",
+    ):
+        assert _is_safe_redfish_relative_path(bad) is False, f"accepted unsafe Redfish path: {bad!r}"
+
+
+def test_redteam_w2_proxmox_node_and_unifi_site_reject_path_traversal() -> None:
+    """Wave-2 regression: ProxmoxTargetConfig.node and UnifiTargetConfig.site must reject path traversal."""
+    with pytest.raises(ValueError, match="node"):
+        ProxmoxTargetConfig(name="bad", url="http://pve.test", node="../cluster/config")
+    with pytest.raises(ValueError, match="site"):
+        UnifiTargetConfig(name="bad", url="http://unifi.test", site="../../api/self/admin")
