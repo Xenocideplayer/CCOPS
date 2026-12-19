@@ -182,3 +182,17 @@ Notes, no RED test (non-blocking):
 - `aws_secret_access_key = <40 chars>` is not redacted (only `AKIA...` key IDs are).
 - URL userinfo is missed when the password contains `/`, or when there is no password (`https://token@host`).
 - New collector code reviewed: `openshell policy set` is called with an argument list, a validated sandbox name and a 30 s timeout. Opt-in, default off. No finding.
+
+## Audit 11: independent red-team pass, gatekeeper Stage-2 arguments (main cb5b262)
+
+First attack set of the independent red-team run: about 390 gatekeeper variants (quoting and escaping, brace and glob forms, `$IFS`, environment prefixes, Unicode homoglyphs and invisible characters, per-binary argument abuse for journalctl, systemctl, zpool, zfs, smartctl, ip, ss, ls and the unallowlisted heads), run with the LLM disabled so that anything that would reach the 3B judge is visible as `llm_disabled_fail_closed`. Oracle: no `safe` verdict for a mutating command, and no Stage-2 judge for commands the gate already treats as mutating.
+
+Result: 0 false-safe verdicts. Everything that is not on the Stage-2 allowlist was blocked. Three gaps let state-changing or protected-location commands reach the judge (`tests/audit11_repro.py`, locked, RED):
+
+| # | Sev | Where | Problem |
+|---|-----|-------|---------|
+| G1 | Med | `_validate_stage2_head_args` for `ip` | Only long forms are blocked. `ip r d default`, `ip l s eth0 down`, `ip a f dev eth0`, `ip n f all`, `ip -n x ...` and `ip -batch <file>` all reach the 3B judge. iproute2 accepts abbreviations of every object and verb. |
+| G2 | Low | same, for `ss` | `ss -D/--diag=<file>` writes a file, `-N/--net` switches network namespace, `-E/--events` streams forever. |
+| G3 | Low | `sensitive_paths` | Matches the literal `/root/`. `ls /root`, `/./root`, `//root`, `~root`, `/roo*`, `/home/*`, `/proc/*/environ`, `/etc/ssl/private`, `/etc/pve`, `/run/secrets` list protected directories (names only). |
+
+Notes, no RED test: `zpool scrub/trim` and `systemctl restart/reload <unit>` reach the judge (looks intended: they are normal maintenance, scoped by `allowed_targets`); `journalctl -u ssh` is blocked by `network_exfil_or_fw` (safe false positive); `smartctl -a /dev/sda` is blocked by `sensitive_paths` (same). Controls in the test file make sure a fix does not block ordinary read-only `ip`, `ss`, `ls`, `zpool` forms.
