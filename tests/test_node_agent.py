@@ -162,5 +162,47 @@ def test_package_installer_runner_installs_verifies_and_rolls_back_on_failure() 
         assert resp.status_code == 500
         assert resp.json()["committed"] is False
 
+
+def test_package_installer_detects_broken_service_config_and_rolls_back() -> None:
+    """Real-world broken-config update test: upgrading nginx when `nginx -t` fails must
+    automatically downgrade back to the previous working version and return HTTP 500."""
+    pkgs = {"nginx": "1.24.0"}
+    cmds: list[list[str]] = []
+
+    def fake_apt(cmd: list[str]) -> tuple[int, str]:
+        cmds.append(cmd)
+        if cmd[0] == "dpkg-query":
+            p = cmd[-1]
+            return (0, f"install ok installed|{pkgs[p]}") if p in pkgs else (1, "no packages found")
+        if cmd[:2] == ["apt-get", "install"]:
+            spec = cmd[-1]
+            p, v = spec.split("=", 1) if "=" in spec else (spec, "1.26.0")
+            pkgs[p] = v
+            return 0, "installed"
+        if cmd == ["nginx", "-t"]:
+            return (0, "syntax ok") if pkgs["nginx"] == "1.24.0" else (1, "nginx: [emerg] syntax error")
+        return 0, "ok"
+
+    app = create_node_agent_app(
+        NodeAgentPolicy(
+            node_name="edge-vps",
+            allowlisted_packages={"nginx"},
+            allowlisted_upgrades={"nginx"},
+            bearer_token="test-cfg-token-123456",  # privacy-ok
+        ),
+        package_runner=PackageInstallerRunner(pkg_manager="apt-get", run_fn=fake_apt),
+    )
+    hdr = {"Authorization": "Bearer test-cfg-token-123456"}  # privacy-ok
+    with TestClient(app) as client:
+        r = client.post("/v1/maintenance/upgrade", json={"target": "nginx", "to_version": "1.26.0"}, headers=hdr)
+    assert r.status_code == 500
+    body = r.json()
+    assert body["committed"] is False
+    assert body["rolled_back"] is True
+    assert body["timeline"] == ["PREFLIGHT", "RECORD_STATE", "APPLY", "VERIFY", "ROLLBACK"]
+    assert "nginx -t" in body["reason"]
+    assert pkgs["nginx"] == "1.24.0"
+    assert any("nginx=1.24.0" in c for c in cmds)
+
     assert is_lan_or_tailnet_bind_address("192.168.1.50") is True  # privacy-ok
     assert is_lan_or_tailnet_bind_address("0.0.0.0") is False

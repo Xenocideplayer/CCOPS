@@ -8,9 +8,10 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 _SAFE_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SAFE_TEMPLATE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 
 
 class ProxmoxTargetConfig(BaseModel):
@@ -25,6 +26,10 @@ class ProxmoxTargetConfig(BaseModel):
     check_zfs: bool = True
     check_updates: bool = True
     canary_service_url: str | None = None
+    # Opt-in allowlisted Proxmox OS template map (e.g. {"debian-12": 9000, "ubuntu-24.04": 9001})
+    allowed_os_templates: dict[str, int] = Field(default_factory=dict)
+    clone_vmid_min: int = 200
+    clone_vmid_max: int = 299
 
     @field_validator("node")
     @classmethod
@@ -33,6 +38,29 @@ class ProxmoxTargetConfig(BaseModel):
         if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
             raise ValueError(f"Invalid Proxmox node name: {value!r}")
         return clean
+
+    @field_validator("allowed_os_templates")
+    @classmethod
+    def _validate_os_templates(cls, value: dict[str, int]) -> dict[str, int]:
+        cleaned: dict[str, int] = {}
+        for name, tid in value.items():
+            key = name.strip().lower()
+            if not _SAFE_TEMPLATE_NAME_RE.match(key) or ".." in key:
+                raise ValueError(f"Invalid OS template name: {name!r}")
+            if not (9000 <= int(tid) <= 9999):
+                raise ValueError(
+                    f"OS template ID for {key!r} must be in dedicated template range 9000-9999 (got {tid})"
+                )
+            cleaned[key] = int(tid)
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_clone_vmid_bounds(self) -> ProxmoxTargetConfig:
+        if self.clone_vmid_min < 200 or self.clone_vmid_max < self.clone_vmid_min or self.clone_vmid_max >= 9000:
+            raise ValueError(
+                f"clone_vmid bounds must satisfy 200 <= min ({self.clone_vmid_min}) <= max ({self.clone_vmid_max}) < 9000"
+            )
+        return self
 
 
 class IdracTargetConfig(BaseModel):

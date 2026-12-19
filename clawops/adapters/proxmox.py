@@ -12,6 +12,7 @@ from clawops.adapters.base import HealthStatus, MutationRefusedError, TargetHeal
 from clawops.config import ClawOpsConfig, ProxmoxTargetConfig
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+_SAFE_VM_HOSTNAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
 
 def _validate_canary_token(value: str, label: str) -> str:
@@ -248,6 +249,77 @@ class ProxmoxAdapter:
             )
             resp.raise_for_status()
             return resp.json()
+        finally:
+            if owns_client:
+                client.close()
+
+    def clone_os_template(
+        self,
+        template_name: str,
+        new_vmid: int,
+        hostname: str,
+        *,
+        full: bool = True,
+        wan_primary_healthy: bool = True,
+        ups_on_battery: bool = False,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Clone an explicitly allowlisted Proxmox OS template (9000-9999) into a bounded staging VMID.
+
+        Refuses unapproved template names, out-of-range VMIDs (protecting prod VMIDs), invalid
+        hostnames, and any provisioning during backup WAN2 failover or UPS on-battery state.
+        Defaults to dry_run=True so chat previews never mutate infrastructure without explicit approval.
+        """
+        key = template_name.strip().lower()
+        if key not in self.target.allowed_os_templates:
+            raise MutationRefusedError(
+                f"OS template '{key}' is not in allowed_os_templates "
+                f"({sorted(self.target.allowed_os_templates)}); provisioning refused."
+            )
+        if not wan_primary_healthy or ups_on_battery:
+            state = "UPS on battery" if ups_on_battery else "backup WAN failover active"
+            raise MutationRefusedError(f"VM template provisioning deferred: {state}.")
+
+        vmid = int(new_vmid)
+        if not (self.target.clone_vmid_min <= vmid <= self.target.clone_vmid_max):
+            raise ValueError(
+                f"new_vmid {vmid} outside allowed provisioning range "
+                f"[{self.target.clone_vmid_min}, {self.target.clone_vmid_max}]"
+            )
+        clean_host = hostname.strip().lower()
+        if not _SAFE_VM_HOSTNAME_RE.match(clean_host):
+            raise ValueError(f"Invalid VM hostname: {hostname!r}")
+
+        template_id = self.target.allowed_os_templates[key]
+        endpoint = f"/api2/json/nodes/{self.target.node}/qemu/{template_id}/clone"
+        payload = {"newid": vmid, "name": clean_host, "full": 1 if full else 0}
+        if dry_run:
+            return {
+                "dry_run": True,
+                "node": self.target.node,
+                "template": key,
+                "template_id": template_id,
+                "new_vmid": vmid,
+                "hostname": clean_host,
+                "endpoint": endpoint,
+                "provisioned": False,
+            }
+
+        client, owns_client = self._get_client()
+        try:
+            resp = client.post(endpoint, json=payload)
+            resp.raise_for_status()
+            body = resp.json() if resp.content else {}
+            return {
+                "dry_run": False,
+                "node": self.target.node,
+                "template": key,
+                "template_id": template_id,
+                "new_vmid": vmid,
+                "hostname": clean_host,
+                "provisioned": True,
+                "response": body,
+            }
         finally:
             if owns_client:
                 client.close()
