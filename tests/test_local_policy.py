@@ -106,15 +106,15 @@ def test_redteam_w1_local_policy_rejects_unpinned_public_dns_by_default() -> Non
 
 
 def test_local_policy_emits_scoped_template_clone_and_revokes_on_lockdown(tmp_path: Path) -> None:
-    """Opt-in allowed_os_templates adds strictly scoped POST .../qemu/9*/clone in normal mode
-    and automatically revokes it in WAN2/UPS lockdown mode, passing real openshell policy lint."""
+    """Opt-in allowed_os_templates emits exact per-template POST /nodes/<node>/qemu/<tid>/clone
+    rules in normal mode (no wildcard) and automatically revokes them in WAN2/UPS lockdown mode."""
     cfg = ClawOpsConfig(
         proxmox_targets=[
             ProxmoxTargetConfig(
                 name="r730-1",
                 url="https://r730-1.lab.internal:8006",
                 node="pve1",
-                allowed_os_templates={"debian-12": 9000},
+                allowed_os_templates={"debian-12": 9000, "ubuntu-24.04": 9001},
             )
         ]
     )
@@ -129,8 +129,12 @@ def test_local_policy_emits_scoped_template_clone_and_revokes_on_lockdown(tmp_pa
         (r["allow"]["method"], r["allow"]["path"])
         for r in lockdown["network_policies"]["proxmox_0_r730_1"]["endpoints"][0]["rules"]
     ]
-    assert ("POST", "/api2/json/nodes/*/qemu/9*/clone") in normal_rules
-    assert ("POST", "/api2/json/nodes/*/qemu/9*/clone") not in lockdown_rules
+    assert ("POST", "/api2/json/nodes/pve1/qemu/9000/clone") in normal_rules
+    assert ("POST", "/api2/json/nodes/pve1/qemu/9001/clone") in normal_rules
+    assert ("POST", "/api2/json/nodes/*/qemu/9*/clone") not in normal_rules
+    assert ("POST", "/api2/json/nodes/pve1/qemu/9002/clone") not in normal_rules
+    assert ("POST", "/api2/json/nodes/pve1/qemu/9000/clone") not in lockdown_rules
+    assert ("POST", "/api2/json/nodes/pve1/qemu/9001/clone") not in lockdown_rules
 
     openshell_bin = shutil.which("openshell")
     if openshell_bin:

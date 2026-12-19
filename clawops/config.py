@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 _SAFE_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_TEMPLATE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
@@ -54,14 +54,13 @@ class ProxmoxTargetConfig(BaseModel):
             cleaned[key] = int(tid)
         return cleaned
 
-    @field_validator("clone_vmid_max")
-    @classmethod
-    def _validate_clone_vmid_bounds(cls, value: int, info: object) -> int:
-        data = getattr(info, "data", {}) or {}
-        vmin = int(data.get("clone_vmid_min", 200))
-        if vmin < 100 or value < vmin or value >= 9000:
-            raise ValueError(f"clone_vmid bounds must satisfy 100 <= min ({vmin}) <= max ({value}) < 9000")
-        return value
+    @model_validator(mode="after")
+    def _validate_clone_vmid_bounds(self) -> ProxmoxTargetConfig:
+        if self.clone_vmid_min < 200 or self.clone_vmid_max < self.clone_vmid_min or self.clone_vmid_max >= 9000:
+            raise ValueError(
+                f"clone_vmid bounds must satisfy 200 <= min ({self.clone_vmid_min}) <= max ({self.clone_vmid_max}) < 9000"
+            )
+        return self
 
 
 class IdracTargetConfig(BaseModel):

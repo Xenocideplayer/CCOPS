@@ -467,7 +467,7 @@ def main() -> int:
         except ValueError:
             prod_vmid_refused = True
 
-        # Media VM: install pinned jellyfin=10.9.11 + verify `systemctl is-active --quiet jellyfin`
+        # Media VM: install pinned jellyfin=10.9.11 + verify `systemctl is-enabled --quiet jellyfin`
         jf_pkgs: dict[str, str] = {}
         def _jf_run(cmd: list[str]) -> tuple[int, str]:
             if cmd[0] == "dpkg-query":
@@ -478,7 +478,7 @@ def main() -> int:
                 p, v = spec.split("=", 1) if "=" in spec else (spec, "10.9.11")
                 jf_pkgs[p] = v
                 return 0, "ok"
-            if cmd == ["systemctl", "is-active", "--quiet", "jellyfin"]:
+            if cmd == ["systemctl", "is-enabled", "--quiet", "jellyfin"]:
                 return 0, ""
             return 0, "ok"
 

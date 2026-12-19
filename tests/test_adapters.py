@@ -265,6 +265,17 @@ def test_proxmox_os_template_clone_enforces_allowlist_vmid_range_and_wan_ups_gat
     with pytest.raises(ValueError, match="9000-9999"):
         ProxmoxTargetConfig(name="bad-tpl", url="http://pve.test", allowed_os_templates={"debian-12": 101})
 
+    # Reject invalid clone_vmid bounds even when only clone_vmid_min or only clone_vmid_max is supplied
+    for bad_kwargs in (
+        {"clone_vmid_min": 100},
+        {"clone_vmid_min": -5},
+        {"clone_vmid_min": 350},
+        {"clone_vmid_max": 150},
+        {"clone_vmid_max": 9000},
+    ):
+        with pytest.raises(ValueError, match="clone_vmid"):
+            ProxmoxTargetConfig(name="bad-bounds", url="http://pve.test", **bad_kwargs)
+
     seen: list[tuple[str, str]] = []
 
     def handler(req: httpx.Request) -> httpx.Response:

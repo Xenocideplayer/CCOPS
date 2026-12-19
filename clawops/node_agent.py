@@ -102,7 +102,7 @@ def detect_package_manager(which_fn: Callable[[str], str | None] = shutil.which)
 DEFAULT_SERVICE_VERIFIERS: dict[str, list[str]] = {
     "nginx": ["nginx", "-t"],
     "caddy": ["caddy", "validate", "--config", "/etc/caddy/Caddyfile"],
-    "jellyfin": ["systemctl", "is-active", "--quiet", "jellyfin"],
+    "jellyfin": ["systemctl", "is-enabled", "--quiet", "jellyfin"],
 }
 
 

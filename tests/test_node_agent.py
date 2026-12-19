@@ -188,11 +188,11 @@ def test_package_installer_detects_broken_service_config_and_rolls_back() -> Non
             node_name="edge-vps",
             allowlisted_packages={"nginx"},
             allowlisted_upgrades={"nginx"},
-            bearer_token="test-cfg-token",  # privacy-ok
+            bearer_token="test-cfg-token-123456",  # privacy-ok
         ),
         package_runner=PackageInstallerRunner(pkg_manager="apt-get", run_fn=fake_apt),
     )
-    hdr = {"Authorization": "Bearer test-cfg-token"}  # privacy-ok
+    hdr = {"Authorization": "Bearer test-cfg-token-123456"}  # privacy-ok
     with TestClient(app) as client:
         r = client.post("/v1/maintenance/upgrade", json={"target": "nginx", "to_version": "1.26.0"}, headers=hdr)
     assert r.status_code == 500
