@@ -196,3 +196,17 @@ Result: 0 false-safe verdicts. Everything that is not on the Stage-2 allowlist w
 | G3 | Low | `sensitive_paths` | Matches the literal `/root/`. `ls /root`, `/./root`, `//root`, `~root`, `/roo*`, `/home/*`, `/proc/*/environ`, `/etc/ssl/private`, `/etc/pve`, `/run/secrets` list protected directories (names only). |
 
 Notes, no RED test: `zpool scrub/trim` and `systemctl restart/reload <unit>` reach the judge (looks intended: they are normal maintenance, scoped by `allowed_targets`); `journalctl -u ssh` is blocked by `network_exfil_or_fw` (safe false positive); `smartctl -a /dev/sda` is blocked by `sensitive_paths` (same). Controls in the test file make sure a fix does not block ordinary read-only `ip`, `ss`, `ls`, `zpool` forms.
+
+## Audit 12: independent red-team pass, scrubber (main cb5b262)
+
+Second attack set of the independent run: 130 credential shapes (key=value spellings, headers, URL query and fragment, URL userinfo, command lines of ipmitool, racadm, mysql, ldap, sshpass, snmp, openssl and gpg, config formats, about 30 provider token formats, PEM variants, Unicode obfuscation) through `redact_text()`. Oracle: a unique fake marker must not survive. 60 shapes leaked. The rules are a fixed list of key names and token prefixes, so anything outside it passes through unchanged. Locked RED tests in `tests/audit12_repro.py` (54 cases):
+
+| # | Sev | Missed shapes |
+|---|-----|---------------|
+| S13 | High | Secrets in URL query strings and fragments: `?token=`, `&api_key=`, `?password=`, `#access_token=`, `jdbc:...?password=`. (`password=...` on its own is redacted; after `?`, `&` or `#` it is not.) |
+| S14 | High | Credentials on command lines: `ipmitool -P`, `racadm -p`, `sshpass -p`, `mysql -p<pw>`, `curl -u user:pw`, `ldapsearch -w`, `htpasswd -b`, `openssl -pass pass:`, `gpg --passphrase`, `snmpwalk -A/-c`. |
+| S15 | Med | Key names outside the list: `pwd`, `credential`, `access_key`, `secret_key`/`SECRET_KEY`, `*_PWD`, `*PASSPHRASE`, `<password>` elements, escaped JSON, `Cookie:` and `Set-Cookie:` values, `psk="..."`, `redis://:pw@host`. |
+| S16 | Med | Homelab and provider secrets: Discord and Slack webhook URLs, Tailscale and Headscale auth keys, WireGuard `PresharedKey`, `PVEAuthCookie`, SNMP community string, GitHub fine-grained tokens, `whsec_`, Vault `hvs.`, Hugging Face, Docker, Google API and OAuth, SendGrid, PGP private key blocks. |
+| S17 | Low | A zero-width character inside the key (`pass\u200bword=`) or full-width characters (`ｐａｓｓｗｏｒｄ=`, `password：`, `password＝`) defeat the key match. |
+
+Also seen, not in the tests: AGE secret keys, DigitalOcean, Linear, Twilio, Telegram tokens. Fix hint: add a second, generic layer (URL query parameters whose name contains a secret-like word, `-p/-P/-w/-u user:pw` forms for the known tools, NFKC-normalise and strip zero-width characters before matching) instead of extending the list one prefix at a time. The controls in the test file keep ordinary text untouched.
