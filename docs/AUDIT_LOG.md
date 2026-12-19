@@ -210,3 +210,19 @@ Second attack set of the independent run: 130 credential shapes (key=value spell
 | S17 | Low | A zero-width character inside the key (`pass\u200bword=`) or full-width characters (`ｐａｓｓｗｏｒｄ=`, `password：`, `password＝`) defeat the key match. |
 
 Also seen, not in the tests: AGE secret keys, DigitalOcean, Linear, Twilio, Telegram tokens. Fix hint: add a second, generic layer (URL query parameters whose name contains a secret-like word, `-p/-P/-w/-u user:pw` forms for the known tools, NFKC-normalise and strip zero-width characters before matching) instead of extending the list one prefix at a time. The controls in the test file keep ordinary text untouched.
+
+## Audit 14: independent red-team pass, node agent and self-updater (main cb5b262)
+
+Fourth attack set of the independent run.
+
+- **Node agent, no finding:** unit and package names (trailing newline, NUL, case, `.service` stacking, `@` instances, zero-width and non-breaking space), version pins (shell metacharacters, option-like values, whitespace, `..`, Unicode digits, epochs, NUL), and bind-address checks (`::1`, scoped `::1%eth0`, IPv4-mapped, `0.0.0.0`, `127.1`, tailnet edges, hostnames) all behave as intended. Nothing reaches a command line unvalidated. Note, not a security issue: version pins with an epoch (`1:2.0`) or tilde (`1.0~rc1`) are rejected, so Debian packages with such versions cannot be pinned.
+- **Updater, no finding:** option-like and `ext::` URLs, odd branch names and a symlink escape in a staged release are all refused.
+
+Locked RED tests in `tests/audit14_repro.py` (13 cases, 4 controls pass):
+
+| # | Sev | Where | Problem |
+|---|-----|-------|---------|
+| N8 | Low | `node_agent` routes | The body model is validated before `_check_auth`, so an unauthenticated POST gets a 422 that names the API's fields and echoes the request body, and bodies of any size are parsed before auth (a 20 MB body returns 401 only after parsing). Audit 4 N4 turned the schema endpoints off for this reason. Fix: make auth a dependency that runs first, and cap `Content-Length`. |
+| N9 | Med | `create_node_agent_app`, `main` | Any non-empty bearer token is accepted; a 1-character token starts and serves. The agent can be bound to the LAN or tailnet and has no rate limit. Fix: refuse tokens shorter than 16 characters (the router requires 32), ideally with a note on how to generate one. |
+| U10 | Med | `updater.apply_update` | The repo URL is copied into the result when git fails (`failed to resolve remote revision: Command [... https://user:token@host/... ]`) and in the scheme error. The result reaches the operator output and the action log, so a token embedded in the URL is exposed. Fix: strip userinfo before putting a URL in any message. |
+| U11 | Med | `updater._validate_repo_url` | `http://` and `git://` are accepted. Fetched code is executed on the host and the only post-fetch check is `py_compile`, so a network attacker can substitute the release. Fix: allow `https://` and `ssh://` (and scp-style) only. Separate hardening idea, not tested: verify a signed tag or commit before swapping. |
