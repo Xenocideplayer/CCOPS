@@ -254,3 +254,64 @@ def test_redteam_w2_proxmox_node_and_unifi_site_reject_path_traversal() -> None:
         ProxmoxTargetConfig(name="bad", url="http://pve.test", node="../cluster/config")
     with pytest.raises(ValueError, match="site"):
         UnifiTargetConfig(name="bad", url="http://unifi.test", site="../../api/self/admin")
+
+
+def test_proxmox_os_template_clone_enforces_allowlist_vmid_range_and_wan_ups_gates() -> None:
+    """Template-pinned VM provisioning must refuse unapproved templates, prod VMIDs, invalid
+    hostnames, and WAN2/UPS failover, while allowing dry-run preview & scoped staging clones."""
+    import httpx
+
+    # Reject non-template IDs (< 9000) in config
+    with pytest.raises(ValueError, match="9000-9999"):
+        ProxmoxTargetConfig(name="bad-tpl", url="http://pve.test", allowed_os_templates={"debian-12": 101})
+
+    # Reject invalid clone_vmid bounds even when only clone_vmid_min or only clone_vmid_max is supplied
+    for bad_kwargs in (
+        {"clone_vmid_min": 100},
+        {"clone_vmid_min": -5},
+        {"clone_vmid_min": 350},
+        {"clone_vmid_max": 150},
+        {"clone_vmid_max": 9000},
+    ):
+        with pytest.raises(ValueError, match="clone_vmid"):
+            ProxmoxTargetConfig(name="bad-bounds", url="http://pve.test", **bad_kwargs)
+
+    seen: list[tuple[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append((req.method, req.url.path))
+        return httpx.Response(200, json={"data": "UPID:pve1:clone:205"})
+
+    target = ProxmoxTargetConfig(
+        name="r730-1",
+        url="http://pve.test",
+        node="pve1",
+        allowed_os_templates={"debian-12": 9000, "ubuntu-24.04": 9001},
+        clone_vmid_min=200,
+        clone_vmid_max=299,
+    )
+    cfg = default_mock_config()
+    with httpx.Client(base_url="http://pve.test", transport=httpx.MockTransport(handler)) as client:
+        adapter = ProxmoxAdapter(target, cfg, client=client)
+
+        # Dry-run default makes zero HTTP mutations
+        preview = adapter.clone_os_template("debian-12", 205, "jellyfin-media")
+        assert preview["dry_run"] is True and preview["provisioned"] is False
+        assert not seen
+
+        # Unapproved template, prod VMID, bad hostname, WAN2 & UPS battery all refused
+        with pytest.raises(MutationRefusedError):
+            adapter.clone_os_template("arch-custom", 205, "media", dry_run=False)
+        with pytest.raises(ValueError, match="outside allowed provisioning range"):
+            adapter.clone_os_template("debian-12", 101, "prod-collision", dry_run=False)
+        with pytest.raises(ValueError, match="Invalid VM hostname"):
+            adapter.clone_os_template("debian-12", 205, "bad;rm", dry_run=False)
+        with pytest.raises(MutationRefusedError, match="WAN"):
+            adapter.clone_os_template("debian-12", 205, "media", wan_primary_healthy=False, dry_run=False)
+        with pytest.raises(MutationRefusedError, match="UPS"):
+            adapter.clone_os_template("debian-12", 205, "media", ups_on_battery=True, dry_run=False)
+
+        # Explicitly approved staging clone executes exact template clone endpoint
+        res = adapter.clone_os_template("debian-12", 205, "jellyfin-media", dry_run=False)
+        assert res["provisioned"] is True
+        assert seen == [("POST", "/api2/json/nodes/pve1/qemu/9000/clone")]
