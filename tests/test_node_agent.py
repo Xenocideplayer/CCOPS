@@ -120,11 +120,11 @@ def test_package_installer_runner_installs_verifies_and_rolls_back_on_failure() 
     app = create_node_agent_app(
         NodeAgentPolicy(
             allowlisted_packages={"htop", "jq"},
-            bearer_token="test-pkg-token",  # privacy-ok
+            bearer_token="test-pkg-token-123456",  # privacy-ok
         ),
         package_runner=runner,
     )
-    pkg_headers = {"Authorization": "Bearer test-pkg-token"}  # privacy-ok
+    pkg_headers = {"Authorization": "Bearer test-pkg-token-123456"}  # privacy-ok
     with TestClient(app) as client:
         assert client.post("/v1/maintenance/install", json={"package": "jq", "dry_run": True}).status_code == 401
         assert (
@@ -154,7 +154,7 @@ def test_package_installer_runner_installs_verifies_and_rolls_back_on_failure() 
         run_fn=lambda cmd: (1, "not installed") if cmd[0] == "rpm" else (1, "mirror error"),
     )
     fail_app = create_node_agent_app(
-        NodeAgentPolicy(allowlisted_packages={"htop"}, bearer_token="test-pkg-token"),  # privacy-ok
+        NodeAgentPolicy(allowlisted_packages={"htop"}, bearer_token="test-pkg-token-123456"),  # privacy-ok
         package_runner=fail_runner,
     )
     with TestClient(fail_app) as client:

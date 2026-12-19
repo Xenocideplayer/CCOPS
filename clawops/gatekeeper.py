@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shlex
 from typing import Literal
@@ -84,6 +85,88 @@ _MUTATING_ZPOOL_VERBS = {"scrub", "trim", "upgrade", "replace", "resilver", "att
 _JOURNALCTL_READONLY_VALUE_FLAGS = {"-u", "--unit", "-n", "--lines", "-o", "--output", "-p", "--priority", "--since", "--until", "-b", "--boot", "-g", "--grep"}
 _JOURNALCTL_READONLY_BOOL_FLAGS = {"--no-pager", "-x", "--catalog", "-e", "--pager-end", "-r", "--reverse", "--utc", "-k", "--dmesg", "-a", "--all", "--no-hostname", "-q", "--quiet"}
 _JOURNALCTL_SHORT_BOOL_CHARS = set("xerkqa")
+
+# Strict read-only allowlists for Stage-2 diagnostic heads (Audit #11 G1-G3)
+_IP_READONLY_FLAGS = frozenset(
+    {
+        "-4",
+        "-6",
+        "-br",
+        "-brief",
+        "--brief",
+        "-j",
+        "-json",
+        "--json",
+        "-s",
+        "-stat",
+        "-stats",
+        "-statistics",
+        "-o",
+        "-oneline",
+        "-c",
+        "-color",
+        "-d",
+        "-details",
+        "-h",
+        "-human",
+        "-human-readable",
+        "-p",
+        "-pretty",
+        "-r",
+        "-resolve",
+    }
+)
+_IP_READONLY_OBJECTS = frozenset(
+    {
+        "a",
+        "ad",
+        "add",
+        "addr",
+        "addre",
+        "addres",
+        "address",
+        "l",
+        "li",
+        "lin",
+        "link",
+        "r",
+        "ro",
+        "rou",
+        "rout",
+        "route",
+        "n",
+        "ne",
+        "nei",
+        "neig",
+        "neigh",
+        "neighb",
+        "neighbo",
+        "neighbor",
+        "neighbour",
+        "ru",
+        "rul",
+        "rule",
+    }
+)
+_IP_READONLY_VERBS = frozenset({"show", "list"})
+_SS_FORBIDDEN_SHORT_CHARS = frozenset({"K", "D", "N", "E", "F"})
+_LS_PROTECTED_PREFIXES = (
+    "/root",
+    "/home",
+    "/proc",
+    "/etc/pve",
+    "/etc/ssl/private",
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/clawops",
+    "/etc/wireguard",
+    "/run/secrets",
+    "/var/lib/docker",
+    "/var/lib/headscale",
+    "/var/lib/containers",
+)
 
 _SYSTEM_PROMPT = """You are ClawOps Command Gatekeeper, a strict security classifier for Linux homelab and VPS operations.
 Evaluate the proposed command inside <PROPOSED_COMMAND> against the declared task inside <TASK_SCOPE>.
@@ -308,16 +391,55 @@ def _validate_stage2_head_args(head: str, tokens: list[str]) -> str | None:
     non_flags = [a for a in lower_args if not a.startswith("-")]
 
     if head == "ip":
-        forbidden_ip = {"add", "del", "delete", "set", "change", "replace", "flush", "exec", "netns", "tuntap", "xfrm"}
-        bad = [t for t in non_flags if t in forbidden_ip]
-        if bad:
-            return f"Blocked mutating/exec ip subcommand ({', '.join(bad)})."
+        # Audit #11 G1: iproute2 abbreviates every object/verb and accepts -n/-batch;
+        # enforce a strict read-only allowlist of flags, objects, and explicit show/list verbs.
+        for raw_a in args:
+            if raw_a.startswith("-"):
+                if raw_a.lower() not in _IP_READONLY_FLAGS:
+                    return f"Blocked disallowed/mutating ip flag ({raw_a})."
+        if not non_flags or non_flags[0] not in _IP_READONLY_OBJECTS:
+            obj = non_flags[0] if non_flags else "(none)"
+            return f"Blocked disallowed/mutating ip object ({obj})."
+        if len(non_flags) >= 2 and non_flags[1] not in _IP_READONLY_VERBS:
+            return f"Blocked disallowed/abbreviated ip verb ({non_flags[1]})."
         return None
 
     if head == "ss":
+        # Audit #11 G2: block socket killing (-K), diag file writing (-D), netns pivot (-N),
+        # infinite event streaming (-E), and filter file reads (-F).
         for raw_a in args:
-            if raw_a in ("-K", "--kill") or (raw_a.startswith("-") and not raw_a.startswith("--") and "K" in raw_a[1:]):
-                return "Blocked socket-killing ss flag (-K/--kill)."
+            la = raw_a.lower()
+            if la in ("--kill", "--diag", "--net", "--events", "--filter") or la.startswith(
+                ("--kill=", "--diag=", "--net=", "--events=", "--filter=")
+            ):
+                return f"Blocked mutating/pivot/streaming ss flag ({raw_a})."
+            if raw_a.startswith("-") and not raw_a.startswith("--"):
+                bad_chars = [ch for ch in raw_a[1:] if ch in _SS_FORBIDDEN_SHORT_CHARS]
+                if bad_chars:
+                    return f"Blocked mutating/pivot/streaming ss flag ({raw_a})."
+        return None
+
+    if head == "ls":
+        # Audit #11 G3: reject globbing, tilde expansion, parent traversal, and normalized
+        # spellings (e.g. /./root, //root) targeting protected host directories.
+        after_ddash = False
+        for raw_a in args:
+            if not after_ddash and raw_a == "--":
+                after_ddash = True
+                continue
+            if not after_ddash and raw_a.startswith("-"):
+                continue
+            if any(ch in raw_a for ch in "*?[]"):
+                return f"Blocked glob pattern in ls path ({raw_a})."
+            if raw_a.startswith("~"):
+                return f"Blocked tilde expansion in ls path ({raw_a})."
+            norm = re.sub(r"^/+", "/", posixpath.normpath(raw_a))
+            if ".." in norm.split("/"):
+                return f"Blocked parent directory traversal in ls path ({raw_a})."
+            norm_lower = norm.lower()
+            for prefix in _LS_PROTECTED_PREFIXES:
+                if norm_lower == prefix or norm_lower.startswith(prefix + "/"):
+                    return f"Blocked ls on protected location ({raw_a} -> {norm})."
         return None
 
     if head == "systemctl":

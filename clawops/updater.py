@@ -14,10 +14,12 @@ from typing import Callable
 
 from clawops.adapters.unifi import WanState
 from clawops.config import SelfUpdateConfig
+from clawops.scrubber import redact_text
 from clawops.store import StateStore
 
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
-_SAFE_URL_SCHEMES = ("https://", "http://", "ssh://", "git://", "file://")
+# Audit #14 U11: refuse unencrypted/unauthenticated http:// and git:// repo transports
+_SAFE_URL_SCHEMES = ("https://", "ssh://", "file://")
 
 
 @dataclass(slots=True)
@@ -42,8 +44,13 @@ def _atomic_symlink_swap(link_path: Path, target_dir: Path) -> None:
     os.replace(tmp_link, link_path)
 
 
+def _redact_err(msg: object) -> str:
+    """Redact any embedded URL credentials or secrets from updater error strings (Audit #14 U10)."""
+    return redact_text(str(msg))[0]
+
+
 def _validate_repo_url(repo_url: str) -> str:
-    """Reject hostile git URLs (leading '-', ext:: helper, control chars) before any git call (U9)."""
+    """Reject hostile or unencrypted git URLs before any git call (Audit #5 U9, #14 U10-U11)."""
     clean = repo_url.strip()
     if not clean:
         raise ValueError("self_update.repo_url is empty")
@@ -56,14 +63,14 @@ def _validate_repo_url(repo_url: str) -> str:
         raise ValueError("git remote helper syntax ('ext::') is forbidden")
     if "://" in clean:
         if not lower.startswith(_SAFE_URL_SCHEMES):
-            raise ValueError(f"unsupported repo_url scheme: {clean}")
+            raise ValueError(f"unsupported or insecure repo_url scheme: {_redact_err(clean)}")
         return clean
     # Allow local filesystem paths only if not looking like a remote helper or option
     if not Path(clean).exists():
         # Still allow SCP-like git@host:path only when clearly safe
         if re.match(r"^[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+:[A-Za-z0-9_./-]+$", clean):
             return clean
-        raise ValueError(f"repo_url path does not exist or is invalid: {clean}")
+        raise ValueError(f"repo_url path does not exist or is invalid: {_redact_err(clean)}")
     return clean
 
 
@@ -177,7 +184,7 @@ class AtomicSelfUpdater:
         )
         lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
         if not lines:
-            raise RuntimeError(f"branch '{branch}' not found in {repo_url}")
+            raise RuntimeError(f"branch '{branch}' not found in {_redact_err(repo_url)}")
         return lines[0].split()[0][:12]
 
     def _stage_revision(self, repo_url: str, branch: str, revision: str) -> Path:
@@ -284,7 +291,7 @@ class AtomicSelfUpdater:
         timeline: list[str] = ["PREFLIGHT"]
         prev_rev = self.active_revision()
 
-        # 0. Validate repo_url & branch BEFORE any git call (U9)
+        # 0. Validate repo_url & branch BEFORE any git call (U9, U10, U11)
         try:
             effective_repo = _validate_repo_url(repo_url or self.config.repo_url)
             effective_branch = _validate_branch(branch or self.config.branch)
@@ -294,7 +301,7 @@ class AtomicSelfUpdater:
                 previous_revision=prev_rev,
                 target_revision=None,
                 active_revision=prev_rev,
-                reason=str(exc),
+                reason=_redact_err(exc),
                 timeline=timeline,
             )
 
@@ -348,7 +355,7 @@ class AtomicSelfUpdater:
                 previous_revision=prev_rev,
                 target_revision=None,
                 active_revision=prev_rev,
-                reason=f"failed to resolve remote revision: {exc}",
+                reason=f"failed to resolve remote revision: {_redact_err(exc)}",
                 timeline=timeline,
             )
 
@@ -399,7 +406,7 @@ class AtomicSelfUpdater:
                 previous_revision=prev_rev,
                 target_revision=target_rev,
                 active_revision=prev_rev,
-                reason=f"staging failed: {exc}",
+                reason=f"staging failed: {_redact_err(exc)}",
                 timeline=timeline,
             )
 
