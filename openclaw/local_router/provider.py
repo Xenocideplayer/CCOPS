@@ -3,8 +3,9 @@ import hmac
 import json
 import re
 import secrets
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .routing import CLARIFY, select
@@ -76,8 +77,10 @@ def reply(request, rank):
 
 
 def handler(rank, token):
+    model_lock = threading.Lock()  # One embedding call at a time; connections are handled concurrently.
+
     class Handler(BaseHTTPRequestHandler):
-        timeout = 30
+        timeout = 10  # Idle or slow connections are dropped quickly and never block other clients.
 
         def log_message(self, *args):
             pass  # No prompt, response or credential logging.
@@ -95,7 +98,8 @@ def handler(rank, token):
                 request = json.loads(self.rfile.read(size))
                 if request["model"] != MODEL:
                     return self.send_error(400)
-                answer = {"role": "assistant", **reply(request, rank)}
+                with model_lock:
+                    answer = {"role": "assistant", **reply(request, rank)}
             except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
                 return self.send_error(400)
             meta = {"id": "chatcmpl-" + secrets.token_hex(8), "created": int(time.time()), "model": MODEL}
@@ -120,9 +124,13 @@ def handler(rank, token):
     return Handler
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True  # A stuck connection must not keep the process alive on shutdown.
+
+
 def serve(rank, token):
     if len(token) < 32:
         raise ValueError("Set CCOPS_ROUTER_TOKEN to a fresh random secret of at least 32 characters.")
-    with HTTPServer(ADDRESS, handler(rank, token)) as server:
+    with Server(ADDRESS, handler(rank, token)) as server:
         print(f"CCOPS local selector listening on {ADDRESS[0]}:{ADDRESS[1]}", flush=True)
         server.serve_forever()
