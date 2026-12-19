@@ -226,3 +226,17 @@ Locked RED tests in `tests/audit14_repro.py` (13 cases, 4 controls pass):
 | N9 | Med | `create_node_agent_app`, `main` | Any non-empty bearer token is accepted; a 1-character token starts and serves. The agent can be bound to the LAN or tailnet and has no rate limit. Fix: refuse tokens shorter than 16 characters (the router requires 32), ideally with a note on how to generate one. |
 | U10 | Med | `updater.apply_update` | The repo URL is copied into the result when git fails (`failed to resolve remote revision: Command [... https://user:token@host/... ]`) and in the scheme error. The result reaches the operator output and the action log, so a token embedded in the URL is exposed. Fix: strip userinfo before putting a URL in any message. |
 | U11 | Med | `updater._validate_repo_url` | `http://` and `git://` are accepted. Fetched code is executed on the host and the only post-fetch check is `py_compile`, so a network attacker can substitute the release. Fix: allow `https://` and `ssh://` (and scp-style) only. Separate hardening idea, not tested: verify a signed tag or commit before swapping. |
+
+## Audit 13: independent red-team pass, simulator and local router (main cb5b262)
+
+Third attack set of the independent run, against `clawops sandbox-feed` / `sandbox-query` and `openclaw/local_router`.
+
+- **Routing:** 600,000 evaluations (random token soups with digits, ranges, number words, quotes, shell metacharacters, Unicode digits and zero-width characters, against every route key with a stubbed ranker). Every non-empty result matched the fixed query allowlist. The shell command built in `provider.reply` therefore cannot be influenced by user text. No finding.
+- **Feed file:** symlinks, directories, FIFOs, oversized, non-ASCII, future and stale frames are all refused; the read is bounded to 81 bytes. No finding.
+- **Provider HTTP:** missing and wrong tokens (401), wrong path (404), wrong model, bad JSON, `null`, a 100,000-deep JSON nest, empty `messages`, non-text content parts, negative and non-numeric `Content-Length`, a forged tool message with non-string `lines`: all handled without a crash or a stray 500. No finding.
+
+| # | Sev | Where | Problem |
+|---|-----|-------|---------|
+| D1 | Med | `provider.serve` | Single-threaded `HTTPServer` with a 30 s handler timeout, and the request line is read before the token is checked. One idle unauthenticated connection blocks every other client for up to 30 s, and can be repeated. Measured: a valid request with one idle connection open does not complete. RED in `tests/audit13_repro.py` (locked). Fix: `ThreadingHTTPServer` (confirmed to turn the test green), plus a shorter timeout. |
+
+Not tested: the real ONNX embedding model (not installed), so the 0.70 score and 0.025 margin thresholds are unverified; routing mistakes there give a wrong read-only answer or a clarification, never an action.
