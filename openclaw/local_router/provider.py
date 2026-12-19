@@ -3,14 +3,20 @@ import hmac
 import json
 import re
 import secrets
+import socket
+import sys
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .routing import CLARIFY, select
 
 ADDRESS = ("127.0.0.1", 18797)
 MODEL = "bge-small-en"
+MAX_CONNECTIONS = 32  # Concurrent connections served; extra ones are closed at once.
+REQUEST_DEADLINE = 15  # Seconds a whole connection may live, however slowly the client sends.
+MODEL_WAIT = 10  # Seconds a request may wait for the model before it gets a 503.
 HOLD = "SIMULATION · Unavailable. Hold for valid readings."
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -76,8 +82,34 @@ def reply(request, rank):
 
 
 def handler(rank, token):
+    model_lock = threading.Lock()  # One embedding call at a time; connections are handled concurrently.
+
+    def locked_rank(text):
+        if not model_lock.acquire(timeout=MODEL_WAIT):
+            raise TimeoutError("model busy")
+        try:
+            return rank(text)
+        finally:
+            model_lock.release()
+
     class Handler(BaseHTTPRequestHandler):
-        timeout = 30
+        timeout = 10  # Per read; REQUEST_DEADLINE bounds the whole connection.
+
+        def setup(self):
+            super().setup()
+            self._deadline = threading.Timer(REQUEST_DEADLINE, self._expire)
+            self._deadline.daemon = True
+            self._deadline.start()
+
+        def finish(self):
+            self._deadline.cancel()
+            super().finish()
+
+        def _expire(self):
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
         def log_message(self, *args):
             pass  # No prompt, response or credential logging.
@@ -95,7 +127,9 @@ def handler(rank, token):
                 request = json.loads(self.rfile.read(size))
                 if request["model"] != MODEL:
                     return self.send_error(400)
-                answer = {"role": "assistant", **reply(request, rank)}
+                answer = {"role": "assistant", **reply(request, locked_rank)}
+            except TimeoutError:
+                return self.send_error(503)
             except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
                 return self.send_error(400)
             meta = {"id": "chatcmpl-" + secrets.token_hex(8), "created": int(time.time()), "model": MODEL}
@@ -120,9 +154,37 @@ def handler(rank, token):
     return Handler
 
 
+class Server(ThreadingHTTPServer):
+    """Threaded server with a hard cap on concurrent connections."""
+
+    def __init__(self, *args, **kwargs):
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], OSError):  # Cut-off or dropped clients are routine.
+            super().handle_error(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 def serve(rank, token):
     if len(token) < 32:
         raise ValueError("Set CCOPS_ROUTER_TOKEN to a fresh random secret of at least 32 characters.")
-    with HTTPServer(ADDRESS, handler(rank, token)) as server:
+    with Server(ADDRESS, handler(rank, token)) as server:
         print(f"CCOPS local selector listening on {ADDRESS[0]}:{ADDRESS[1]}", flush=True)
         server.serve_forever()
