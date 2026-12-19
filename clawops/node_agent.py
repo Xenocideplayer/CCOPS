@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -28,6 +28,8 @@ from clawops.scrubber import redact_text
 
 logger = logging.getLogger("clawops.node_agent")
 
+_MIN_BEARER_TOKEN_LEN = 16
+_MAX_REQUEST_BODY_BYTES = 65536
 _UNIT_NAME_RE = re.compile(r"^[a-zA-Z0-9._@-]{1,64}$")
 _PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,63}$")
 # Strict version token: cannot start with '-' or contain '..' or '@' (Audit #4 N3)
@@ -384,11 +386,15 @@ def create_node_agent_app(
 ) -> FastAPI:
     """Build the strictly typed clawops-node FastAPI application (fail-closed auth, zero /exec)."""
     cfg = policy or NodeAgentPolicy()
-    # Audit #4 N1 & Audit #7 R1: fail closed if no Bearer token is configured
-    if not (cfg.bearer_token and cfg.bearer_token.strip()):
-        raise ValueError("NodeAgentPolicy.bearer_token is required (auth cannot fail open)")
+    # Audit #4 N1, Audit #7 R1, Audit #14 N9: fail closed on missing or weak (<16 char) Bearer tokens
+    raw_token = (cfg.bearer_token or "").strip()
+    if len(raw_token) < _MIN_BEARER_TOKEN_LEN:
+        raise ValueError(
+            f"NodeAgentPolicy.bearer_token must be at least {_MIN_BEARER_TOKEN_LEN} characters "
+            "(auth cannot fail open or use weak tokens)"
+        )
 
-    expected_bytes = f"Bearer {cfg.bearer_token.strip()}".encode("utf-8")
+    expected_bytes = f"Bearer {raw_token}".encode("utf-8")
     diag_cb = diagnose_fn or _default_diagnose
     restart_cb = restart_fn or _default_restart
     pkg_runner = package_runner or PackageInstallerRunner()
@@ -401,15 +407,34 @@ def create_node_agent_app(
         openapi_url=None,
     )
 
-    def _check_auth(authorization: str | None) -> None:
+    def _is_authorized_header(authorization: str | None) -> bool:
         if not authorization:
-            raise HTTPException(status_code=401, detail="unauthorized")
+            return False
         # Audit #4 N2: compare bytes so non-ASCII headers return 401 instead of TypeError 500
         try:
             got_bytes = authorization.encode("utf-8")
         except UnicodeEncodeError:
-            raise HTTPException(status_code=401, detail="unauthorized")
-        if not hmac.compare_digest(got_bytes, expected_bytes):
+            return False
+        return hmac.compare_digest(got_bytes, expected_bytes)
+
+    @app.middleware("http")
+    async def _auth_and_body_limit_middleware(request: Request, call_next: Any) -> Any:
+        # Audit #14 N8: verify Bearer token and cap body size BEFORE FastAPI parses bodies or
+        # validates query params so unauthenticated callers never receive 422 schema reports.
+        if not _is_authorized_header(request.headers.get("authorization")):
+            return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                cl = int(content_length)
+            except ValueError:
+                return JSONResponse(status_code=400, content={"detail": "invalid content-length"})
+            if cl < 0 or cl > _MAX_REQUEST_BODY_BYTES:
+                return JSONResponse(status_code=413, content={"detail": "request body too large"})
+        return await call_next(request)
+
+    def _check_auth(authorization: str | None) -> None:
+        if not _is_authorized_header(authorization):
             raise HTTPException(status_code=401, detail="unauthorized")
 
     def _validate_unit(name: str, allowlist: set[str]) -> str:
@@ -580,10 +605,11 @@ def main() -> None:
     allow_insecure = os.environ.get("CLAWOPS_NODE_ALLOW_ANY_BIND", "0") == "1"
     token = os.environ.get("CLAWOPS_NODE_TOKEN", "").strip()
 
-    # Audit #4 N1 & Audit #7 R1: never start without Bearer token, even with LAN bind opt-in
-    if not token:
+    # Audit #4 N1, Audit #7 R1, Audit #14 N9: never start without a strong Bearer token
+    if len(token) < _MIN_BEARER_TOKEN_LEN:
         raise SystemExit(
-            "Refusing to start clawops-node without CLAWOPS_NODE_TOKEN (auth cannot fail open)."
+            f"Refusing to start clawops-node without a strong CLAWOPS_NODE_TOKEN "
+            f"(>= {_MIN_BEARER_TOKEN_LEN} characters)."
         )
 
     bind_ok = (

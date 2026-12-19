@@ -35,42 +35,87 @@ _IPV6_PRIV_RE = re.compile(
 _MAC_COLON_DASH_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b")
 _MAC_CISCO_DOT_RE = re.compile(r"\b(?:[0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}\b")
 
-# PEM private key markers — scanned linearly in _redact_pem_private_keys (Audit #9 S10 & Audit #10 S12)
-_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----")
-_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----")
+# PEM / PGP private key markers — scanned linearly in _redact_pem_private_keys (Audit #9 S10, #10 S12, #12 S16)
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----")
 _PEM_B64_LINE_RE = re.compile(r"^(?:[A-Za-z0-9+/=\s-]{16,}|(?:Proc-Type|DEK-Info)\s*:\s*\S+.*)$")
 _PEM_MAX_BLOCK_LEN = 16384
 
-# URL embedded credentials, e.g. https://user:pass@host or https://token@host (Audit #9 S9)
+# URL embedded credentials, e.g. https://user:pass@host, redis://:pass@host, or https://token@host (Audit #9 S9, #12 S15)
 _URL_USERINFO_RE = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)(?:([^\s/@:]+):([^\s/@]+)|([^\s/@:]+))@"
+    r"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)(?:([^\s/@:]*):([^\s/@]+)|([^\s/@:]+))@"
+)
+# URL query string & fragment secrets (Audit #12 S13)
+_URL_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&#](?:key|[A-Za-z0-9_.-]*(?:token|api[_-]?key|apikey|password|passwd|pwd|secret|auth|sig(?:nature)?|credential|passphrase)[A-Za-z0-9_.-]*)=)([^&\s#\"']+)"
+)
+# Discord & Slack incoming webhook URLs (Audit #12 S16)
+_WEBHOOK_URL_RE = re.compile(
+    r"https://(?:(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[^\s\"']+|hooks\.slack\.com/services/[A-Za-z0-9]+/[A-Za-z0-9]+/[A-Za-z0-9_-]+)"
 )
 # AWS access key IDs (Audit #9 S11)
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")
-# JWTs (header.payload.signature) & bare Proxmox PVEAPIToken=...
+# JWTs (header.payload.signature), Proxmox PVEAPIToken / PVEAuthCookie, SNMP community (Audit #12 S16)
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}\b")
-_PVE_TOKEN_RE = re.compile(r"(?i)\b(pveapitoken\s*=\s*)([^\s,;\"']+)")
+_PVE_TOKEN_RE = re.compile(r"(?i)\b((?:pveapitoken|pveauthcookie)\s*=\s*)([^\s,;\"']+)")
+_SNMP_COMMUNITY_RE = re.compile(r"(?i)(\bsnmp-server\s+community\s+)([^\s\"']+)")
 
-# Authorization headers (must run before generic KV redaction so the actual token is redacted)
+# Authorization & Cookie headers (must run before generic KV redaction so the actual token is redacted)
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic|token|digest|pveapitoken)\s+)([^\s,;\"']+)"
 )
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)\b((?:set-)?cookie\s*:\s*[A-Za-z0-9_.-]+\s*=\s*)([^\s;,\"']+)"
+)
+# Secret key name alternatives shared across quoted, escaped-JSON, and bare KV matchers (Audit #12 S15/S16)
+_SECRET_KEY_ALT = (
+    r"(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|secret[_-]?key|access[_-]?key|private[_-]?key"
+    r"|api[_-]?key|apikey|passphrase|credential|password|passwd|pwd|token|secret|psk|preshared[_-]?key)"
+)
+# XML element secrets like <password>...</password> (Audit #12 S15)
+_XML_SECRET_TAG_RE = re.compile(
+    r"(?i)(<(?:password|passwd|pwd|secret|token|api[_-]?key|credential|passphrase|private[_-]?key)\b[^>]{0,120}>)"
+    r"([^<]{2,})"
+    r"(</(?:password|passwd|pwd|secret|token|api[_-]?key|credential|passphrase|private[_-]?key)>)"
+)
+# Escaped JSON secrets like {\"password\":\"...\"} (Audit #12 S15)
+_ESCAPED_JSON_SECRET_KV_RE = re.compile(
+    rf'(?i)(\\"[A-Za-z0-9_.-]*{_SECRET_KEY_ALT}\\"\s*:\s*\\")([^"\\]{{4,}})(\\")'
+)
 # Quoted/JSON key-value secrets (including env-var prefixed names like CLAWOPS_NODE_TOKEN / PROXMOX_TOKEN_SECRET)
 _QUOTED_SECRET_KV_RE = re.compile(
-    r"""(?i)(["']?(?:[A-Za-z0-9_.-]*(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|token|api[_-]?key|password|passwd|secret|private[_-]?key))["']?\s*[:=]\s*["'])([^"']{4,})(["'])"""
+    rf"""(?i)(["']?[A-Za-z0-9_.-]*{_SECRET_KEY_ALT}["']?\s*[:=]\s*["'])([^"']{{4,}})(["'])"""
 )
 _BARE_SECRET_KV_RE = re.compile(
-    r"(?i)(^|[\s,;{(\"'\[]+)([A-Za-z0-9_.-]*(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|token|api[_-]?key|password|passwd|secret|private[_-]?key)|bearer)"
+    rf"(?i)(^|[\s,;{{(\"'\\[]+)([A-Za-z0-9_.-]*{_SECRET_KEY_ALT}|bearer)"
     r"(\s*[:=]\s*|\s+)([^\s,;\"']{6,})"
 )
-# ANSI CSI & OSC terminal escape sequences (Wave-2: prevent terminal/TUI title & hyperlink injection)
+# Linear-time per-tool CLI credential redactors (Audit #12 S14; checked per-line only when tool name is present)
+_CLI_TOOL_RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
+    (("ipmitool",), re.compile(r"(?<![A-Za-z0-9_-])(-P\s+|--password(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+    (("racadm",), re.compile(r"(?<![A-Za-z0-9_-])(-p\s+|--password(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+    (("sshpass",), re.compile(r"(?<![A-Za-z0-9_-])(-p\s*|--password(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+    (("mysql", "mysqldump", "mariadb"), re.compile(r"(?<![A-Za-z0-9_-])(-p|--password=)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+    (("curl",), re.compile(r"(?<![A-Za-z0-9_-])((?:-u|--user)(?:\s+|=)[^\s:\"']+:)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+    (("ldapsearch", "ldapmodify", "ldapadd", "ldapdelete"), re.compile(r"(?<![A-Za-z0-9_-])(-w\s+)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+    (("htpasswd",), re.compile(r"(?<![A-Za-z0-9_-])(-[A-Za-z]*b[A-Za-z]*\s+\S+\s+\S+\s+)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+    (("openssl",), re.compile(r"(?i)(-(?:pass|passin|passout)\s+pass:)([^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+    (("gpg",), re.compile(r"(?i)(--passphrase(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+    (("snmpwalk", "snmpget", "snmpset", "snmpbulkwalk"), re.compile(r"(?<![A-Za-z0-9_-])(-[AXc]\s+)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+)
+# ANSI CSI (7-bit ESC[ and 8-bit C1 0x9b) & OSC terminal escape sequences (Wave-2)
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
 
-# Standalone token formats (GitHub PATs, OpenAI/Stripe keys, Slack, GitLab, PyPI, npm, Discord)
+# Standalone token formats (GitHub PATs/fine-grained, OpenAI/Stripe/Webhook, Slack, GitLab, PyPI, npm,
+# Discord, Tailscale/Headscale, Vault, HuggingFace, Docker PAT, Google API/OAuth, SendGrid — Audit #12 S16)
 _STANDALONE_TOKEN_RE = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|sk-[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9_-]{16,}"
     r"|xox[baprs]-[A-Za-z0-9-]{16,}|glpat-[A-Za-z0-9_-]{16,}|pypi-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}"
+    r"|tskey-[A-Za-z0-9_-]{12,}|hskey-[A-Za-z0-9_-]{12,}"
+    r"|hvs\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{16,}|dckr_pat_[A-Za-z0-9_-]{16,}"
+    r"|AIza[A-Za-z0-9_-]{25,}|ya29\.[A-Za-z0-9._-]{16,}|SG\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}"
     r"|[MNO][A-Za-z\d_-]{23,25}\.[\w-]{6}\.[\w-]{27,})\b"
 )
 # Dell / OEM Service Tags & Serial Numbers (bare KV and JSON-quoted)
@@ -155,8 +200,8 @@ class ScrubResult:
 
 
 def _redact_pem_private_keys(text: str) -> tuple[str, int]:
-    """Linear-time O(n) PEM private key redactor (Audit #9 S10 & Audit #10 S12)."""
-    if "PRIVATE KEY-----" not in text:
+    """Linear-time O(n) PEM/PGP private key redactor (Audit #9 S10, #10 S12, #12 S16)."""
+    if "PRIVATE KEY" not in text:
         return text, 0
 
     out: list[str] = []
@@ -208,6 +253,29 @@ def _url_userinfo_repl(match: re.Match[str]) -> str:
     return f"{scheme}[REDACTED_SECRET]@"
 
 
+def _redact_cli_credentials(text: str) -> tuple[str, int]:
+    """Linear-time per-line CLI credential redactor (Audit #12 S14)."""
+    low_all = text.lower()
+    active_rules = [
+        (tools, rx, repl)
+        for tools, rx, repl in _CLI_TOOL_RULES
+        if any(tool in low_all for tool in tools)
+    ]
+    if not active_rules:
+        return text, 0
+    total = 0
+    out_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        low = line.lower()
+        cur = line
+        for tools, rx, repl in active_rules:
+            if any(tool in low for tool in tools):
+                cur, n = rx.subn(repl, cur)
+                total += n
+        out_lines.append(cur)
+    return "".join(out_lines), total
+
+
 def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, int]:
     """Redact private/tailnet/IPv6 IPs, MACs, Service Tags, tokens/secrets, and custom literals."""
     cfg = config or RedactionConfig()
@@ -217,26 +285,43 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
     count = 0
     cleaned = text
 
-    # 0. Strip ANSI OSC/CSI terminal escape sequences first (Wave-2)
+    # 0. Strip ANSI OSC/CSI terminal escape sequences & normalize zero-width/fullwidth Unicode (Wave-2 & Audit #12 S17)
     cleaned, n = _ANSI_OSC_RE.subn("", cleaned)
     count += n
     cleaned, n = _ANSI_CSI_RE.subn("", cleaned)
     count += n
+    cleaned, n = _ZERO_WIDTH_RE.subn("", cleaned)
+    count += n
+    cleaned = unicodedata.normalize("NFKC", cleaned)
 
-    # 1. PEM private keys (O(n)), URL credentials, Authorization headers, JWTs, PVE/AWS/standalone tokens first
+    # 1. PEM/PGP private keys (O(n)), webhooks, URL userinfo & query secrets, headers, XML, CLI, JWT/provider tokens
     cleaned, n = _redact_pem_private_keys(cleaned)
+    count += n
+    cleaned, n = _WEBHOOK_URL_RE.subn("[REDACTED_WEBHOOK_URL]", cleaned)
     count += n
     cleaned, n = _URL_USERINFO_RE.subn(_url_userinfo_repl, cleaned)
     count += n
+    cleaned, n = _URL_QUERY_SECRET_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
+    count += n
     cleaned, n = _AUTH_HEADER_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
     count += n
+    cleaned, n = _COOKIE_HEADER_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
+    count += n
     cleaned, n = _PVE_TOKEN_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
+    count += n
+    cleaned, n = _SNMP_COMMUNITY_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
     count += n
     cleaned, n = _JWT_RE.subn("[REDACTED_JWT]", cleaned)
     count += n
     cleaned, n = _AWS_KEY_RE.subn("[REDACTED_AWS_KEY]", cleaned)
     count += n
     cleaned, n = _STANDALONE_TOKEN_RE.subn("[REDACTED_TOKEN]", cleaned)
+    count += n
+    cleaned, n = _XML_SECRET_TAG_RE.subn(r"\1[REDACTED_SECRET]\3", cleaned)
+    count += n
+    cleaned, n = _ESCAPED_JSON_SECRET_KV_RE.subn(r"\1[REDACTED_SECRET]\3", cleaned)
+    count += n
+    cleaned, n = _redact_cli_credentials(cleaned)
     count += n
     cleaned, n = _QUOTED_SECRET_KV_RE.subn(r"\1[REDACTED_SECRET]\3", cleaned)
     count += n
