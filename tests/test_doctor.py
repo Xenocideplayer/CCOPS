@@ -28,10 +28,10 @@ def test_empty_config_fails_with_the_fix(tmp_path):
 
 
 def test_missing_credentials_are_named_but_values_never_shown(tmp_path):
-    config = cfg(tmp_path, idrac_targets=[{"name": "b1", "url": "https://192.0.2.10", "username_env": "U1", "password_env": "P1"}])
-    c = by_name(run_checks(config, config_source="x", policy=POLICY, reach=False, env={"U1": "admin"}))
-    assert c["credentials"].level == "fail" and "P1" in c["credentials"].detail and "U1" not in c["credentials"].detail
-    c = by_name(run_checks(config, config_source="x", policy=POLICY, reach=False, env={"U1": "hunter2-secret", "P1": "pw-secret-value"}))
+    config = cfg(tmp_path, idrac_targets=[{"name": "b1", "url": "https://192.0.2.10", "username_env": "CLAWOPS_U1", "password_env": "CLAWOPS_P1"}])
+    c = by_name(run_checks(config, config_source="x", policy=POLICY, reach=False, env={"CLAWOPS_U1": "admin"}))
+    assert c["credentials"].level == "fail" and "CLAWOPS_P1" in c["credentials"].detail and "CLAWOPS_U1" not in c["credentials"].detail
+    c = by_name(run_checks(config, config_source="x", policy=POLICY, reach=False, env={"CLAWOPS_U1": "hunter2-secret", "CLAWOPS_P1": "pw-secret-value"}))
     assert c["credentials"].level == "ok"
     assert "hunter2" not in str([x.as_dict() for x in c.values()]) and "pw-secret" not in str([x.as_dict() for x in c.values()])
 

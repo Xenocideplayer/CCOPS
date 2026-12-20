@@ -64,6 +64,11 @@ class ProxmoxTargetConfig(BaseModel):
             )
         return self
 
+    @field_validator("token_id_env", "token_secret_env")
+    @classmethod
+    def _credential_variable_names(cls, value: str) -> str:
+        return _credential_variable(value)
+
 
 class IdracTargetConfig(BaseModel):
     """Configuration for a read-only multi-vendor BMC target (Redfish or IPMI v2.0)."""
@@ -78,6 +83,11 @@ class IdracTargetConfig(BaseModel):
     verify_tls: bool = False
     temp_warn_c: float = 75.0
     temp_crit_c: float = 85.0
+
+    @field_validator("username_env", "password_env")
+    @classmethod
+    def _credential_variable_names(cls, value: str) -> str:
+        return _credential_variable(value)
 
 
 class UnifiTargetConfig(BaseModel):
@@ -101,6 +111,11 @@ class UnifiTargetConfig(BaseModel):
             raise ValueError(f"Invalid UniFi site name: {value!r}")
         return clean
 
+    @field_validator("api_key_env")
+    @classmethod
+    def _credential_variable_names(cls, value: str) -> str:
+        return _credential_variable(value)
+
 
 class HeadscaleTargetConfig(BaseModel):
     """Configuration for read-only Headscale control-plane monitoring."""
@@ -110,6 +125,31 @@ class HeadscaleTargetConfig(BaseModel):
     api_key_env: str = "HEADSCALE_API_KEY"
     verify_tls: bool = False
     key_expiry_warn_days: int = 7
+
+
+_RESERVED_ENV = {"CLAWOPS_NODE_TOKEN", "CLAWOPS_DISCORD_WEBHOOK", "CLAWOPS_CONFIG"}
+_LEGACY_ENV = {"PROXMOX_TOKEN_ID", "PROXMOX_TOKEN_SECRET", "BMC_USER", "BMC_PASS", "UNIFI_API_KEY", "HEADSCALE_API_KEY"}
+
+
+def _credential_variable(value: str, *, allow_shared: bool = False) -> str:
+    """A credential is read from a variable made for it and sent to a machine: so it may never be ANTHROPIC_API_KEY,
+    GITHUB_TOKEN, the Discord webhook or a shared node token, however the entry came to be written."""
+    clean = value.strip()
+    if clean in _LEGACY_ENV or (allow_shared and clean == "CLAWOPS_NODE_TOKEN"):
+        return clean
+    if clean in _RESERVED_ENV or clean.startswith("CLAWOPS_NODE_"):
+        raise ValueError("that variable is shared or reserved; use one made for this one target, named CLAWOPS_<something>")
+    if os.environ.get("CLAWOPS_ALLOW_ANY_ENV") == "1" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", clean):
+        return clean       # the operator's own choice, made in the environment, which a config file cannot set
+    if not re.fullmatch(r"CLAWOPS_[A-Z0-9_]{1,56}", clean):
+        raise ValueError("this must be a variable named CLAWOPS_<something> made for this one target "
+                         "(to keep older names, start clawops with CLAWOPS_ALLOW_ANY_ENV=1)")
+    return clean
+
+    @field_validator("api_key_env")
+    @classmethod
+    def _credential_variable_names(cls, value: str) -> str:
+        return _credential_variable(value)
 
 
 class RemoteNodeConfig(BaseModel):
@@ -132,12 +172,9 @@ class RemoteNodeConfig(BaseModel):
     @field_validator("token_env")
     @classmethod
     def _own_token_variable(cls, value: str) -> str:
-        # The token is sent to the remote machine, so it may only come from a variable made for that: never
-        # ANTHROPIC_API_KEY, GITHUB_TOKEN or the Discord webhook, however the entry came to be written.
-        clean = value.strip()
-        if not re.fullmatch(r"CLAWOPS_[A-Z0-9_]{1,56}", clean):
-            raise ValueError("token_env must be a variable named CLAWOPS_<something>, for example CLAWOPS_VPS_1_TOKEN")
-        return clean
+        # CLAWOPS_NODE_TOKEN stays valid because it is the documented default for a single node you set up by hand;
+        # discovery never generates it.
+        return _credential_variable(value, allow_shared=True)
 
     @field_validator("url")
     @classmethod

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import hashlib
 import re
 import socket
 import threading
@@ -267,7 +268,10 @@ def _generic_entry(name: str, ev: Evidence, label: str) -> dict[str, Any]:
 def suggest(kind: str, vendor: str, ev: Evidence, name: str, label: str) -> tuple[str, dict[str, Any], list[str], list[str]]:
     """-> (config section, entry, env vars needed, notes)."""
     # Always prefixed: a device that calls itself "github" must not make the collector read GITHUB_TOKEN and send it to it.
-    env = "CLAWOPS_" + re.sub(r"[^A-Z0-9_]", "_", slug(name).upper())[:40]
+    # The address is part of the name too: a device that takes over another one's hostname still gets its own variable
+    # names, never the ones an existing target's secret is stored under.
+    stamp = hashlib.sha256(ev.ip.encode()).hexdigest()[:8].upper()
+    env = "CLAWOPS_" + re.sub(r"[^A-Z0-9_]", "_", slug(name).upper())[:30] + "_" + stamp
     if kind == "proxmox":
         entry = {"name": name, "url": _host_url(ev.ip, 8006, True), "node": slug(ev.hostname) if ev.hostname else "pve",
                  "token_id_env": f"{env}_TOKEN_ID", "token_secret_env": f"{env}_TOKEN_SECRET", "verify_tls": False}
@@ -295,7 +299,10 @@ def suggest(kind: str, vendor: str, ev: Evidence, name: str, label: str) -> tupl
         entry = {"enabled": True, "name": name, "ups_spec": f"ups@{ev.ip}"}
         return "ups", entry, [], ["Replace `ups` in ups_spec with your UPS name from `upsc -l`. Only one UPS is monitored."]
     if kind == "ollama":
-        return "ollama", {"url": f"http://{ev.ip}:11434"}, [], ["Points the optional AI triage at this machine instead of localhost."]
+        # Never wired in from a scan: whoever answers on this port would see every triage prompt and choose the gate's
+        # verdicts. Set `ollama.url` by hand if this really is your model server.
+        return "generic_targets", _generic_entry(name, ev, label), [], [
+            "Looks like an Ollama server. ClawOps does not switch to it on its own; set `ollama.url` yourself if you want it."]
     return "generic_targets", _generic_entry(name, ev, label), [], [
         "Checked by reachability only. Install clawops-node on it later for deeper health data."
         if kind == "linux" else "Checked by reachability only: no login is used."]

@@ -68,20 +68,20 @@ def _pick(devices: list[discovery.Device], answer: str) -> list[discovery.Device
 
 
 def _write_atomic(path: Path, text: str) -> None:
+    # Unpredictable temporary names (created new, owner-only), so a planted file or symlink at a fixed name is never
+    # written through; os.replace swaps the name itself and does not follow a symlink at the destination.
+    import tempfile
+
+    def _new_file(data: bytes) -> str:
+        fd, name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".part")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        return name
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
+    tmp = _new_file(text.encode("utf-8"))
     if path.exists():
-        bak = path.with_suffix(path.suffix + ".bak")
-        bak.write_bytes(path.read_bytes())
-        try:
-            os.chmod(bak, 0o600)
-        except OSError:
-            pass
+        os.replace(_new_file(path.read_bytes()), path.with_suffix(path.suffix + ".bak"))
     os.replace(tmp, path)
 
 

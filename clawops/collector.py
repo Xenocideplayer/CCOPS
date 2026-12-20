@@ -6,6 +6,8 @@ import hashlib
 import logging
 import os
 import re
+import sqlite3
+import time
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 import subprocess
@@ -47,6 +49,14 @@ class PollCycleReport:
     lockdown_reasons: list[str] = field(default_factory=list)
 
 
+def _plain_markdown(text: str) -> str:
+    """Backslash-escape what Discord would treat as formatting or a link."""
+    return re.sub(r"([\\`*_~|>\[\]()<@])", r"\\\1", text)
+
+
+ALERT_COOLDOWN_S = 1800.0     # the same alert is posted again only after this long
+
+
 class CollectorEngine:
     """Orchestrates Tier-0 polling, Tier-0 scrubbing, and selective Tier-1 CPU triage."""
 
@@ -62,6 +72,7 @@ class CollectorEngine:
         self.triage_worker = triage_worker or Tier1TriageWorker(config.ollama)
         self._lockdown_fn = lockdown_fn or self._default_openshell_lockdown
         self._lockdown_active = False
+        self._last_alert: dict[str, tuple[str, float]] = {}      # target -> (state, when): one post per state per cooldown
 
     def _default_openshell_lockdown(self, reason: str) -> bool:
         """Hot-reload OpenShell sandbox to WAN2/UPS lockdown policy when configured (P1-1)."""
@@ -147,8 +158,11 @@ class CollectorEngine:
         ):
             logger.warning("Refusing non-Discord webhook URL for %s notification", target_id)
             return
-        safe_cause, _ = redact_text(brief.root_cause_hypothesis, self.config.redaction)
-        safe_action, _ = redact_text(brief.recommended_action, self.config.redaction)
+        safe_cause, _ = redact_text(brief.root_cause_hypothesis[:400], self.config.redaction)
+        safe_action, _ = redact_text(brief.recommended_action[:400], self.config.redaction)
+        # Text that came from a device or a model is shown as plain text: no links, formatting or quoting tricks.
+        safe_cause, safe_action = _plain_markdown(safe_cause), _plain_markdown(safe_action)
+        target_id = _plain_markdown(str(target_id)[:80])
         badge = "SECURITY ALERT (PROMPT INJECTION)" if brief.injection_detected else f"{brief.severity.upper()} INCIDENT"
         content = (
             f"**[ClawOps {badge}]** `{target_id}` ({brief.category})\n"
@@ -161,6 +175,15 @@ class CollectorEngine:
         except Exception:
             pass
 
+    @staticmethod
+    def _safely(fn, **kw):
+        """A locked or full database loses one reading, not the whole cycle (and with it monitoring)."""
+        try:
+            return fn(**kw)
+        except (sqlite3.Error, OSError) as exc:
+            logger.error("could not store a reading: %s", type(exc).__name__)
+            return None
+
     def _redacted_facts(self, details: object) -> list[dict]:
         """Facts are stored like any other text: secrets removed first (a remote machine chooses these words)."""
         facts = details.get("facts", []) if isinstance(details, dict) else []
@@ -170,7 +193,7 @@ class CollectorEngine:
                 f = dict(f)
                 for field in ("key", "label", "value"):
                     if isinstance(f.get(field), str):
-                        f[field], _ = redact_text(f[field], self.config.redaction)
+                        f[field], _ = redact_text(f[field][:200], self.config.redaction)
                 out.append(f)
         return out
 
@@ -199,10 +222,11 @@ class CollectorEngine:
                     status=HealthStatus.UNKNOWN,
                     summary=f"adapter poll error: {type(exc).__name__}: {str(exc)[:300]}",
                 )
-            scrubbed = scrub_logs([str(x)[:1000] for x in health.logs][:200], self.config.redaction)
+            scrubbed = scrub_logs([str(x)[:300] for x in health.logs][:40], self.config.redaction)
             safe_summary, _ = redact_text(health.summary[:1000], self.config.redaction)
 
-            self.store.record_snapshot(
+            self._safely(
+                self.store.record_snapshot,
                 target_id=health.target_id,
                 source=health.source,
                 status=health.status.value,
@@ -245,7 +269,8 @@ class CollectorEngine:
             dedup_key = hashlib.sha256(
                 f"{health.target_id}:{health.status.value}:{safe_summary}".encode("utf-8")
             ).hexdigest()[:12]
-            self.store.record_incident(
+            self._safely(
+                self.store.record_incident,
                 target_id=health.target_id,
                 severity=brief.severity,
                 category=brief.category,
@@ -258,7 +283,11 @@ class CollectorEngine:
             if brief.injection_detected:
                 report.injections_detected += 1
             report.triage_briefs[health.target_id] = brief
-            self._notify_discord_if_configured(health.target_id, brief)
+            now = time.monotonic()
+            if self._last_alert.get(health.target_id, ("", -1e9))[0] != dedup_key or \
+                    now - self._last_alert[health.target_id][1] > ALERT_COOLDOWN_S:
+                self._last_alert[health.target_id] = (dedup_key, now)
+                self._notify_discord_if_configured(health.target_id, brief)
 
         if report.lockdown_reasons:
             if not self._lockdown_active:

@@ -46,7 +46,8 @@ def _view(config: ClawOpsConfig, a: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key: str, enabled: bool) -> None:
+def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key, enabled: bool, rotate=None) -> None:
+    current = key if callable(key) else (lambda: key)
     fails: list[float] = []          # session-wide: a new made-up id gives a guesser nothing, and nothing resets it
     per_request: dict[str, list[float]] = {}
     lock = threading.Lock()
@@ -64,7 +65,7 @@ def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key: str
             raise HTTPException(404, "No such approval request.")
         with lock:
             now = time.monotonic()
-            if not hmac.compare_digest(body.key.encode(), key.encode()):
+            if not hmac.compare_digest(body.key.encode(), current().encode()):
                 # Only wrong keys count, and the right key is never turned away: someone spraying junk must not be
                 # able to lock the operator out. With a 64-bit key the cap exists to make guessing pointless.
                 fails[:] = [t for t in fails if now - t < LOCKOUT_S]
@@ -72,6 +73,11 @@ def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key: str
                 for gone in [i for i in per_request if i not in real]:
                     del per_request[gone]                       # bounded by the number of pending requests
                 mine = [t for t in (per_request.get(approval_id, []) if approval_id in real else []) if now - t < LOCKOUT_S]
+                if len(fails) >= MAX_BAD_KEYS_ALL and rotate is not None:
+                    rotate()                    # guessing stops paying off: the key being guessed no longer exists
+                    fails.clear()
+                    per_request.clear()
+                    raise HTTPException(429, "Too many wrong keys. A new key was printed in the terminal.")
                 if len(mine) >= MAX_BAD_KEYS or len(fails) >= MAX_BAD_KEYS_ALL:
                     raise HTTPException(429, "Too many wrong keys. Wait a minute.")
                 fails.append(now)

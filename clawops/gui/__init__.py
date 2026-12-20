@@ -11,6 +11,7 @@ from __future__ import annotations
 import hmac
 import re
 import secrets
+import sys
 import shutil
 import threading
 import time
@@ -425,6 +426,11 @@ def create_app(
 
     from clawops.gui import approval_routes
     from clawops.gui.setup_routes import register as register_setup
-    approval_routes.register(app, config, state.approvals, state.approval_key, approvals)
+    def _rotate_approval_key() -> None:
+        state.approval_key = secrets.token_hex(8)
+        print(f"Too many wrong approval keys: the key was changed. New approval key: {state.approval_key}",
+              file=sys.stderr, flush=True)
+
+    approval_routes.register(app, config, state.approvals, lambda: state.approval_key, approvals, _rotate_approval_key)
     register_setup(app, config, demo=state.demo is not None, scanner=scanner)
     return app

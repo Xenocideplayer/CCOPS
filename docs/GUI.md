@@ -93,3 +93,10 @@ Not tested here: a real screen reader (NVDA, VoiceOver, Orca) and real assistive
 - The 24-hour view samples whatever the store holds and is refreshed every 30 seconds.
 - One browser tab per operator is the intended use. There is no multi-user access control.
 - The terminal demo still uses the original node names. The GUI demo shows generic names.
+
+## Security notes
+
+- The access token is in the `#t=` part of the address printed in the terminal, never in the page. On a shared, multi-user machine start the GUI with `--no-open` and paste the address into your browser yourself: opening it automatically puts the address on a command line other users can see.
+- After 30 wrong approval keys in a minute (across all requests) the approval key is replaced and the new one is printed in the terminal, so guessing cannot succeed; the right key is never refused just because someone else sent junk.
+- A command that contains a secret-like value or hidden characters cannot be queued for approval, because the person approving would not see all of it.
+- The same alert is posted to Discord once per half hour while it stays the same; text that came from a device or a model is posted as plain text, with no links or formatting.

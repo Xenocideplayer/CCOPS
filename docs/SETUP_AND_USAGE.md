@@ -244,3 +244,7 @@ The collector unit is capped at 96 MB of memory and 15% CPU. The update timer ru
 | `policy lint` fails or `openshell` missing | Install the OpenShell CLI. The lint step is skipped without it, but live enforcement is then unproven. |
 | Updater tests fail on Windows | Symlink privilege. Run the suite in WSL or Linux. |
 | `privacy scan` fails | A real address or token is in a tracked file. Remove it, or mark a deliberate synthetic value with `# privacy-ok`. |
+
+## Secret variable names
+
+Every variable that holds a credential for a target (`token_env`, `token_id_env`, `token_secret_env`, `username_env`, `password_env`, `api_key_env`) must be named `CLAWOPS_<something>` and made for that one target, for example `CLAWOPS_VPS_1_TOKEN`. The old defaults (`PROXMOX_TOKEN_ID`, `PROXMOX_TOKEN_SECRET`, `BMC_USER`, `BMC_PASS`, `UNIFI_API_KEY`, `HEADSCALE_API_KEY`) still work. Anything else is refused, so a config file (for example one inside a project you cloned) cannot make ClawOps send `ANTHROPIC_API_KEY`, `GITHUB_TOKEN` or the Discord webhook to a machine. `CLAWOPS_NODE_TOKEN`, `CLAWOPS_DISCORD_WEBHOOK` and `CLAWOPS_CONFIG` can never be used for a target other than a single hand-written `remote_nodes` entry (`CLAWOPS_NODE_TOKEN` only). If you already use other names, either rename them or start clawops with `CLAWOPS_ALLOW_ANY_ENV=1` (set in the environment, which a config file cannot do). `clawops setup` generates names that include the device's address, so a new device can never be given the name of an existing target's secret.

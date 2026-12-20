@@ -111,6 +111,12 @@ class ApprovalQueue:
             raise ApprovalError("Only blocked commands need approval; safe commands never reach the queue.")
         if not command.strip() or len(command) > 500 or len(scope) > 200 or len(target) > 80:
             raise ApprovalError("Command, scope or target is empty or too long.")
+        # The person approving sees a cleaned, redacted copy. If cleaning changes anything, part of what would run is
+        # hidden from them (`token=$(curl ... | sh)` shows as `token=[REDACTED]`), so such a command is never queued.
+        if redact_text(command, self.config.redaction)[0] != command or any(
+                not ch.isprintable() and ch not in "\t" for ch in command):
+            raise ApprovalError("This command contains a secret-like value or hidden characters that would not be shown "
+                                "to the person approving it. Remove them and ask again.")
         ttl = max(30, min(int(ttl), 86400))
         fp = fingerprint(command, scope, target)
         now = time.time()

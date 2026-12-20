@@ -12,8 +12,8 @@ proxmox_targets: []
 #  - name: hv1
 #    url: https://192.0.2.11:8006
 #    node: hv1
-#    token_id_env: HV1_TOKEN_ID
-#    token_secret_env: HV1_TOKEN_SECRET
+#    token_id_env: CLAWOPS_HV1_TOKEN_ID
+#    token_secret_env: CLAWOPS_HV1_TOKEN_SECRET
 #    verify_tls: false
 
 # Server management controllers, any vendor: Redfish (iDRAC 7+, iLO 4+, Supermicro X11+, OpenBMC, Lenovo XCC)

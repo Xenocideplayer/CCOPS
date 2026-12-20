@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_snapshots_target_ts ON snapshots(target_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_snapshots_ts ON snapshots(ts);
 
 CREATE TABLE IF NOT EXISTS incidents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -122,9 +123,14 @@ class StateStore:
 
         from urllib.parse import unquote
 
+        budget = [100]                                        # strings per event: the work stays bounded however it is shaped
+
         def clean(value: Any) -> Any:
             if isinstance(value, str):
-                value = value[:2000]                          # bound the work before the regexes run
+                budget[0] -= 1
+                if budget[0] < 0:
+                    return ""
+                value = value[:500]                          # bound the work before the regexes run
                 decoded = unquote(value)                      # password%3Dx and pass%77ord=x must not slip through
                 if decoded != value and redact_text(decoded)[1]:
                     value = decoded
