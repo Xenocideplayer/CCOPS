@@ -17,6 +17,7 @@ from clawops.osinfo import Host, Plugin, plain, select
 
 MIN_TOKEN_LEN = 16            # same floor as clawops-node
 CACHE_S = 5.0                 # one reading is shared this long
+MAX_REQUEST_BYTES = 8192       # whole request, request line plus headers
 MAX_CONNECTIONS = 64          # open connections, authenticated or not; more are closed at once
 MAX_CONCURRENT = 8            # requests being served at once; extra callers get 503, not a queue
 REQUEST_TIMEOUT_S = 5.0       # one read may stall this long
@@ -102,6 +103,32 @@ class Reader:
             return self._body
 
 
+class _Capped:
+    """Reads at most `limit` bytes in total from a request. http.server would accept 100 header lines of 64 KB each
+    before authentication; this stops an unauthenticated client holding megabytes per connection."""
+
+    def __init__(self, raw, limit: int) -> None:
+        self._raw, self._left = raw, limit
+
+    def readline(self, size: int = -1) -> bytes:
+        n = self._left if size is None or size < 0 else min(size, self._left)
+        data = self._raw.readline(n)
+        self._left -= len(data)
+        return data
+
+    def read(self, size: int = -1) -> bytes:
+        n = self._left if size is None or size < 0 else min(size, self._left)
+        data = self._raw.read(n)
+        self._left -= len(data)
+        return data
+
+    def close(self) -> None:
+        self._raw.close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._raw, name)
+
+
 def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | None = None,
                 os_host: Host | None = None) -> ThreadingHTTPServer:
     token = (token or "").strip()
@@ -121,6 +148,7 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
 
         def setup(self) -> None:
             super().setup()
+            self.rfile = _Capped(self.rfile, MAX_REQUEST_BYTES)
             # A read timeout alone lets a client drip one byte at a time forever. This closes the connection once
             # CONNECTION_DEADLINE_S has passed no matter what.
             self._timer = threading.Timer(CONNECTION_DEADLINE_S, self._cut)
@@ -150,7 +178,8 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
             if allow:
                 self.send_header("Allow", "GET")
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":                  # a reply to HEAD carries headers only
+                self.wfile.write(body)
 
         def _authorised(self) -> bool:
             try:
@@ -194,8 +223,16 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
-        allow_reuse_address = True
+        # On Windows SO_REUSEADDR lets another program bind a port that is already listening, and so receive some of
+        # the collector's connections (and the bearer token). Windows gets an exclusive bind instead.
+        allow_reuse_address = os.name != "nt"
         request_queue_size = 16
+
+        def server_bind(self) -> None:
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if os.name == "nt" and exclusive is not None:
+                self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            super().server_bind()
 
         def handle_error(self, *_: object) -> None:       # a broken client is not an event
             return

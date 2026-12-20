@@ -119,5 +119,8 @@ class RemoteNodeAdapter:
         if status == HealthStatus.HEALTHY:
             summary = plain(next((f["value"] for f in facts if f["key"] == "os" and isinstance(f["value"], str)), "reachable"), 60)
         else:
-            summary = "; ".join(problems) or plain(doc.get("status") if isinstance(doc.get("status"), str) else "unknown status", 40)
-        return self._result(status, summary, metrics=metrics, details={"facts": facts})
+            # The summary reaches the triage prompt as trusted context, so it never carries text the node chose.
+            # What the node says about itself goes in logs, which are scrubbed and marked untrusted downstream.
+            summary = f"remote node reports {status.value}" + (f" ({len(problems)} problem{'s' if len(problems) != 1 else ''})" if problems else "")
+        logs = [] if status == HealthStatus.HEALTHY else problems
+        return self._result(status, summary, metrics=metrics, logs=logs, details={"facts": facts})
