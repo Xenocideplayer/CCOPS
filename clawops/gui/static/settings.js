@@ -90,7 +90,10 @@
   /* Convert "72.5 °C" style numbers inside server-provided text. Only a number directly followed by °C is touched. */
   function convertTempText(text, unit) {
     if (unit !== 'f' || typeof text !== 'string') return text;
-    return text.replace(/(-?\d+(?:\.\d+)?)\s?°\s?C\b/g, (_, n) => `${Math.round(toF(parseFloat(n)) * 10) / 10} °F`);
+    const f = (n) => Math.round(toF(parseFloat(n)) * 10) / 10;
+    /* "10-20 °C" is a range, not 10 minus 20. A leading minus only counts as a sign when it is not glued to a number. */
+    return text.replace(/(?<![\d.])(-?\d+(?:\.\d+)?)(?:\s?[-\u2013]\s?(\d+(?:\.\d+)?))?\s?°\s?C\b/g,
+      (_, a, b) => (b === undefined ? `${f(a)} °F` : `${f(a)}-${f(b)} °F`));
   }
 
   const pad = (n) => String(n).padStart(2, '0');
@@ -125,7 +128,10 @@
   /* Mask the last two parts of an IPv4 address. Used when a screen is shared or recorded. */
   function maskAddress(text) {
     if (typeof text !== 'string') return text;
-    return text.replace(/\b(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}\b/g, '$1.•••.•••');
+    return text.replace(/\b(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}\b/g, '$1.•••.•••')
+      /* IPv6 and MAC-style groups. Needs 2+ colons and a hex letter or "::", so clock times (12:05:09) and ratios survive. */
+      .replace(/(?<![\w:])[0-9a-f:]{2,39}(?![\w:])/gi,
+        (m) => ((m.match(/:/g) || []).length >= 2 && (/[a-f]/i.test(m) || m.includes('::')) ? `${m.split(':')[0]}:•••` : m));
   }
 
   const api = { KEY, PAGES, SCHEMA, defaults, sanitize, parse, load, save, serialise, resolve, temp, tempUnit,

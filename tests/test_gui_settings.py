@@ -70,6 +70,9 @@ r.temp_text = S.convertTempText('Peak 100 °C, fan 72.5°C ok', 'f') === 'Peak 2
 r.temp_text_leaves_other_numbers = S.convertTempText('12 C 40% 3 CPUs 90 degrees', 'f') === '12 C 40% 3 CPUs 90 degrees' && S.convertTempText('80 °C', 'c') === '80 °C';
 r.temp_text_non_string = S.convertTempText(5, 'f') === 5;
 
+r.temp_range = S.convertTempText('range 10-20°C', 'f') === 'range 50-68 °F' && S.convertTempText('10 – 20 °C', 'f') === '50-68 °F';
+r.temp_negative = S.convertTempText('now -5°C', 'f') === 'now 23 °F' && S.convertTempText('(-40 °C)', 'f') === '(-40 °F)';
+r.temp_decimal_not_split = S.convertTempText('v1.5-2 C 21.5 °C', 'f') === 'v1.5-2 C 70.7 °F';
 const ts = Date.UTC(2026, 11, 20, 15, 4, 9) / 1000;
 r.clock_utc = S.clockText(ts, 'utc') === '15:04:09 UTC' && S.clockText(ts, 'utc', false) === '15:04 UTC';
 const noon = Date.UTC(2026, 11, 20, 0, 5, 0) / 1000, midnight12 = Date.UTC(2026, 11, 20, 12, 5, 0) / 1000;
@@ -86,7 +89,11 @@ r.health_changes_bounded = (() => { const p = [], n = []; for (let i = 0; i < 30
   const c = S.healthChanges(p, n); return c.length === 6 && /25 more/.test(c[5]); })();
 r.health_changes_bad_input = S.healthChanges(null, []).length === 0 && S.healthChanges([], undefined).length === 0;
 
-r.mask = S.maskAddress('node at 192.168.4.20 and 10.0.0.5:22') === 'node at 192.168.•••.••• and 10.0.•••.•••:22' && S.maskAddress('v1.2.3') === 'v1.2.3' && S.maskAddress(7) === 7;
+r.mask = S.maskAddress('node at 192.168.4.20 and 10.0.0.5:22') === 'node at 192.168.•••.••• and 10.0.•••.•••:22' && S.maskAddress('v1.2.3') === 'v1.2.3' && S.maskAddress(7) === 7; // privacy-ok
+r.mask_ipv6 = S.maskAddress('host fe80::1ff:fe23:4567:890a up') === 'host fe80:••• up' && S.maskAddress('2001:db8::1') === '2001:•••';
+r.mask_mac = S.maskAddress('mac aa:bb:cc:dd:ee:ff ok') === 'mac aa:••• ok'; // privacy-ok
+r.mask_leaves_times_alone = S.maskAddress('updated 12:05:09 and 10:11') === 'updated 12:05:09 and 10:11' && S.maskAddress('ratio 3:2') === 'ratio 3:2';
+r.mask_idempotent = S.maskAddress(S.maskAddress('10.1.2.3 fe80::1')) === S.maskAddress('10.1.2.3 fe80::1'); // privacy-ok
 console.log(JSON.stringify(r));
 """
 
@@ -215,28 +222,75 @@ def test_colour_safe_palette_is_distinct_from_red_green():
     assert b > g > 0 and b > r, "ok must be blue, not green"
 
 
-def test_contrast_ratios_meet_wcag_for_both_themes():
+def _lum(hexv):
+    c = [int(hexv[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    c = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+
+def _ratio(a, b):
+    la, lb = sorted((_lum(a), _lum(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+
+
+def _blend(fg, alpha, bg):
+    f, b = [int(fg[i:i + 2], 16) for i in (1, 3, 5)], [int(bg[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(f[i] * alpha + b[i] * (1 - alpha)) for i in range(3))
+
+
+def _vars(block):
+    out = {}
+    for name, value in re.findall(r"--([\w-]+):(#[0-9a-fA-F]{3,6})\b", block):
+        if len(value) == 4:
+            value = "#" + "".join(ch * 2 for ch in value[1:])
+        out[name] = value
+    return out
+
+
+def _soft(block, name):
+    m = re.search(rf"--{name}-soft:rgba\(\d+,\d+,\d+,([.\d]+)\)", block)
+    return float(m.group(1))
+
+
+def _themes():
     css = read("app.css")
+    return {"dark": re.search(r":root\{([^}]*)\}", css, re.S).group(1),
+            "light": re.search(r'\[data-theme="light"\]\{([^}]*)\}', css, re.S).group(1)}
 
-    def lum(hexv):
-        c = [int(hexv[i:i + 2], 16) / 255 for i in (1, 3, 5)]
-        c = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
-        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 
-    def ratio(a, b):
-        la, lb = sorted((lum(a), lum(b)), reverse=True)
-        return (la + 0.05) / (lb + 0.05)
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_contrast_ratios_meet_wcag(theme):
+    block = _themes()[theme]
+    v = _vars(block)
+    assert _ratio(v["text"], v["bg"]) >= 7 and _ratio(v["text"], v["surface"]) >= 7
+    assert _ratio(v["muted"], v["surface"]) >= 4.5, "secondary text"
+    assert _ratio(v["faint"], v["surface"]) >= 4.5, "tertiary text is real text too"
+    for status in ("ok", "warn", "bad", "unk"):
+        # status pills are small text on their own tinted background
+        tint = _blend(v[status], _soft(block, status), v["surface"])
+        assert _ratio(v[status], tint) >= 4.5, f"{theme} {status} pill text on its tint"
+    assert _ratio(v["accent"], v["surface"]) >= 3
 
-    blocks = {"dark": re.search(r":root\{([^}]*)\}", css, re.S),
-              "light": re.search(r'\[data-theme="light"\]\{([^}]*)\}', css, re.S)}
-    for name, m in blocks.items():
-        assert m, name
-        v = dict(re.findall(r"--([\w-]+):(#[0-9a-fA-F]{6})\b", m.group(1)))
-        assert ratio(v["text"], v["bg"]) >= 7, f"{name} body text"
-        assert ratio(v["text"], v["surface"]) >= 7, f"{name} text on cards"
-        assert ratio(v["muted"], v["surface"]) >= 4.5, f"{name} secondary text"
-        for status in ("ok", "warn", "bad", "accent"):
-            assert ratio(v[status], v["surface"]) >= 3, f"{name} {status} on card (non-text 3:1)"
+
+def test_colour_safe_and_high_contrast_palettes_meet_wcag():
+    css = read("app.css")
+    for theme, surface, bg in (("dark", "#111a2e", "#080d1a"), ("light", "#ffffff", "#eef1f8")):
+        sel = r'\[data-cs="1"\]' + ("" if theme == "dark" else r"\[data-theme=light\]")
+        block = re.search(sel + r"\{([^}]*)\}", css).group(1)
+        v = _vars(block)
+        for status in ("ok", "warn", "bad"):
+            tint = _blend(v[status], _soft(block, status), surface)
+            assert _ratio(v[status], tint) >= 4.5, f"colour-safe {theme} {status}"
+    for theme, rule, surface in (("dark", r"\[data-contrast=high\]", "#111a2e"), ("light", r"\[data-contrast=high\]\[data-theme=light\]", "#ffffff")):
+        v = _vars(re.search(rule + r"\{([^}]*)\}", css).group(1))
+        assert _ratio(v["text"], surface) >= 12 and _ratio(v["muted"], surface) >= 7 and _ratio(v["faint"], surface) >= 7
+
+
+def test_every_pill_class_has_a_colour_safe_shape():
+    css = read("app.css")
+    classes = set(re.findall(r"\.pill\.([\w-]+)", css.split("/* Colour-blind safe")[0]))
+    shaped = set(re.findall(r'\[data-cs="1"\] \.pill\.([\w-]+)::before', css))
+    assert classes - {"plain"} <= shaped, classes - shaped - {"plain"}
 
 
 def test_high_contrast_theme_is_stronger_than_default():
@@ -252,7 +306,6 @@ def test_settings_page_is_wired():
                 "landing", "maskAddresses", "shortcuts", "announce", "focusRing"):
         assert f"['{key}'," in js, f"no control for {key}"
     assert "role: 'switch'" in js
-    assert "for: id" in js, "every control needs a label"
 
 
 def test_every_setting_has_a_control_and_schema_entry():
@@ -317,3 +370,26 @@ def test_settings_api_does_not_exist(client):
 def test_settings_page_needs_no_new_server_route(client):
     posts = {r.path for r in client.app.routes if "POST" in getattr(r, "methods", set())}
     assert not any("setting" in p or "pref" in p for p in posts)
+
+
+def test_every_aria_reference_in_the_page_is_a_single_valid_id():
+    js = read("app.js")
+    assert "aria-labelledby': `set-${slug(title)}`" in js and "const slug = " in js
+    # ids built from titles must never contain spaces (aria-labelledby is a space-separated list)
+    assert not re.search(r"id: `[^`]*\$\{title\}", js)
+
+
+def test_temp_and_address_filter_covers_every_string():
+    js = read("app.js")
+    assert "function shown(" in js
+    assert js.count("shown(") >= 4, "text, title, aria-label and text nodes must all pass through it"
+    assert "k === 'title' || k === 'aria-label'" in js
+
+
+def test_focus_returns_to_the_node_not_a_stale_button():
+    js = read("app.js")
+    assert "drawerOpener = id" in js and "data-node" in js and "CSS.escape(drawerOpener)" in js
+
+
+def test_page_lookup_ignores_prototype_names():
+    assert "Object.hasOwn(PAGES, id)" in read("app.js")

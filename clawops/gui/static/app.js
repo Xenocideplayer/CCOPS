@@ -8,20 +8,27 @@ const TOKEN = document.querySelector('meta[name="clawops-token"]').content;
 const $ = (sel, root = document) => root.querySelector(sel);
 
 /* ---------- tiny DOM helpers ---------- */
+/* Every string shown on the page passes through here, so unit and address preferences cannot be missed. */
+function shown(v) {
+  const text = String(v);
+  const p = S.prefs;
+  if (!p || (p.temp === 'c' && !p.maskAddresses)) return text;
+  return disp(text);
+}
 function apply(el, attrs) {
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v === null || v === undefined || v === false) continue;
     if (k === 'class') el.setAttribute('class', v);
-    else if (k === 'text') el.textContent = v;
+    else if (k === 'text') el.textContent = shown(v);
     else if (k === 'style') Object.assign(el.style, v);
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else el.setAttribute(k, v === true ? '' : v);
+    else el.setAttribute(k, v === true ? '' : (k === 'title' || k === 'aria-label') ? shown(v) : v);
   }
 }
 function add(el, kids) {
   for (const k of kids.flat(Infinity)) {
     if (k === null || k === undefined || k === false) continue;
-    el.append(k.nodeType ? k : document.createTextNode(String(k)));
+    el.append(k.nodeType ? k : document.createTextNode(shown(k)));
   }
   return el;
 }
@@ -114,12 +121,13 @@ function setPref(key, value, repaint = true) {
   CS.save(localStorage, S.prefs);
   applyPrefs();
   if (repaint) { charts.forEach((o, el) => drawChart(el, o)); if (S.data && current) current.update(S.data); updateLive(); }
+  if (key === 'refresh') refresh();            // restart the poll loop at the new interval (or stop it)
 }
-const disp = (text) => { let s = CS.convertTempText(text, S.prefs.temp); if (S.prefs.maskAddresses) s = CS.maskAddress(s); return s; };
+function disp(text) { let s = CS.convertTempText(text, S.prefs.temp); if (S.prefs.maskAddresses) s = CS.maskAddress(s); return s; }
 function announce(msg) {
   if (!S.prefs.announce || !msg) return;
   const a = $('#announcer'); a.textContent = '';
-  setTimeout(() => { a.textContent = msg; }, 50);
+  setTimeout(() => { a.textContent = disp(msg); }, 50);
 }
 
 /* ---------- formatting ---------- */
@@ -231,6 +239,14 @@ const chartObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(
     o.raf = requestAnimationFrame(() => drawChart(e.target, o));
   }
 }) : null;
+function chartSummary(o) {
+  const vals = (o.series || []).flatMap((sr) => (sr.v || []).filter((v) => typeof v === 'number'));
+  const name = o.label || 'Graph';
+  if (!vals.length) return `${name}: no data yet`;
+  const u = o.unit === '°C' ? CS.tempUnit(S.prefs.temp) : (o.unit || ''), cv = (v) => o.unit === '°C' ? CS.temp(v, S.prefs.temp) : v;
+  const first = o.series[0].v.filter((v) => typeof v === 'number');
+  return `${name}: latest ${fmt(cv(first[first.length - 1]), 1)}${u}, lowest ${fmt(cv(Math.min(...vals)), 1)}${u}, highest ${fmt(cv(Math.max(...vals)), 1)}${u}`;
+}
 function chart(el, opts) {
   charts.set(el, opts);
   if (opts.fit && chartObserver) chartObserver.observe(el);
@@ -256,7 +272,7 @@ function drawChart(el, o) {
   }
   if (o.ymin !== undefined) lo = o.ymin;
   const Y = (v) => T + (1 - (v - lo) / (hi - lo || 1)) * (H - T - B);
-  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', height: H, role: 'img', 'aria-label': o.label || 'chart' });
+  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', height: H, role: 'img', 'aria-label': chartSummary(o) });
   for (let i = 0; i <= 4; i++) {
     const v = lo + ((hi - lo) * i) / 4, y = Y(v);
     svg.append(s('line', { class: 'grid-l', x1: L, x2: W - R, y1: y, y2: y }),
@@ -321,8 +337,8 @@ function drawChart(el, o) {
     });
     tip.classList.add('on');
     const w = tip.offsetWidth;
-    const left = (x / W) * box.width;
-    tip.style.left = `${left > box.width - w - 24 ? left - w - 14 : left + 14}px`;
+    const bw = box.width / (S.prefs.textSize / 100), left = (x / W) * bw;     // CSS pixels, not zoomed screen pixels
+    tip.style.left = `${left > bw - w - 24 ? left - w - 14 : left + 14}px`;
     tip.style.top = '8px';
   };
   hit.addEventListener('mousemove', show);
@@ -389,7 +405,7 @@ function buildNav() {
   }
 }
 function go(id) {
-  if (!PAGES[id]) id = 'overview';
+  if (!Object.hasOwn(PAGES, id)) id = 'overview';
   S.page = id;
   if (location.hash !== `#/${id}`) history.replaceState(null, '', `#/${id}`);
   for (const b of $('#nav').children) { if (b.dataset.page === id) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); }
@@ -536,7 +552,8 @@ function snapGrid(key, defs) {
     ev.preventDefault(); ev.stopPropagation();
     const d = byId.get(id), el = d.el, origin = items.find((i) => i.id === id);
     const g = grid.getBoundingClientRect();
-    const stepX = (g.width - GRID.gap * (GRID.cols - 1)) / GRID.cols + GRID.gap, stepY = GRID.row + GRID.gap;
+    const z = S.prefs.textSize / 100;           // the page is zoomed; pointer maths is in screen pixels, grid sizes in CSS pixels
+    const stepX = (g.width - GRID.gap * z * (GRID.cols - 1)) / GRID.cols + GRID.gap * z, stepY = (GRID.row + GRID.gap) * z;
     const box = el.getBoundingClientRect(), x0 = ev.clientX, y0 = ev.clientY;
     const ghost = h('div', { class: 'ghost' }); grid.append(ghost);
     el.classList.add('dragging');
@@ -548,12 +565,12 @@ function snapGrid(key, defs) {
       const dx = e.clientX - x0, dy = e.clientY - y0;
       const next = items.map((i) => ({ ...i })), m = next.find((i) => i.id === id);
       if (mode === 'move') {
-        el.style.transform = `translate(${dx}px,${dy}px)`;
+        el.style.transform = `translate(${dx / z}px,${dy / z}px)`;
         m.x = L.clamp(Math.round((box.left + dx - g.left) / stepX), 0, GRID.cols - m.w);
         m.y = Math.max(0, Math.round((box.top + dy - g.top) / stepY));
       } else {
-        m.w = L.clamp(Math.round((box.width + dx + GRID.gap) / stepX), d.minW, GRID.cols - m.x);
-        m.h = L.clamp(Math.round((box.height + dy + GRID.gap) / stepY), d.minH, 40);
+        m.w = L.clamp(Math.round((box.width + dx + GRID.gap * z) / stepX), d.minW, GRID.cols - m.x);
+        m.h = L.clamp(Math.round((box.height + dy + GRID.gap * z) / stepY), d.minH, 40);
       }
       L.settle(next, m);
       preview = next; showGhost(m);
@@ -694,7 +711,7 @@ MOUNT.overview = (root) => {
       const pw = sum('power_watts'); gauges.pwr.set(pw, pw && pw > 600 ? niceMax(pw * 1.2) : 600);
       gauges.fan.set(maxOf('max_fan_rpm')); gauges.bat.set(st.battery_pct);
       const bad = d.nodes.filter((n) => n.health !== 'healthy').sort((a, b) => (RANK[a.health] ?? 4) - (RANK[b.health] ?? 4));
-      attention.replaceChildren(...(bad.length ? bad.map((n) => h('button', { class: 'item', type: 'button', onclick: () => openNode(n.id) },
+      attention.replaceChildren(...(bad.length ? bad.map((n) => h('button', { class: 'item', type: 'button', 'data-node': n.id, onclick: () => openNode(n.id) },
         pill(n.health), h('div', { class: 'grow' }, h('div', { class: 't1', text: `${n.n}. ${n.id}` }), h('div', { class: 't2', text: disp(n.summary) })),
         h('span', { class: 'when', text: `${n.age_s}s` })))
         : [empty(total ? 'Everything reports healthy' : 'Waiting for the first poll', total ? 'No node needs attention.' : 'Readings appear within a few seconds.', 'check')]));
@@ -758,6 +775,7 @@ MOUNT.approvals = (root) => {
 };
 
 /* Settings */
+const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 MOUNT.settings = (root) => {
   const sections = [
     ['Appearance', 'How the dashboard looks.', [
@@ -780,12 +798,12 @@ MOUNT.settings = (root) => {
     ['Behaviour', 'What the dashboard does.', [
       ['refresh', 'Refresh interval', 'select', [[2, 'Every 2 seconds'], [5, 'Every 5 seconds'], [15, 'Every 15 seconds'], [60, 'Every minute'], [0, 'Paused']], 'How often the page asks for new readings.'],
       ['landing', 'Start on', 'select', CS.SCHEMA.landing.choices.map((id) => [id, PAGES[id].label]), 'The page that opens first.'],
-      ['maskAddresses', 'Hide the end of IP addresses', 'switch', null, 'Shows 192.168.•••.••• style addresses, for screen sharing and recordings.'],
+      ['maskAddresses', 'Hide the end of IP addresses', 'switch', null, 'Hides the end of IPv4 addresses and the rest of IPv6 and MAC-style addresses everywhere, for screen sharing. Device names are not hidden.'],
     ]],
   ];
   const controls = new Map();
-  const card = (title, sub, rows) => h('section', { class: 'card', 'aria-labelledby': `set-${title}` },
-    h('div', { class: 'card-h' }, h('div', {}, h('h2', { id: `set-${title}`, text: title }), h('p', { class: 'sub', text: sub }))),
+  const card = (title, sub, rows) => h('section', { class: 'card', 'aria-labelledby': `set-${slug(title)}` },
+    h('div', { class: 'card-h' }, h('div', {}, h('h2', { id: `set-${slug(title)}`, text: title }), h('p', { class: 'sub', text: sub }))),
     h('div', { class: 'setrows' }, rows.map(([key, label, kind, opts, help]) => {
       const id = `pref-${key}`, hid = `${id}-h`;
       let ctl;
@@ -814,11 +832,11 @@ MOUNT.settings = (root) => {
         h('button', { class: 'btn primary', type: 'button', text: 'Apply pasted settings', onclick: () => {
           const r = CS.parse(io.value);
           if (!r.ok) { msg.textContent = 'That is not valid settings text. Nothing changed.'; return; }
-          S.prefs = r.settings; CS.save(localStorage, S.prefs); applyPrefs(); sync(); msg.textContent = 'Applied.';
+          S.prefs = r.settings; CS.save(localStorage, S.prefs); applyPrefs(); sync(); refresh(); msg.textContent = 'Applied.';
           charts.forEach((o, el) => drawChart(el, o)); if (S.data && current) current.update(S.data);
         } }),
         h('button', { class: 'btn', type: 'button', text: 'Reset everything to defaults', onclick: () => {
-          S.prefs = CS.defaults(); CS.save(localStorage, S.prefs); applyPrefs(); sync(); msg.textContent = 'Back to the defaults.';
+          S.prefs = CS.defaults(); CS.save(localStorage, S.prefs); applyPrefs(); sync(); refresh(); msg.textContent = 'Back to the defaults.';
           charts.forEach((o, el) => drawChart(el, o));
         } })),
       msg));
@@ -834,20 +852,20 @@ MOUNT.setup = (root) => {
   const stopBtn = h('button', { class: 'btn', type: 'button', hidden: true, onclick: () => api('/api/setup/cancel', {}).then(paint) }, 'Stop');
   const bar = h('div', { class: 'prog', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('i'));
   const phase = h('div', { class: 'sub' });
-  const maskBox = h('input', { type: 'checkbox', onchange: (e) => { st.mask = e.target.checked; paintDevices(); } });
+  const maskBox = h('input', { type: 'checkbox', checked: S.prefs.maskAddresses, onchange: (e) => { setPref('maskAddresses', e.target.checked, false); paintDevices(); } });
   const configured = h('div', { class: 'list' });
   const found = h('div', { class: 'devs' });
   const buildBtn = h('button', { class: 'btn primary', type: 'button', disabled: true, onclick: () => build() }, 'Build my config');
   const out = h('div');
   const stepper = h('ol', { class: 'steps' }, ['Scan', 'Choose', 'Connect', 'Save'].map((x, i) => h('li', { 'data-s': i + 1 }, h('b', { text: String(i + 1) }), x)));
   const setStep = (n) => stepper.querySelectorAll('li').forEach((li) => li.classList.toggle('on', +li.dataset.s <= n));
-  const addr = (ip) => (st.mask ? ip.split('.').map((x, i) => (i < 2 ? 'x' : x)).join('.') : ip);
+  const addr = (ip) => ip;   // the global text filter hides address endings when the Settings option is on
 
   root.append(
     h('div', { class: 'card' }, stepper),
     h('div', { class: 'card', style: { marginTop: '18px' } },
       h('div', { class: 'card-h' }, h('h2', { text: '1. Find your devices' }),
-        h('label', { class: 'chk' }, maskBox, 'Hide the first two address parts (for screenshots)')),
+        h('label', { class: 'chk' }, maskBox, 'Hide the end of addresses (same as the Settings option)')),
       h('p', { class: 'muted', text: 'The scan checks a short list of ports and reads each device’s public front page. It never logs in and never changes anything. Only private network ranges are allowed.' }),
       h('div', { class: 'row-f' }, netInput, scanBtn, stopBtn), bar, phase),
     h('div', { class: 'card', style: { marginTop: '18px' } },
@@ -956,8 +974,8 @@ MOUNT.nodes = (root) => {
     if (S.filter.sort === 'health') list = [...list].sort((a, b) => (RANK[a.health] ?? 4) - (RANK[b.health] ?? 4) || a.n - b.n);
     if (S.filter.sort === 'name') list = [...list].sort((a, b) => a.id.localeCompare(b.id));
     if (!list.length) { grid.replaceChildren(h('div', { class: 'card', style: { gridColumn: '1/-1' } }, empty('No nodes match', 'Clear the search or choose another filter.', 'search'))); return; }
-    grid.replaceChildren(...list.map((n) => h('button', { class: `node ${cls(n.health)}`, type: 'button', onclick: () => openNode(n.id),
-      'aria-label': `${n.id}, ${n.health}` },
+    grid.replaceChildren(...list.map((n) => h('button', { class: `node ${cls(n.health)}`, type: 'button', 'data-node': n.id, onclick: () => openNode(n.id),
+      'aria-label': `${n.id}, ${n.health}. ${n.summary}. ${n.source}, updated ${n.age_s} seconds ago` },
       h('div', { class: 'top' }, h('div', { class: 'name' }, h('span', { class: 'idx', text: n.n }), n.id), pill(n.health)),
       h('div', { class: 'sum', text: disp(n.summary) }),
       sparkline(n.spark, HEALTH_COLOR[label(n)] || 'var(--accent)'),
@@ -1144,7 +1162,7 @@ function toggleHelp(force) {
   }
 }
 function openNode(id) {
-  drawerOpener = document.activeElement;
+  drawerOpener = id;                  // remember which node, not the button: lists are rebuilt on every poll
   S.sel = id; S.hist = null; S.histAt = 0; S.inspect = null;
   $('#scrim').hidden = false;
   const dr = $('#drawer'); dr.setAttribute('aria-hidden', 'false'); dr.classList.add('open');
@@ -1154,7 +1172,8 @@ function openNode(id) {
 function closeNode() {
   S.sel = null; $('#scrim').hidden = true;
   const dr = $('#drawer'); dr.classList.remove('open'); dr.setAttribute('aria-hidden', 'true');
-  if (drawerOpener && document.contains(drawerOpener) && drawerOpener.focus) drawerOpener.focus();
+  const back = drawerOpener && document.querySelector(`[data-node="${CSS.escape(drawerOpener)}"]`);
+  (back || $('#view')).focus({ preventScroll: true });
   drawerOpener = null;
 }
 let drawerBuilt = null;
@@ -1231,7 +1250,7 @@ document.addEventListener('keydown', (e) => {
   if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
   const pages = Object.keys(PAGES);
   if (e.key === '?') { e.preventDefault(); toggleHelp(); return; }
-  if (!S.prefs.shortcuts) return;
+  if (!$('#help').hidden || !S.prefs.shortcuts) return;
   if (/^[1-8]$/.test(e.key)) go(pages[+e.key - 1]);
   if (e.key === 'r') pollNow();
   if (e.key === '/' && S.page === 'nodes') { e.preventDefault(); $('#view input[type=search]').focus(); }
@@ -1241,9 +1260,13 @@ $('#scrim').addEventListener('click', closeNode);
 $('#poll').addEventListener('click', pollNow);
 $('#poll-ic').append(icon('refresh', 17));
 $('#theme').addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
-$('#refresh').addEventListener('change', (e) => { setPref('refresh', +e.target.value, false); refresh(); });
+$('#refresh').addEventListener('change', (e) => { setPref('refresh', +e.target.value, false); });
 window.addEventListener('hashchange', () => go(location.hash.replace('#/', '')));
 setInterval(updateLive, 1000);
+for (const q of ['(prefers-color-scheme: light)', '(prefers-contrast: more)', '(prefers-reduced-motion: reduce)']) {
+  const m = window.matchMedia && window.matchMedia(q);
+  if (m && m.addEventListener) m.addEventListener('change', () => { applyPrefs(); charts.forEach((o, el) => drawChart(el, o)); });
+}
 
 (async () => {
   applyPrefs();
