@@ -1,6 +1,6 @@
 # CCOPS Setup and Usage Guide
 
-How to install ClawCenterOPS (`clawops`), configure it for a lab, and use every command. For the real-hardware test plan see [HARDWARE_TESTING.md](HARDWARE_TESTING.md). For the shortest path to a first read-only poll of Proxmox, iDRAC 8 and UniFi see [LOCAL_HARDWARE_SETUP.md](LOCAL_HARDWARE_SETUP.md).
+How to install ClawCenterOPS (`clawops`), configure it for a lab, and use every command. For the real-hardware test plan see [HARDWARE_TESTING.md](HARDWARE_TESTING.md). For the shortest path to a first read-only poll of a Proxmox host, a Redfish BMC and UniFi see [LOCAL_HARDWARE_SETUP.md](LOCAL_HARDWARE_SETUP.md).
 
 > **Privacy rule:** never commit real LAN or tailnet IPs, MACs, Dell Service Tags, hostnames, tokens or raw hardware captures. Real config lives in gitignored `config/clawops.local.yaml`, secrets live outside the repo, and raw captures live in gitignored `captures/raw/`. Run `python tests/privacy_scan.py` before every commit.
 
@@ -25,7 +25,7 @@ Hardware access is **read-only by design**. There is no code path that powers, r
 | --- | --- |
 | Python 3.11 or newer and [uv](https://docs.astral.sh/uv/) | `uv sync --frozen` installs everything pinned in `uv.lock`. |
 | Linux for hardware work | The updater tests and several probes need symlinks and Linux tools. On Windows use WSL Ubuntu. |
-| `ipmitool` | Only for IPMI targets such as a Dell R710 (iDRAC 6). |
+| `ipmitool` | Only for IPMI targets, which are older BMCs without Redfish (for example Dell iDRAC 6). |
 | Ollama | Optional. Tier-1 triage uses `qwen2.5:1.5b` and the gatekeeper judge uses `qwen2.5:3b`, both pinned to CPU. Everything works without it using `--no-llm`. |
 | NVIDIA OpenShell and Podman | Optional. Needed only to render and lint policies, run `clawops doctor` fully, or run the sandbox demo. |
 | `upsc` (NUT), `perccli`, `smartctl` | Optional. Only for the opt-in UPS and storage probes. |
@@ -88,8 +88,6 @@ export PROXMOX_TOKEN_ID="clawops@pve!ro"
 export PROXMOX_TOKEN_SECRET="replace-me"
 export BMC_USER="clawops-ro"
 export BMC_PASS="replace-me"
-export R710_IPMI_USER="clawops-ro"
-export R710_IPMI_PASS="replace-me"
 export UNIFI_API_KEY="replace-me"
 export CLAWOPS_NODE_TOKEN="replace-with-at-least-16-random-chars"
 EOF
@@ -104,7 +102,7 @@ Generate a token with `python -c "import secrets; print(secrets.token_hex(24))"`
 | Block | Key fields | Notes |
 | --- | --- | --- |
 | `proxmox_targets[]` | `name`, `url`, `node`, `verify_tls`, `check_zfs`, `check_updates`, `canary_service_url`, `allowed_os_templates`, `clone_vmid_min`, `clone_vmid_max` | Token from `PROXMOX_TOKEN_ID` and `PROXMOX_TOKEN_SECRET`. `clone_vmid_min` must be at least 200 and `clone_vmid_max` below 9000. |
-| `idrac_targets[]` | `name`, `transport` (`redfish` or `ipmi`), `vendor`, `url` (Redfish), `ipmitool_host` (IPMI), `username_env`, `password_env`, `temp_warn_c`, `temp_crit_c` | Redfish for iDRAC 7/8/9, iLO, Supermicro, OpenBMC. IPMI for iDRAC 6 (R710) and other legacy BMCs. Defaults: `BMC_USER` and `BMC_PASS`. |
+| `idrac_targets[]` | `name`, `transport` (`redfish` or `ipmi`), `vendor`, `url` (Redfish), `ipmitool_host` (IPMI), `username_env`, `password_env`, `temp_warn_c`, `temp_crit_c` | Redfish for iDRAC 7/8/9, iLO, Supermicro, OpenBMC. IPMI for iDRAC 6 and other legacy BMCs. Defaults: `BMC_USER` and `BMC_PASS`. For several BMCs with different logins, give each target its own `username_env` and `password_env`. |
 | `unifi` | `url`, `api_key_env`, `site`, `wan1_name`, `wan2_name`, `max_latency_ms`, `max_packet_loss_pct` | Drives the Dual-WAN gate. |
 | `headscale` | `url`, `api_key_env`, `key_expiry_warn_days` | Mesh status, read-only. |
 | `remote_nodes[]` | `name`, `url`, `token_env`, `allowlisted_services` | Hosts running `clawops-node`. |
@@ -216,7 +214,7 @@ The collector unit is capped at 96 MB of memory and 15% CPU. The update timer ru
 2. Run `uv run python tests/ci_gate.py --fast --fuzz` and `python tests/privacy_scan.py`.
 3. Check the full staged diff for real addresses, serials, MACs or tokens.
 4. Raw captures go in `captures/raw/` only. Commit a sanitized fixture under `tests/fixtures/` or nothing.
-5. Never edit a locked `tests/audit*_repro.py`. A change to `openshell/*`, `gatekeeper.py`, `node_agent.py`, `scrubber.py`, `updater.py` or `adapters/idrac.py` needs review from Chino and Xenocideplayer.
+5. Never edit a locked `tests/audit*_repro.py`. A change to `openshell/*`, `gatekeeper.py`, `node_agent.py`, `scrubber.py`, `updater.py` or `adapters/idrac.py` needs review from every code owner listed in `.github/CODEOWNERS`.
 
 ## 11. Troubleshooting
 
