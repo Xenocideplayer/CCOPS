@@ -39,6 +39,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {
     "app.js": "text/javascript",
     "layout.js": "text/javascript",
+    "settings.js": "text/javascript",
     "app.css": "text/css",
     "favicon.svg": "image/svg+xml",
 }

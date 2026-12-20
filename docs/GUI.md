@@ -61,6 +61,29 @@ Also: light and dark themes, keyboard shortcuts (`1`-`5` pages, `r` poll now, `/
 
 Run `uv run python -m pytest tests/test_gui.py`, or the whole gate with `uv run python tests/ci_gate.py --fast --fuzz`.
 
+## Settings and accessibility
+
+The Settings page (key `8`) keeps its choices in this browser only (`localStorage`). They are never sent to the server, and there is no settings API.
+
+| Group | Options |
+| --- | --- |
+| Appearance | Theme (match device, dark, light), spacing (comfortable or compact), text and interface size 90% to 175%. |
+| Accessibility | High contrast (also switches on if your device asks for more contrast), colour-blind safe status, thick keyboard focus outline, reduced motion, screen reader announcements, single-key shortcuts on or off. |
+| Units and time | Celsius or Fahrenheit (dials, graphs, readings), 24-hour, 12-hour or UTC clocks. |
+| Behaviour | Refresh interval, start page, hide the end of IP addresses for screen sharing. |
+
+Also: Copy, paste-to-apply and reset for all settings at once (invalid pasted text changes nothing).
+
+What the page does for accessibility, all covered by `tests/test_gui_settings.py`:
+
+- Status is never colour alone: every status shows a word, and with colour-blind safe on, a distinct shape (circle, triangle, diamond) in a blue, orange and red-orange palette.
+- Text and key non-text colours are checked against WCAG ratios in both themes (7:1 body text, 4.5:1 secondary text, 3:1 status colours).
+- Skip link, landmarks, one `h1`, labelled controls, named dialogs. Dialogs (node detail, shortcut list with `?`) trap focus and give it back to where it came from; `Esc` closes them.
+- Polite live regions announce page changes and nodes that change health, without moving focus.
+- Respects `prefers-reduced-motion`, `prefers-contrast`, `forced-colors` and touch-sized targets on coarse pointers; pinch zoom is never disabled.
+
+Not tested here: a real screen reader (NVDA, VoiceOver, Orca) and real assistive switch hardware. Please try one before you rely on it.
+
 ## Known limits
 
 - History starts when the dashboard (or the collector) starts writing. `--demo` backfills about 40 minutes so the graphs are not empty.
