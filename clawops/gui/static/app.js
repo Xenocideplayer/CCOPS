@@ -12,7 +12,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 function shown(v) {
   const text = String(v);
   const p = S.prefs;
-  if (!p || (p.temp === 'c' && !p.maskAddresses)) return text;
+  if (!p || (p.temp === 'c' && p.powerUnit === 'w' && !p.maskAddresses)) return text;
   return disp(text);
 }
 function apply(el, attrs) {
@@ -123,7 +123,7 @@ function setPref(key, value, repaint = true) {
   if (repaint) { charts.forEach((o, el) => drawChart(el, o)); if (S.data && current) current.update(S.data); updateLive(); }
   if (key === 'refresh') refresh();            // restart the poll loop at the new interval (or stop it)
 }
-function disp(text) { let s = CS.convertTempText(text, S.prefs.temp); if (S.prefs.maskAddresses) s = CS.maskAddress(s); return s; }
+function disp(text) { let s = CS.convertPowerText(CS.convertTempText(text, S.prefs.temp), S.prefs.powerUnit); if (S.prefs.maskAddresses) s = CS.maskAddress(s); return s; }
 function announce(msg) {
   if (!S.prefs.announce || !msg) return;
   const a = $('#announcer'); a.textContent = '';
@@ -141,8 +141,13 @@ function ago(ts) {
   if (sec < 172800) return `${Math.round(sec / 3600)}h ago`;
   return `${Math.round(sec / 86400)}d ago`;
 }
-const fmt = (v, d = 0) => (v === null || v === undefined || Number.isNaN(v)) ? '—'
-  : Number(v).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: 0 });
+const fmt = (v, d = 0) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : CS.number(v, d, S.prefs.numberFormat);
+/* A reading and its unit, in the units this person chose. `unit` is the spec's own unit string. */
+function conv(v, unit) {
+  if (unit === '°C') return { v: CS.temp(v, S.prefs.temp), u: CS.tempUnit(S.prefs.temp) };
+  if (unit === 'W' || unit === ' W') { const p = CS.power(v, S.prefs.powerUnit); return p ? { v: p.value, u: (unit[0] === ' ' ? ' ' : '') + p.unit } : { v, u: unit }; }
+  return { v, u: unit || '' };
+}
 const cls = (x) => String(x).replace(/\s+/g, '-');
 const pill = (label, kind, plain) => h('span', { class: `pill ${cls(kind || label)}${plain ? ' plain' : ''}`, text: label });
 const HEALTH_COLOR = { healthy: 'var(--ok)', degraded: 'var(--warn)', critical: 'var(--bad)', unknown: 'var(--unk)' };
@@ -214,7 +219,7 @@ function gauge(spec) {
         color = bad ? 'var(--bad)' : warn ? 'var(--warn)' : 'var(--ok)';
       }
       val.style.stroke = color;
-      const isT = spec.unit === '°C', shown = isT ? CS.temp(v, S.prefs.temp) : v, u = isT ? CS.tempUnit(S.prefs.temp) : spec.unit;
+      const c = conv(v, spec.unit), shown = c.v, u = c.u;
       read.textContent = fmt(shown, shown < 100 && spec.unit !== 'rpm' ? 1 : 0);
       unit.textContent = u;
       svg.setAttribute('aria-label', `${spec.label}: ${read.textContent} ${u}`);
@@ -243,7 +248,7 @@ function chartSummary(o) {
   const vals = (o.series || []).flatMap((sr) => (sr.v || []).filter((v) => typeof v === 'number'));
   const name = o.label || 'Graph';
   if (!vals.length) return `${name}: no data yet`;
-  const u = o.unit === '°C' ? CS.tempUnit(S.prefs.temp) : (o.unit || ''), cv = (v) => o.unit === '°C' ? CS.temp(v, S.prefs.temp) : v;
+  const u = conv(0, o.unit).u, cv = (v) => conv(v, o.unit).v;
   const first = o.series[0].v.filter((v) => typeof v === 'number');
   return `${name}: latest ${fmt(cv(first[first.length - 1]), 1)}${u}, lowest ${fmt(cv(Math.min(...vals)), 1)}${u}, highest ${fmt(cv(Math.max(...vals)), 1)}${u}`;
 }
@@ -276,7 +281,7 @@ function drawChart(el, o) {
   for (let i = 0; i <= 4; i++) {
     const v = lo + ((hi - lo) * i) / 4, y = Y(v);
     svg.append(s('line', { class: 'grid-l', x1: L, x2: W - R, y1: y, y2: y }),
-      s('text', { class: 'axis', x: L - 8, y: y + 3.5, 'text-anchor': 'end', text: o.unit === '°C' ? `${fmt(CS.temp(v, S.prefs.temp), 0)}${CS.tempUnit(S.prefs.temp)}` : `${fmt(v, hi < 10 ? 1 : 0)}${o.unit || ''}` }));
+      s('text', { class: 'axis', x: L - 8, y: y + 3.5, 'text-anchor': 'end', text: `${fmt(conv(v, o.unit).v, o.unit === '°C' || o.unit === ' W' ? 0 : hi < 10 ? 1 : 0)}${conv(v, o.unit).u}` }));
   }
   const long = span > 3 * 3600;
   for (let i = 0; i <= 4; i++) {
@@ -333,7 +338,7 @@ function drawChart(el, o) {
       }
       const sw = h('i'); sw.style.background = sr.color;
       tip.append(h('div', { class: 'r' }, h('span', {}, sw, sr.name),
-        h('b', { class: 'num', text: v === null || v === undefined ? '—' : o.unit === '°C' ? `${fmt(CS.temp(v, S.prefs.temp), 1)}${CS.tempUnit(S.prefs.temp)}` : `${fmt(v, 1)}${o.unit || ''}` })));
+        h('b', { class: 'num', text: v === null || v === undefined ? '—' : `${fmt(conv(v, o.unit).v, 1)}${conv(v, o.unit).u}` })));
     });
     tip.classList.add('on');
     const w = tip.offsetWidth;
@@ -793,6 +798,10 @@ MOUNT.settings = (root) => {
     ]],
     ['Units and time', 'How numbers and times are shown.', [
       ['temp', 'Temperature', 'select', [['c', 'Celsius (°C)'], ['f', 'Fahrenheit (°F)']], 'Applies to dials, graphs and readings.'],
+      ['sizeUnit', 'Memory and disk sizes', 'select', [['binary', 'KiB, MiB, GiB (1024)'], ['decimal', 'kB, MB, GB (1000)']], 'Binary is what operating systems usually show for memory. Decimal is what disk makers quote.'],
+      ['powerUnit', 'Power', 'select', [['w', 'Watts (W)'], ['kw', 'Kilowatts (kW)'], ['btu', 'BTU per hour']], 'BTU per hour is how cooling and rack heat are quoted.'],
+      ['durationStyle', 'Uptime and durations', 'select', [['short', 'Short (3d 4h)'], ['long', 'Long (3 days 4 hours)'], ['hours', 'Hours only']], ''],
+      ['numberFormat', 'Number format', 'select', [['auto', 'Match my device'], ['dot', '1,234.5'], ['comma', '1.234,5'], ['space', '1 234,5']], 'Thousands and decimal separators.'],
       ['time', 'Clock', 'select', [['local24', '24-hour, my time zone'], ['local12', '12-hour, my time zone'], ['utc', '24-hour, UTC']], ''],
     ]],
     ['Behaviour', 'What the dashboard does.', [
@@ -1188,11 +1197,11 @@ async function updateDrawer(force) {
     const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Graph range' }, [[5, '5m'], [15, '15m'], [60, '1h'], [360, '6h'], [1440, '24h']].map(([m, l]) =>
       h('button', { type: 'button', text: l, 'data-r': m, 'aria-pressed': String(S.histRange === m),
         onclick: () => { S.histRange = m; S.histAt = 0; seg.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(+b.dataset.r === m))); loadHist(); } })));
-    const refs = { head: h('div'), facts: h('div', { class: 'facts' }), faults: h('div'), gauges: g, charts: h('div', { class: 'grid g-2' }), inspect: h('div') };
+    const refs = { head: h('div'), facts: h('div', { class: 'facts' }), sys: h('div', { class: 'card' }), faults: h('div'), gauges: g, charts: h('div', { class: 'grid g-2' }), inspect: h('div') };
     drawerRefs = refs;
     dr.replaceChildren(
       h('div', { class: 'drawer-h' }, refs.head, h('button', { class: 'btn ghost icon-only', type: 'button', 'aria-label': 'Close', onclick: closeNode }, icon('x', 20))),
-      h('div', { class: 'drawer-b' }, refs.facts, refs.faults,
+      h('div', { class: 'drawer-b' }, refs.facts, refs.faults, refs.sys,
         h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Live readings' })), gaugeBox),
         h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'History' }), seg), refs.charts),
         h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Inspection' }),
@@ -1204,6 +1213,9 @@ async function updateDrawer(force) {
   r.head.replaceChildren(h('h2', {}, node.id, pill(node.health)), h('p', { class: 'sub', style: { color: 'var(--muted)', marginTop: '4px' }, text: `${node.source} · node ${node.n} · seen ${node.age_s}s ago` }));
   r.facts.replaceChildren(...[['Maintenance', node.maintenance], ['Pending updates', node.updates === null ? '—' : String(node.updates)], ['Source', node.source]]
     .map(([k, v]) => h('div', { class: 'fact' }, h('span', { text: k }), h('b', { text: v }))));
+  r.sys.hidden = !(node.facts && node.facts.length);
+  r.sys.replaceChildren(...(r.sys.hidden ? [] : [h('div', { class: 'card-h' }, h('div', {}, h('h2', { text: 'System details' }), h('p', { class: 'sub', text: 'From the operating system plugin. Shown in the units chosen in Settings.' }))),
+    h('dl', { class: 'sysfacts' }, node.facts.flatMap((f) => [h('dt', { text: f.label }), h('dd', { text: CS.fact(f, S.prefs) })]))]));
   r.faults.replaceChildren(...(node.faults.length ? node.faults.map((x) => h('div', { class: 'fault' }, icon('alert', 17), x))
     : node.health === 'healthy' ? [] : [h('div', { class: 'callout' }, icon('info', 16), node.summary)]));
   for (const [key, gg] of Object.entries(r.gauges)) gg.set(node.metrics[key] ?? null, key === 'power_watts' && node.metrics[key] > 600 ? niceMax(node.metrics[key] * 1.25) : undefined);

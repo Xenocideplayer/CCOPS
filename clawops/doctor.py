@@ -145,6 +145,7 @@ def run_checks(config: ClawOpsConfig, *, config_source: str, policy: Path, reach
         "other devices": len(config.generic_targets), "UniFi": 1 if config.unifi else 0,
         "Headscale": 1 if config.headscale else 0, "remote nodes": len(config.remote_nodes),
         "UPS": 1 if config.ups.enabled else 0, "this workstation": 1 if config.workstation.enabled else 0,
+        "OS info": 1 if config.os_info.enabled else 0,
     }
     shown = ", ".join(f"{n} {k}" for k, n in counts.items() if n) or "nothing"
     if sum(counts.values()) == 0:

@@ -421,3 +421,8 @@ kbd{font-family:var(--mono);background:var(--surface-3);border:1px solid var(--b
 @media (prefers-contrast:more){:root{--border:rgba(148,163,184,.5)}}
 /* Touch targets */
 @media (pointer:coarse){.btn,.nav button,select,.input,.seg button{min-height:44px}}
+
+/* System details (OS plugin facts) */
+.sysfacts{display:grid;grid-template-columns:minmax(120px,max-content) 1fr;gap:6px 16px;margin:0}
+.sysfacts dt{color:var(--muted)}.sysfacts dd{margin:0;font-weight:600;word-break:break-word}
+.card[hidden]{display:none}

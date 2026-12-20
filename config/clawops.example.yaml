@@ -64,6 +64,12 @@ generic_targets: []
 #   name: rack-ups
 #   ups_spec: ups@192.0.2.23
 
+# Extra facts about the machine ClawOps runs on, for any OS (Linux, Windows, macOS, BSD): OS version, uptime,
+# memory, disk, battery, restart needed. Read-only. See docs/OS_PLUGINS.md.
+os_info:
+  enabled: false
+  name: this-host
+
 workstation:
   enabled: true
   name: local-workstation

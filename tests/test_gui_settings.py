@@ -90,6 +90,22 @@ r.health_changes_bounded = (() => { const p = [], n = []; for (let i = 0; i < 30
 r.health_changes_bad_input = S.healthChanges(null, []).length === 0 && S.healthChanges([], undefined).length === 0;
 
 r.mask = S.maskAddress('node at 192.168.4.20 and 10.0.0.5:22') === 'node at 192.168.•••.••• and 10.0.•••.•••:22' && S.maskAddress('v1.2.3') === 'v1.2.3' && S.maskAddress(7) === 7; // privacy-ok
+r.bytes_binary = (() => { const b = S.bytes(1536, 'binary'); return b.unit === 'KiB' && b.value === 1.5 && S.bytes(0, 'binary').unit === 'B' && S.bytes(1024 ** 3 * 32, 'binary').unit === 'GiB'; })();
+r.bytes_decimal = (() => { const b = S.bytes(32e9, 'decimal'); return b.unit === 'GB' && b.value === 32; })();
+r.bytes_rejects_bad = S.bytes(-1, 'binary') === null && S.bytes(NaN, 'binary') === null && S.bytes('x', 'decimal') === null;
+r.bytes_huge_stops_at_eib = S.bytes(1e30, 'binary').unit === 'EiB';
+r.power_units = S.power(1500, 'kw').unit === 'kW' && S.power(1500, 'kw').value === 1.5 && S.power(100, 'btu').value === 341 && S.power(100, 'w').value === 100 && S.power('x', 'kw') === null;
+r.power_text = S.convertPowerText('Power 1000 W ok', 'kw') === 'Power 1 kW ok' && S.convertPowerText('WAN 5 Wh 40 W/m 3 Watts', 'btu') === 'WAN 5 Wh 40 W/m 3 Watts' && S.convertPowerText('127 W', 'w') === '127 W';
+r.duration_styles = S.duration(93784, 'short') === '1d 2h' && S.duration(93784, 'long') === '1 day 2 hours' && S.duration(5400, 'hours') === '1.5 hours' && S.duration(0, 'short') === '0s' && S.duration(0, 'long') === '0 seconds';
+r.duration_singular_plural = S.duration(3600, 'long') === '1 hour' && S.duration(7200, 'long') === '2 hours' && S.duration(59, 'short') === '59s';
+r.duration_rejects_bad = S.duration(-5, 'short') === null && S.duration('x', 'long') === null && S.duration(NaN, 'short') === null;
+r.number_formats = S.number(1234.5, 1, 'comma') === '1.234,5' && S.number(1234.5, 1, 'dot') === '1,234.5' && /^1.234,5$/.test(S.number(1234.5, 1, 'comma')) && S.number(null, 1, 'dot') === '—' && S.number(NaN, 0, 'auto') === '—';
+r.number_format_unknown_falls_back = S.locale('evil') === undefined && S.locale('__proto__') === undefined;
+r.fact_formatting = (() => { const p = S.defaults();
+  return S.fact({ kind: 'bytes', value: 34359738368 }, p) === '32 GiB' && S.fact({ kind: 'bytes', value: 34359738368 }, { sizeUnit: 'decimal' }) === '34.4 GB'
+    && S.fact({ kind: 'duration', value: 93784 }, p) === '1d 2h' && S.fact({ kind: 'temp', value: 41 }, { temp: 'f' }) === '105.8 °F'
+    && S.fact({ kind: 'flag', value: false }, p) === 'No' && S.fact({ kind: 'percent', value: 37.5 }, p) === '37.5%' && S.fact({ kind: 'count', value: 12 }, p) === '12'
+    && S.fact({ kind: 'text', value: 'x' }, p) === 'x' && S.fact({ kind: 'nope', value: 1 }, p) === '' && S.fact(null, p) === ''; })();
 r.mask_ipv6 = S.maskAddress('host fe80::1ff:fe23:4567:890a up') === 'host fe80:••• up' && S.maskAddress('2001:db8::1') === '2001:•••';
 r.mask_mac = S.maskAddress('mac aa:bb:cc:dd:ee:ff ok') === 'mac aa:••• ok'; // privacy-ok
 r.mask_leaves_times_alone = S.maskAddress('updated 12:05:09 and 10:11') === 'updated 12:05:09 and 10:11' && S.maskAddress('ratio 3:2') === 'ratio 3:2';

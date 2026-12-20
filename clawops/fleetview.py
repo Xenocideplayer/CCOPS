@@ -58,6 +58,7 @@ class NodeView:
     updates: int | None
     injection: bool
     spark: list[float] = field(default_factory=list)
+    facts: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,33 @@ class FleetView:
     holds: list[str]
     battery_pct: float | None
     runtime_min: int | None
+
+
+FACT_KINDS = ("text", "bytes", "duration", "percent", "count", "temp", "flag")
+
+
+def clean_facts(config: ClawOpsConfig, raw: object) -> list[dict]:
+    """Typed facts from an OS plugin, re-checked here because stored data is not trusted: only known kinds,
+    finite numbers, cleaned and bounded text, at most 24 entries."""
+    out: list[dict] = []
+    if not isinstance(raw, list):
+        return out
+    for f in raw[:24]:
+        if not isinstance(f, dict) or f.get("kind") not in FACT_KINDS:
+            continue
+        kind, value = f["kind"], f.get("value")
+        if kind == "text":
+            value = safe_text(config, value, 80)
+        elif kind == "flag":
+            if not isinstance(value, bool):
+                continue
+        else:
+            floor = -100 if kind == "temp" else 0
+            if type(value) not in (int, float) or not (floor <= value <= (300 if kind == "temp" else 1e18)):
+                continue
+        out.append({"key": safe_text(config, f.get("key", ""), 40), "label": safe_text(config, f.get("label", ""), 40),
+                    "kind": kind, "value": value})
+    return out
 
 
 def _summary(config: ClawOpsConfig, row: dict, health: str, faults: list[str]) -> str:
@@ -123,6 +151,7 @@ def read(config: ClawOpsConfig, store: StateStore, *, spark_window_s: int = 900)
             updates=updates if row["source"] in REVIEWABLE_SOURCES and health in ("healthy", "degraded", "critical") else None,
             injection=bool(row["payload"].get("injection_detected")),
             spark=sparks.get(row["target_id"], [])[-40:],
+            facts=clean_facts(config, row["payload"].get("facts")),
         ))
     ups = next((r for r in rows if r["source"] == "ups"), None)
     um = _metrics(ups) if ups else {}

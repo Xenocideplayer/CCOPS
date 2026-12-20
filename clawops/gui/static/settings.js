@@ -14,6 +14,10 @@
     density:   { def: 'comfortable', choices: ['comfortable', 'compact'] },
     motion:    { def: 'system',  choices: ['system', 'reduce'] },
     temp:      { def: 'c',       choices: ['c', 'f'] },
+    sizeUnit:  { def: 'binary',  choices: ['binary', 'decimal'] },
+    powerUnit: { def: 'w',       choices: ['w', 'kw', 'btu'] },
+    durationStyle: { def: 'short', choices: ['short', 'long', 'hours'] },
+    numberFormat:  { def: 'auto', choices: ['auto', 'dot', 'comma', 'space'] },
     time:      { def: 'local24', choices: ['local24', 'local12', 'utc'] },
     refresh:   { def: 5,         choices: [0, 2, 5, 15, 60] },
     landing:   { def: 'overview', choices: PAGES.filter((p) => p !== 'settings') },
@@ -96,6 +100,73 @@
       (_, a, b) => (b === undefined ? `${f(a)} °F` : `${f(a)}-${f(b)} °F`));
   }
 
+  /* --- selectable units --------------------------------------------------------------------------------------- */
+  const LOCALES = { auto: undefined, dot: 'en-US', comma: 'de-DE', space: 'fr-FR' };
+  const locale = (mode) => (Object.prototype.hasOwnProperty.call(LOCALES, mode) ? LOCALES[mode] : undefined);
+
+  function number(v, digits, mode) {
+    if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
+    return Number(v).toLocaleString(locale(mode), { maximumFractionDigits: digits || 0, minimumFractionDigits: 0 });
+  }
+
+  /* 1024-based (KiB, MiB ...) or 1000-based (kB, MB ...). Returns {value, unit}. */
+  function bytes(n, mode) {
+    n = Number(n);
+    if (!Number.isFinite(n) || n < 0) return null;
+    const dec = mode === 'decimal', base = dec ? 1000 : 1024;
+    const units = dec ? ['B', 'kB', 'MB', 'GB', 'TB', 'PB', 'EB'] : ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
+    let i = 0;
+    while (n >= base && i < units.length - 1) { n /= base; i++; }
+    return { value: i === 0 ? n : Math.round(n * 10) / 10, unit: units[i] };
+  }
+
+  /* Watts, kilowatts or BTU per hour (what air-conditioning and rack heat loads are quoted in). */
+  function power(w, unit) {
+    w = Number(w);
+    if (!Number.isFinite(w)) return null;
+    if (unit === 'kw') return { value: Math.round(w / 10) / 100, unit: 'kW' };
+    if (unit === 'btu') return { value: Math.round(w * 3.41214), unit: 'BTU/h' };
+    return { value: w, unit: 'W' };
+  }
+  /* Server text such as "Power 127 W". Only a number directly followed by W (not "WAN", "Wh") is touched. */
+  function convertPowerText(text, unit) {
+    if (unit === 'w' || typeof text !== 'string') return text;
+    return text.replace(/(?<![\w.])(\d+(?:\.\d+)?)\s?W\b(?!\w|\/)/g, (_, n) => { const p = power(parseFloat(n), unit); return `${p.value} ${p.unit}`; });
+  }
+
+  function duration(sec, style) {
+    sec = Math.floor(Number(sec));
+    if (!Number.isFinite(sec) || sec < 0) return null;
+    if (style === 'hours') return `${Math.round(sec / 360) / 10} hours`;
+    const parts = [[86400, 'day', 'd'], [3600, 'hour', 'h'], [60, 'minute', 'm'], [1, 'second', 's']];
+    const out = [];
+    let left = sec;
+    for (const [size, long, short] of parts) {
+      const n = Math.floor(left / size);
+      left -= n * size;
+      if (n > 0 && out.length < 2) out.push(style === 'long' ? `${n} ${long}${n === 1 ? '' : 's'}` : `${n}${short}`);
+    }
+    if (!out.length) return style === 'long' ? '0 seconds' : '0s';
+    return out.join(style === 'long' ? ' ' : ' ');
+  }
+
+  /* One typed fact from an OS plugin, as text in the person's chosen units. */
+  function fact(f, p) {
+    p = sanitize(p);
+    if (!f || typeof f !== 'object') return '';
+    const v = f.value;
+    switch (f.kind) {
+      case 'text': return String(v);
+      case 'flag': return v ? 'Yes' : 'No';
+      case 'count': return number(v, 0, p.numberFormat);
+      case 'percent': return `${number(v, 1, p.numberFormat)}%`;
+      case 'temp': return `${number(temp(v, p.temp), 1, p.numberFormat)} ${tempUnit(p.temp)}`;
+      case 'bytes': { const b = bytes(v, p.sizeUnit); return b ? `${number(b.value, b.value < 100 ? 1 : 0, p.numberFormat)} ${b.unit}` : '—'; }
+      case 'duration': return duration(v, p.durationStyle) || '—';
+      default: return '';
+    }
+  }
+
   const pad = (n) => String(n).padStart(2, '0');
   function clockText(ts, mode, seconds) {
     const d = new Date(ts * 1000);
@@ -135,7 +206,7 @@
   }
 
   const api = { KEY, PAGES, SCHEMA, defaults, sanitize, parse, load, save, serialise, resolve, temp, tempUnit,
-    convertTempText, clockText, healthChanges, maskAddress };
+    convertTempText, clockText, number, bytes, power, convertPowerText, duration, fact, locale, healthChanges, maskAddress };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ClawSettings = api;
 }(typeof window !== 'undefined' ? window : globalThis));

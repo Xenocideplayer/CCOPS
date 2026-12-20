@@ -134,6 +134,24 @@ class WorkstationTargetConfig(BaseModel):
     check_smart: bool = False
 
 
+class OsInfoConfig(BaseModel):
+    """Opt-in extra facts about the machine ClawOps runs on (any OS). See clawops/osinfo."""
+
+    enabled: bool = False
+    name: str = "this-host"
+    disk_warn_pct: float = Field(default=85.0, ge=1.0, le=100.0)
+    disk_crit_pct: float = Field(default=95.0, ge=1.0, le=100.0)
+    mem_warn_pct: float = Field(default=92.0, ge=1.0, le=100.0)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        clean = value.strip()
+        if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
+            raise ValueError(f"Invalid target name: {value!r}")
+        return clean
+
+
 class GenericProbeConfig(BaseModel):
     """One read-only reachability check: a TCP connect or an unauthenticated HTTP(S) GET."""
 
@@ -287,6 +305,7 @@ class ClawOpsConfig(BaseModel):
     remote_nodes: list[RemoteNodeConfig] = Field(default_factory=list)
     generic_targets: list[GenericTargetConfig] = Field(default_factory=list)
     workstation: WorkstationTargetConfig = Field(default_factory=WorkstationTargetConfig)
+    os_info: OsInfoConfig = Field(default_factory=OsInfoConfig)
     ups: UpsTargetConfig = Field(default_factory=UpsTargetConfig)
     storage_probe: StorageProbeConfig = Field(default_factory=StorageProbeConfig)
     ollama: OllamaTierConfig = Field(default_factory=OllamaTierConfig)

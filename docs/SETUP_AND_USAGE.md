@@ -77,6 +77,8 @@ uv run clawops doctor         # checks it
 
 See [DISCOVERY.md](DISCOVERY.md) for what it probes, what it never does, and which hardware is supported. The same wizard is on the GUI Setup page. To write the file by hand, copy `config/clawops.example.yaml` to `config/clawops.local.yaml` (gitignored) and edit it.
 
+To also see facts about the machine ClawOps runs on (OS version, uptime, memory, disk, battery, restart needed) on any OS, set `os_info.enabled: true`. See [OS_PLUGINS.md](OS_PLUGINS.md).
+
 `clawops` looks for a config in this order: `--config FILE`, the `CLAWOPS_CONFIG` variable, then `config/clawops.local.yaml`. **With none of those it stops and tells you to run `clawops setup`. It never invents a fleet.** Simulated data exists only in the clearly labelled offline demos (`clawops gui --demo`, `clawops chat --demo`) and in `sim/`, which the live code never imports.
 
 > `mode` is always `live`. Old files that say `mock` or `hybrid` still load, with a warning. What is polled is decided only by which targets you list.
