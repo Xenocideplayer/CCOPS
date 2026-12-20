@@ -431,7 +431,9 @@ def gui(ctx: click.Context, host: str, port: int, demo: bool, no_poll: bool, llm
     app = create_app(config, store, demo=feed, poll=not no_poll, llm=llm, approvals=not no_approvals)
     port = _free_port(host, port)
     shown = f"[{host}]" if ":" in host else host
-    url = f"http://{shown}:{port}/"
+    # The access token rides in the #fragment: it is never sent over the network, and the page itself does not contain
+    # it, so another program on this machine cannot just fetch it. Open this exact address.
+    url = f"http://{shown}:{port}/#t={app.state.gui.token}"
     click.echo(f"ClawCenterOPS GUI{' (offline demo)' if demo else ''} at {url}  (Ctrl+C to stop)")
     if demo:
         click.echo("Demo approval key is filled in for you. Nothing here can run a command.")

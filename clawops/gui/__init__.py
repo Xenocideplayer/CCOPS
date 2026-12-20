@@ -321,7 +321,7 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
-        html = page.replace("__TOKEN__", state.token).replace("__VERSION__", __version__)
+        html = page.replace("__VERSION__", __version__)
         return HTMLResponse(html)
 
     @app.get("/static/{name}")

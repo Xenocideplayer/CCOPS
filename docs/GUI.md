@@ -8,7 +8,7 @@ uv run clawops gui               # your configured targets, polled in the backgr
 uv run clawops gui --no-poll     # only read the store; let `clawops collect` do the polling
 ```
 
-It opens `http://127.0.0.1:8765/` (the next free port if that one is busy). Press `Ctrl+C` to stop.
+It opens `http://127.0.0.1:8765/#t=<token>` (the next free port if that one is busy). Press `Ctrl+C` to stop. The access token is in the part after `#`, which a browser never sends over the network; the page itself does not contain it, so another program on the machine cannot just fetch the page and take it. Open the exact address printed in the terminal (opening the bare address shows a short reminder instead). The token is kept for that browser tab only and removed from the address bar.
 
 | Option | Meaning |
 | --- | --- |
@@ -44,7 +44,7 @@ Also: light and dark themes, keyboard shortcuts (`1`-`5` pages, `r` poll now, `/
 ## Security model
 
 - Binds to loopback only. There is no login, so it refuses any other address.
-- Every `/api` call needs a random per-run token, delivered inside the page. Mutating calls must also be JSON and, if they carry an `Origin`, same-origin.
+- Every `/api` call needs a random per-run token, delivered in the `#t=` part of the address printed in the terminal (never inside the page). Mutating calls must also be JSON and, if they carry an `Origin`, same-origin.
 - The `Host` header must be a loopback name, which blocks DNS-rebinding from a malicious web page.
 - Strict CSP (`default-src 'none'`, scripts and styles from self only), `X-Frame-Options: DENY`, `no-store`.
 - Server text is redacted with the same scrubber as the collector, stripped of control characters, bounded in length, and only ever written to the page with `textContent`. Prompt-injection-flagged content is withheld exactly as in the TUI.

@@ -4,7 +4,23 @@
 'use strict';
 
 const NS = 'http://www.w3.org/2000/svg';
-const TOKEN = document.querySelector('meta[name="clawops-token"]').content;
+/* The token is never in the page (any local process can fetch the page). The address printed in the terminal carries it
+   after the #, which is never sent to a server; it is kept for this tab only and removed from the address bar. */
+const TOKEN = (() => {
+  const m = /[#&]t=([A-Za-z0-9_-]{16,128})/.exec(location.hash);
+  let t = '';
+  try { t = sessionStorage.getItem('clawops-token') || ''; } catch (e) { t = ''; }
+  if (m) {
+    t = m[1];
+    try { sessionStorage.setItem('clawops-token', t); } catch (e) { /* private mode: this tab only */ }
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+  return t;
+})();
+if (!TOKEN) {
+  document.body.textContent = 'This page needs the address printed in the terminal that started the GUI (it ends in #t=...). Open that address instead.';
+  throw new Error('no token');
+}
 const $ = (sel, root = document) => root.querySelector(sel);
 
 /* ---------- tiny DOM helpers ---------- */
