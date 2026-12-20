@@ -304,7 +304,8 @@ def test_gui_exposes_no_mutating_routes():
     try:
         app = create_app(config, store, demo=feed, poll=False, token=TOKEN)
         posts = {r.path for r in app.routes if "POST" in getattr(r, "methods", set())}
-        assert posts == {"/api/poll", "/api/ask", "/api/gate", "/api/demo/scenario"}
+        assert posts == {"/api/poll", "/api/ask", "/api/gate", "/api/demo/scenario",
+                         "/api/setup/scan", "/api/setup/cancel", "/api/setup/config"}
         for forbidden in ("update", "rollback", "approve", "restart", "exec", "run"):
             assert not any(forbidden in p for p in posts)
     finally:
@@ -449,3 +450,85 @@ def test_layout_engine_keeps_panels_valid(tmp_path):
     assert run.returncode == 0, run.stderr
     result = json.loads(run.stdout)
     assert all(result.values()), result
+
+
+# --- setup page: discovery routes ---
+
+def _fake_scanner(items):
+    from clawops import discovery
+
+    def scanner(network, *, progress=None, cancel=None, monitored_hosts=None, **_):
+        if progress:
+            progress("Checking addresses", 1, 1)
+        devices = discovery.build_devices(items, set(monitored_hosts or ()))
+        return discovery.ScanResult(network=network, hosts_scanned=254, alive=len(devices), seconds=0.1, devices=devices)
+    return scanner
+
+
+@pytest.fixture()
+def setup_env(tmp_path):
+    from clawops import discovery
+
+    items = [discovery.Evidence(ip="192.0.2.8", ports=[22], ssh_banner="OpenSSH_9", hostname="pi"),
+             discovery.Evidence(ip="192.0.2.9", ports=[631])]
+    config = ClawOpsConfig(workstation={"enabled": False}, storage={"data_dir": tmp_path})
+    app = create_app(config, StateStore(tmp_path), poll=False, token=TOKEN, scanner=_fake_scanner(items))
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        yield client
+
+
+def _wait_scan(client):
+    for _ in range(100):
+        s = client.get("/api/setup", headers=H).json()
+        if s["state"] != "scanning":
+            return s
+        time.sleep(0.05)
+    raise AssertionError("scan never finished")
+
+
+def test_setup_routes_need_the_token(setup_env):
+    assert setup_env.get("/api/setup").status_code == 401
+    assert setup_env.post("/api/setup/scan", json={}, headers={"Content-Type": "application/json"}).status_code == 401
+
+
+def test_setup_scan_refuses_public_and_oversized_ranges(setup_env):
+    for net in ("8.8.8.0/24", "0.0.0.0/0", "10.0.0.0/8", "nonsense"):  # privacy-ok
+        r = setup_env.post("/api/setup/scan", json={"network": net}, headers=JSON)
+        assert r.status_code == 400, net
+    assert setup_env.get("/api/setup", headers=H).json()["state"] == "idle"
+
+
+def test_setup_scan_build_config_round_trip(setup_env):
+    r = setup_env.post("/api/setup/scan", json={"network": "192.168.77.0/24"}, headers=JSON)  # privacy-ok
+    assert r.status_code == 200
+    done = _wait_scan(setup_env)
+    assert done["state"] == "done" and [d["ip"] for d in done["devices"]] == ["192.0.2.8", "192.0.2.9"]
+    built = setup_env.post("/api/setup/config", headers=JSON, json={"devices": [{"id": "192.0.2.8", "name": "pi"}]}).json()
+    assert built["valid"] and "generic_targets" in built["yaml"] and "password" not in built["yaml"].lower()
+    bad = setup_env.post("/api/setup/config", headers=JSON, json={"devices": [{"id": "192.0.2.8", "name": "x; rm"}]}).json()
+    assert bad["valid"] is False
+    assert setup_env.post("/api/setup/config", headers=JSON, json={"devices": [{"id": "203.0.113.9", "name": "x"}]}).status_code == 400
+    assert setup_env.post("/api/setup/config", headers=JSON, json={"devices": [], "extra": 1}).status_code == 422
+
+
+def test_setup_config_needs_a_scan_first(setup_env):
+    r = setup_env.post("/api/setup/config", headers=JSON, json={"devices": [{"id": "192.0.2.8", "name": "pi"}]})
+    assert r.status_code == 409
+
+
+def test_setup_scan_error_does_not_leak_text(tmp_path):
+    def boom(*a, **k):
+        raise RuntimeError("secret path C:/Users/x/token")
+    config = ClawOpsConfig(workstation={"enabled": False}, storage={"data_dir": tmp_path})
+    app = create_app(config, StateStore(tmp_path), poll=False, token=TOKEN, scanner=boom)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as c:
+        c.post("/api/setup/scan", json={"network": "192.168.77.0/24"}, headers=JSON)  # privacy-ok
+        s = _wait_scan(c)
+    assert s["state"] == "error" and "secret" not in s["error"] and "RuntimeError" in s["error"]
+
+
+def test_demo_setup_scan_uses_documentation_addresses_only(demo_env):
+    client, *_ = demo_env
+    client.post("/api/setup/scan", json={}, headers=JSON)
+    done = _wait_scan(client)
+    assert done["demo"] and done["devices"] and all(d["ip"].startswith("192.0.2.") for d in done["devices"])

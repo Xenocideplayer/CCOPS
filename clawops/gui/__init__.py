@@ -325,6 +325,7 @@ def create_app(
     poll: bool = True,
     llm: bool = False,
     token: str | None = None,
+    scanner: Any = None,
 ) -> FastAPI:
     state = GuiState(config, store, demo=demo, poll=poll, llm=llm, token=token or secrets.token_urlsafe(24))
 
@@ -461,4 +462,6 @@ def create_app(
             raise HTTPException(400, str(exc)) from exc
         return {"scenario": state.demo.scenario}
 
+    from clawops.gui.setup_routes import register as register_setup
+    register_setup(app, config, demo=state.demo is not None, scanner=scanner)
     return app

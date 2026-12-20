@@ -275,6 +275,30 @@ td.sub{color:var(--muted)}
 @keyframes shimmer{to{background-position:-200% 0}}
 
 
+
+/* setup page */
+.muted{color:var(--muted);margin:0 0 12px}
+.row-f{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.input{background:var(--surface-2);border:1px solid var(--border-2);border-radius:10px;padding:9px 12px;min-width:0;flex:1 1 220px;color:var(--text)}
+.input.slim{flex:0 1 190px;padding:6px 9px;font-size:13px}
+.input:focus-visible{outline:2px solid var(--accent)}
+.prog{height:6px;border-radius:6px;background:var(--surface-3);margin:14px 0 8px;overflow:hidden}
+.prog i{display:block;height:100%;width:0;border-radius:6px;background:linear-gradient(90deg,var(--accent),var(--accent-2));transition:width .4s}
+.sub.bad,.callout.bad{color:var(--bad)}
+.chk{display:inline-flex;align-items:center;gap:8px;color:var(--muted);font-size:12.5px;cursor:pointer}
+.steps{display:flex;gap:8px;list-style:none;margin:0;padding:0;flex-wrap:wrap}
+.steps li{display:flex;align-items:center;gap:8px;color:var(--faint);font-weight:600;padding:4px 12px 4px 4px;border-radius:99px}
+.steps li b{display:grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--surface-3);font-size:12px}
+.steps li.on{color:var(--text)}.steps li.on b{background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#04121c}
+.devs{display:flex;flex-direction:column}
+.dev{display:flex;align-items:flex-start;gap:12px;padding:12px 0;border-bottom:1px solid var(--border)}
+.dev:last-child{border-bottom:0}.dev.done{opacity:.6}
+.dev input[type=checkbox]{margin-top:4px;width:17px;height:17px;accent-color:var(--accent)}
+.dev .grow{flex:1;min-width:0}.dev .t1{font-weight:620}.dev .t2{color:var(--muted);font-size:12.5px;overflow-wrap:anywhere}
+.code{background:var(--bg-2);border:1px solid var(--border-2);border-radius:12px;padding:14px;overflow:auto;max-height:420px;font:12.5px/1.5 var(--mono);margin:0}
+.todo{margin:0 0 12px;padding-left:20px;display:flex;flex-direction:column;gap:6px}
+.todo code,.callout code{font-family:var(--mono);background:var(--surface-3);padding:1px 6px;border-radius:6px;font-size:12.5px}
+
 /* snap-grid panels */
 [hidden]{display:none!important}
 .panel.kpi{container-type:inline-size;padding:14px 16px}

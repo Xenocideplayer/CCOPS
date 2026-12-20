@@ -43,6 +43,7 @@ const ICONS = {
   x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
   info: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
   ban: '<circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/>',
+  setup: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
   grip: '<circle cx="9" cy="6" r="1.3"/><circle cx="15" cy="6" r="1.3"/><circle cx="9" cy="12" r="1.3"/><circle cx="15" cy="12" r="1.3"/><circle cx="9" cy="18" r="1.3"/><circle cx="15" cy="18" r="1.3"/>',
   scope: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><line x1="12" y1="1" x2="12" y2="5"/>',
 };
@@ -67,6 +68,7 @@ const PAGES = {
   activity: { label: 'Activity', icon: 'activity', sub: 'Incidents, gate decisions and deployments' },
   gate: { label: 'Gatekeeper', icon: 'gate', sub: 'Classify a proposed command. Nothing is ever run.' },
   console: { label: 'Console', icon: 'console', sub: 'Ask the fleet. Preview only.' },
+  setup: { label: 'Setup', icon: 'setup', sub: 'Find devices on your network and start monitoring them' },
 };
 let current = null;   // { id, update(data) }
 
@@ -367,6 +369,7 @@ function go(id) {
   for (const b of $('#nav').children) { if (b.dataset.page === id) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); }
   $('#page-title').textContent = PAGES[id].label;
   $('#page-sub').textContent = PAGES[id].sub;
+  if (current && current.destroy) current.destroy();
   charts.clear();
   const view = $('#view'); view.replaceChildren();
   current = MOUNT[id](view);
@@ -678,6 +681,113 @@ const decisionItem = (e) => h('div', { class: 'item' }, pill(e.outcome), h('div'
   h('div', { class: 't1', text: e.action.replace(/_/g, ' ') }), h('div', { class: 't2', text: e.stage ? `Stage · ${e.stage.replace(/_/g, ' ')}` : 'Recorded outcome' })),
   h('span', { class: 'when', text: ago(e.ts) }));
 
+/* Setup: find devices, choose, build config */
+MOUNT.setup = (root) => {
+  const st = { data: null, picks: new Map(), mask: false, built: null, timer: 0 };
+  const netInput = h('input', { type: 'text', class: 'input', placeholder: 'Detecting…', 'aria-label': 'Network to scan', spellcheck: 'false', autocomplete: 'off', maxlength: '64' });
+  const scanBtn = h('button', { class: 'btn primary', type: 'button', onclick: () => start() }, icon('search', 16), 'Scan network');
+  const stopBtn = h('button', { class: 'btn', type: 'button', hidden: true, onclick: () => api('/api/setup/cancel', {}).then(paint) }, 'Stop');
+  const bar = h('div', { class: 'prog', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('i'));
+  const phase = h('div', { class: 'sub' });
+  const maskBox = h('input', { type: 'checkbox', onchange: (e) => { st.mask = e.target.checked; paintDevices(); } });
+  const configured = h('div', { class: 'list' });
+  const found = h('div', { class: 'devs' });
+  const buildBtn = h('button', { class: 'btn primary', type: 'button', disabled: true, onclick: () => build() }, 'Build my config');
+  const out = h('div');
+  const stepper = h('ol', { class: 'steps' }, ['Scan', 'Choose', 'Connect', 'Save'].map((x, i) => h('li', { 'data-s': i + 1 }, h('b', { text: String(i + 1) }), x)));
+  const setStep = (n) => stepper.querySelectorAll('li').forEach((li) => li.classList.toggle('on', +li.dataset.s <= n));
+  const addr = (ip) => (st.mask ? ip.split('.').map((x, i) => (i < 2 ? 'x' : x)).join('.') : ip);
+
+  root.append(
+    h('div', { class: 'card' }, stepper),
+    h('div', { class: 'card', style: { marginTop: '18px' } },
+      h('div', { class: 'card-h' }, h('h2', { text: '1. Find your devices' }),
+        h('label', { class: 'chk' }, maskBox, 'Hide the first two address parts (for screenshots)')),
+      h('p', { class: 'muted', text: 'The scan checks a short list of ports and reads each device’s public front page. It never logs in and never changes anything. Only private network ranges are allowed.' }),
+      h('div', { class: 'row-f' }, netInput, scanBtn, stopBtn), bar, phase),
+    h('div', { class: 'card', style: { marginTop: '18px' } },
+      h('div', { class: 'card-h' }, h('h2', { text: '2. Choose what to monitor' }), buildBtn), found),
+    h('div', { class: 'card', style: { marginTop: '18px' } },
+      h('div', { class: 'card-h' }, h('h2', { text: '3 and 4. Connect and save' })), out),
+    h('div', { class: 'card', style: { marginTop: '18px' } },
+      h('div', { class: 'card-h' }, h('h2', { text: 'Already monitored' }), h('span', { class: 'sub', text: 'From your loaded config' })), configured));
+
+  async function start() {
+    try { await api('/api/setup/scan', { network: netInput.value.trim() || null }); st.picks.clear(); st.built = null; out.replaceChildren(); poll(); }
+    catch (e) { toast(e.message, 'bad'); }
+  }
+  async function poll() {
+    clearTimeout(st.timer);
+    try { st.data = await api('/api/setup'); } catch (_) { return; }
+    paint();
+    if (st.data.state === 'scanning') st.timer = setTimeout(poll, 700);
+  }
+  function paint() {
+    const d = st.data; if (!d) return;
+    if (!netInput.value && d.detected_network) netInput.value = d.detected_network;
+    if (!netInput.value && d.demo) netInput.value = '192.0.2.0/24';
+    const scanning = d.state === 'scanning';
+    scanBtn.disabled = scanning; stopBtn.hidden = !scanning; netInput.disabled = scanning;
+    const pct = d.total ? Math.round((d.done / d.total) * 100) : 0;
+    bar.firstChild.style.width = `${scanning ? Math.max(4, pct) : d.state === 'done' ? 100 : 0}%`;
+    bar.setAttribute('aria-valuenow', String(pct));
+    phase.textContent = scanning ? `${d.phase}… ${d.done}/${d.total}`
+      : d.state === 'done' ? `Checked ${d.hosts_scanned} addresses in ${d.elapsed}s. ${d.devices.length} devices found.${d.truncated ? ' (Stopped early.)' : ''}`
+      : d.state === 'error' ? d.error : (d.demo ? 'Demo mode: the scan shows invented devices.' : 'Ready.');
+    phase.classList.toggle('bad', d.state === 'error');
+    setStep(d.devices.length ? (st.built ? 4 : 2) : 1);
+    paintDevices(); paintConfigured();
+  }
+  function paintConfigured() {
+    const rows = st.data.configured;
+    configured.replaceChildren(...(rows.length ? rows.map((r) => h('div', { class: 'item' }, pill(r.type, 'unknown', true),
+      h('div', { class: 'grow' }, h('div', { class: 't1', text: r.name }), h('div', { class: 't2 mono', text: addr(r.host || '') }))))
+      : [empty('Nothing configured yet', 'Scan above, choose devices and save the config this page builds.', 'info')]));
+  }
+  function paintDevices() {
+    const d = st.data; if (!d) return;
+    if (!d.devices.length) {
+      found.replaceChildren(empty(d.state === 'scanning' ? 'Scanning…' : 'No scan results yet', 'Press Scan network to look for devices.', 'search')); buildBtn.disabled = true; return;
+    }
+    found.replaceChildren(...d.devices.map((dev) => {
+      const on = st.picks.has(dev.id);
+      const name = h('input', { type: 'text', class: 'input slim', value: st.picks.get(dev.id) || dev.name, 'aria-label': `Name for ${dev.label}`, maxlength: '64', spellcheck: 'false',
+        oninput: (e) => { if (st.picks.has(dev.id)) st.picks.set(dev.id, e.target.value.trim()); } });
+      const cb = h('input', { type: 'checkbox', checked: on, disabled: dev.monitored, 'aria-label': `Monitor ${dev.label} at ${addr(dev.ip)}`,
+        onchange: (e) => { if (e.target.checked) st.picks.set(dev.id, name.value.trim() || dev.name); else st.picks.delete(dev.id); buildBtn.disabled = !st.picks.size; } });
+      return h('div', { class: `dev ${dev.monitored ? 'done' : ''}` }, cb,
+        h('div', { class: 'grow' },
+          h('div', { class: 't1' }, dev.label, ' ', pill(dev.confidence, dev.confidence === 'high' ? 'healthy' : dev.confidence === 'medium' ? 'degraded' : 'unknown', true),
+            dev.monitored ? pill('already monitored', 'healthy', true) : null),
+          h('div', { class: 't2 mono', text: `${addr(dev.ip)}${dev.hostname ? ' · ' + dev.hostname : ''}` }),
+          h('div', { class: 't2', text: dev.evidence.join(' · ') })),
+        name);
+    }));
+    buildBtn.disabled = !st.picks.size;
+  }
+  async function build() {
+    const devices = [...st.picks].map(([id, name]) => ({ id, name }));
+    try { st.built = await api('/api/setup/config', { devices }); } catch (e) { toast(e.message, 'bad'); return; }
+    const b = st.built;
+    if (!b.valid) { out.replaceChildren(h('div', { class: 'callout bad', text: b.error })); return; }
+    setStep(4);
+    const pre = h('pre', { class: 'code', text: b.yaml });
+    const copy = h('button', { class: 'btn small', type: 'button', onclick: async () => { try { await navigator.clipboard.writeText(b.yaml); toast('Copied.'); } catch (_) { toast('Copy failed. Select the text instead.', 'warn'); } } }, 'Copy');
+    const dl = h('button', { class: 'btn small', type: 'button', onclick: () => {
+      const a = h('a', { href: URL.createObjectURL(new Blob([b.yaml], { type: 'text/yaml' })), download: 'clawops.local.yaml' });
+      document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); } }, 'Download');
+    out.replaceChildren(
+      h('ol', { class: 'todo' },
+        h('li', {}, h('b', { text: 'Save this as ' }), h('code', { text: b.file }), ' (or run ', h('code', { text: 'clawops setup' }), ' in a terminal to have it written for you).'),
+        b.needs.length ? h('li', {}, h('b', { text: 'Set these environment variables ' }), 'to a read-only account for each device: ', h('code', { text: b.needs.join('  ') })) : null,
+        h('li', {}, 'Check it with ', h('code', { text: 'clawops doctor' }), ', then restart this dashboard with your config.')),
+      b.notes.map((n) => h('div', { class: 'callout', text: n })),
+      h('div', { class: 'row-f', style: { margin: '10px 0' } }, copy, dl, pill('Config is valid', 'healthy', true)), pre);
+  }
+  poll();
+  return { update() { /* the page polls its own endpoint */ }, destroy() { clearTimeout(st.timer); } };
+};
+
 /* Nodes */
 MOUNT.nodes = (root) => {
   const search = h('input', { type: 'search', placeholder: 'Search nodes (press /)', 'aria-label': 'Search nodes', value: S.filter.q,
@@ -939,7 +1049,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && S.sel) closeNode();
   if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
   const pages = Object.keys(PAGES);
-  if (/^[1-5]$/.test(e.key)) go(pages[+e.key - 1]);
+  if (/^[1-6]$/.test(e.key)) go(pages[+e.key - 1]);
   if (e.key === 'r') pollNow();
   if (e.key === '/' && S.page === 'nodes') { e.preventDefault(); $('#view input[type=search]').focus(); }
 });

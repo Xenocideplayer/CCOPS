@@ -53,7 +53,7 @@ def _build_store(config: ClawOpsConfig) -> StateStore:
 def main(ctx: click.Context, config_path: Path | None) -> None:
     """ClawOps — Autonomous Homelab & Workstation Supervisor."""
     ctx.ensure_object(dict)
-    if ctx.invoked_subcommand in ("chat", "sandbox-feed", "sandbox-query", "gui"):
+    if ctx.invoked_subcommand in ("chat", "sandbox-feed", "sandbox-query", "gui", "discover", "setup"):
         # The offline demo must not even read a host config or its credentials.
         ctx.obj["config_path"] = config_path
     else:
@@ -600,6 +600,11 @@ def doctor(ctx: click.Context, policy: Path) -> None:
             all_ok = False
     if not all_ok:
         sys.exit(1)
+
+
+from clawops.setup_cli import register as _register_setup  # noqa: E402
+
+_register_setup(main)
 
 
 if __name__ == "__main__":

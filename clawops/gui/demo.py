@@ -178,3 +178,36 @@ class DemoFeed:
                     "model": "deterministic-fallback",
                 },
             )
+
+
+def demo_scan(network, *, progress=None, cancel=None, monitored_hosts=None, **_):
+    """Pretend network scan for demo mode only: invented devices on documentation addresses, no sockets."""
+    from clawops import discovery
+
+    note = progress or (lambda *_: None)
+    spec = [
+        (10, [22, 80, 443], dict(redfish={"Vendor": "Dell", "Product": "iDRAC"}), "rack-bmc"),
+        (11, [22, 80, 443, 8006], dict(http={8006: {"title": "Proxmox Virtual Environment", "server": "pve-api-daemon"}}), "hv1"),
+        (12, [22, 80, 443], dict(ipmi=True), "old-server"),
+        (20, [80, 443, 5000, 5001], dict(http={5000: {"title": "Synology DiskStation", "server": "nginx"}}), "nas"),
+        (21, [22], dict(ssh_banner="OpenSSH_9.2p1 Debian-2+deb12u3"), "pi"),
+        (22, [8123], dict(http={8123: {"title": "Home Assistant", "server": ""}}), "hass"),
+        (23, [3493], {}, "ups"),
+        (30, [80, 443, 8443], dict(http={8443: {"title": "UniFi Network", "server": ""}}), "gateway"),
+        (40, [631, 9100], {}, "printer"),
+        (50, [80], dict(http={80: {"title": "Router login", "server": "lighttpd"}}), ""),
+    ]
+    for i in range(0, 11):
+        if cancel is not None and cancel.is_set():
+            break
+        note("Checking addresses", i * 25, 254)
+        time.sleep(0.12)
+    evidence = []
+    for octet, ports, extra, host in spec:
+        ev = discovery.Evidence(ip=f"192.0.2.{octet}", ports=ports, hostname=host)
+        for k, v in extra.items():
+            setattr(ev, k, v)
+        evidence.append(ev)
+    note("Identifying devices", len(evidence), len(evidence))
+    devices = discovery.build_devices(evidence, set(monitored_hosts or ()))
+    return discovery.ScanResult(network=str(network), hosts_scanned=254, alive=len(evidence), seconds=1.4, devices=devices)
