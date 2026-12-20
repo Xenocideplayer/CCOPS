@@ -29,7 +29,8 @@ It never logs in, tries passwords, sends anything to the device beyond a plain r
 | Server BMC with Redfish (iDRAC 7+, iLO 4+, Supermicro X11+, OpenBMC, Lenovo XCC) | BMC adapter, `transport: redfish` | BMC user and password in env vars |
 | Older BMC with IPMI v2.0 only (iDRAC 6, older iLO and IMM) | BMC adapter, `transport: ipmi` via `ipmitool` | `ipmitool` installed, BMC user and password in env vars |
 | NAS, Raspberry Pi, mini PC, router, printer, UPS web page, anything else | `generic_targets`: TCP and plain HTTP reachability and response time | nothing |
-| UniFi, Headscale, NUT UPS, remote nodes | their adapters | as in [SETUP_AND_USAGE.md](SETUP_AND_USAGE.md) |
+| A machine answering on port 18445 | `remote_nodes`: `clawops-node` (Linux) or `clawops-probe` (Windows, macOS, BSD); discovery cannot tell which | the token you set as `CLAWOPS_NODE_TOKEN` there; see [PROBE.md](PROBE.md) |
+| UniFi, Headscale, NUT UPS | their adapters | as in [SETUP_AND_USAGE.md](SETUP_AND_USAGE.md) |
 
 A generic device shows `healthy` when every required probe answers, `degraded` when an optional probe is down or it is slow, and `critical` when a required probe fails. HTTP status below 500 counts as alive. This tells you a device is up and responsive, not what is inside it.
 

@@ -120,6 +120,21 @@ class RemoteNodeConfig(BaseModel):
     verify_tls: bool = False
     allowlisted_services: list[str] = Field(default_factory=list)
 
+    @field_validator("url")
+    @classmethod
+    def _plain_http_url(cls, value: str) -> str:
+        # No user:password@ in the address: it would replace the bearer token with Basic auth and travel in clear.
+        from urllib.parse import urlsplit
+        try:
+            parts = urlsplit(value.strip())
+            ok = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.username is None and parts.password is None
+            parts.port  # noqa: B018 - raises on a bad port
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ValueError("url must be http:// or https:// with a host, and no user:password@")
+        return value.strip()
+
 
 class WorkstationTargetConfig(BaseModel):
     """Configuration for local read-only Linux workstation health probing."""
@@ -322,14 +337,18 @@ class ClawOpsConfig(BaseModel):
     discord_webhook_env: str = "CLAWOPS_DISCORD_WEBHOOK"
 
     @model_validator(mode="after")
-    def _os_info_name_is_free(self) -> ClawOpsConfig:
-        # Two sources writing one target id overwrite each other's snapshot row.
-        if self.os_info.enabled:
-            taken = {t.name for t in (*self.proxmox_targets, *self.idrac_targets, *self.generic_targets)}
-            if self.workstation.enabled:
-                taken.add(self.workstation.name)
-            if self.os_info.name in taken:
-                raise ValueError(f"os_info.name {self.os_info.name!r} is already used by another target")
+    def _names_are_free(self) -> ClawOpsConfig:
+        # The store keeps one latest row per target name, so two targets with one name overwrite each other.
+        # Checked for the newer sections (remote_nodes, os_info) so existing configs keep loading.
+        base = [t.name for t in (*self.proxmox_targets, *self.idrac_targets, *self.generic_targets)]
+        if self.workstation.enabled:
+            base.append(self.workstation.name)
+        seen = set(base)
+        newer = [n.name for n in self.remote_nodes] + ([self.os_info.name] if self.os_info.enabled else [])
+        for name in newer:
+            if name in seen:
+                raise ValueError(f"the name {name!r} is used by more than one target; names must be unique")
+            seen.add(name)
         return self
 
     @field_validator("mode", mode="before")

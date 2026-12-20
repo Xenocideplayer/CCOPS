@@ -111,7 +111,9 @@ Generate a token with `python -c "import secrets; print(secrets.token_hex(24))"`
 | `idrac_targets[]` | `name`, `transport` (`redfish` or `ipmi`), `vendor`, `url` (Redfish), `ipmitool_host` (IPMI), `username_env`, `password_env`, `temp_warn_c`, `temp_crit_c` | Redfish for iDRAC 7/8/9, iLO, Supermicro, OpenBMC. IPMI for iDRAC 6 and other legacy BMCs. Defaults: `BMC_USER` and `BMC_PASS`. For several BMCs with different logins, give each target its own `username_env` and `password_env`. |
 | `unifi` | `url`, `api_key_env`, `site`, `wan1_name`, `wan2_name`, `max_latency_ms`, `max_packet_loss_pct` | Drives the Dual-WAN gate. |
 | `headscale` | `url`, `api_key_env`, `key_expiry_warn_days` | Mesh status, read-only. |
-| `remote_nodes[]` | `name`, `url`, `token_env`, `allowlisted_services` | Hosts running `clawops-node`. |
+| `remote_nodes[]` | `name`, `url`, `token_env`, `verify_tls`, `allowlisted_services` | Hosts running `clawops-node` (Linux) or `clawops-probe` (Windows, macOS, BSD; see [PROBE.md](PROBE.md)). Polled every cycle, in parallel, over `GET /v1/health`. `url` must be `http://` or `https://` with no `user:password@`. Names must be unique across all targets. |
+| `generic_targets[]` | `name`, `address`, `device_kind`, `probes[]` | Anything else: TCP and HTTP reachability. See [DISCOVERY.md](DISCOVERY.md). |
+| `os_info` | `enabled`, `name`, `disk_warn_pct`, `disk_crit_pct`, `mem_warn_pct` | Opt-in extra facts (OS, uptime, memory, disk, battery, restart needed) about the machine ClawOps itself runs on, any OS. See [OS_PLUGINS.md](OS_PLUGINS.md). |
 | `workstation` | `enabled`, `disk_warn_pct`, `disk_crit_pct`, `check_smart` | Local Linux probe. Disable it for hardware-only test runs. |
 | `ups` | `enabled`, `ups_spec`, `lockdown_sandbox` | Opt-in NUT probe. On-battery triggers the lockdown policy. |
 | `storage_probe` | `enabled`, `check_perccli`, `perccli_bin`, `smart_devices` | Opt-in RAID and SMART. |
@@ -127,7 +129,7 @@ Generate a token with `python -c "import secrets; print(secrets.token_hex(24))"`
 uv run python scripts/render-local-policy.py --config config/clawops.local.yaml
 ```
 
-This writes and lints `openshell/policy.local.yaml` and `openshell/policy.local-wan2-lockdown.yaml` (both gitignored). Hardware gets `GET` only. `POST` mutations are scoped to the `remote_nodes` you listed, and the lockdown policy removes them during WAN2 failover or UPS battery power. Needs the `openshell` CLI for the lint step.
+This writes and lints `openshell/policy.local.yaml` and `openshell/policy.local-wan2-lockdown.yaml` (both gitignored). Hardware gets `GET` only. `POST` mutations are scoped to the `remote_nodes` you listed (a `clawops-probe` host is listed the same way but only ever serves `GET`; it answers the others with 405), and the lockdown policy removes them during WAN2 failover or UPS battery power. Needs the `openshell` CLI for the lint step.
 
 ## 6. Command reference
 
@@ -149,7 +151,8 @@ Global option: `--config PATH` goes **before** the subcommand, for example `uv r
 | `self-update [--repo-url U] [--branch B] [--dry-run]` | Atomic in-place update with policy lint and rollback. | No (changes the install only) |
 | `doctor [--policy PATH] [--offline] [--json]` | Check config, devices, credential variable names (never values), tools and reachability. | Plain TCP connects to your own targets |
 | `sandbox-feed`, `sandbox-query` | Synthetic simulator for the OpenClaw sandbox demo only. Not part of live monitoring. | No |
-| `clawops-node` | The remote node daemon (separate entry point). | Local to that host |
+| `clawops-node` | The remote node daemon for Linux (separate entry point). | Local to that host |
+| `clawops-probe` | Read-only agent for Windows, macOS, BSD and anything else (separate entry point). See [PROBE.md](PROBE.md). | Local to that host |
 
 `status` and `tui` poll real systems and can fire collector webhooks. Use `--no-poll` to read the store only. Keep `status --json` and `gate` output local. Both can include internal names.
 
@@ -177,6 +180,8 @@ A deterministic pre-filter decides first. Plain read-only checks on an allowlist
 Exit code 0 means `safe`; 2 means `dangerous` or `out_of_scope`. The history stores the verdict and stage only, never the command text.
 
 ## 8. The remote node daemon (`clawops-node`)
+
+For Windows, macOS, BSD or other non-Linux machines run `clawops-probe` instead (read-only, same address, token and variables): see [PROBE.md](PROBE.md).
 
 Runs on a VPS, VM or LXC you want to maintain. It has no shell endpoint. Endpoints: `GET /v1/health`, `GET /v1/diagnose?unit=`, `POST /v1/maintenance/restart`, `install` and `upgrade`, all with a Bearer token.
 

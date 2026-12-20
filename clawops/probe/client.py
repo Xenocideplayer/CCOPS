@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import math
 import os
+import time
 
 import httpx
 
 from clawops.adapters.base import HealthStatus, TargetHealth
 from clawops.config import RemoteNodeConfig
-from clawops.osinfo import FACT_KINDS, plain
+from clawops.osinfo import check_fact, plain
 
 MAX_BODY = 131072
+DEADLINE_S = 8.0           # the whole exchange, however slowly the other side drips
 METRIC_KEYS = ("cpu_pct", "mem_pct", "disk_root_pct", "max_temp_c", "temp_c", "uptime_s", "load_1m",
                "battery_charge_pct", "failed_unit_count")
 STATUS = {"ok": HealthStatus.HEALTHY, "healthy": HealthStatus.HEALTHY,
@@ -23,52 +25,66 @@ def _num(v: object) -> bool:
 
 
 class RemoteNodeAdapter:
-    """GET /v1/health only. The reply is untrusted: sizes, types and text are re-checked before use."""
+    """GET /v1/health only. The reply is untrusted: size, time, types and text are all bounded."""
 
     def __init__(self, node: RemoteNodeConfig, client: httpx.Client | None = None) -> None:
         self.node, self._client = node, client
+        self.target = node        # the collector names a failed poll after `.target.name`
+
+    def _result(self, status: HealthStatus, summary: str, **kw) -> TargetHealth:
+        return TargetHealth(target_id=self.node.name, source="remote_node", status=status, summary=summary, **kw)
 
     def poll(self) -> TargetHealth:
-        token = os.environ.get(self.node.token_env, "")
-        name = self.node.name
-        if not token:
-            return TargetHealth(target_id=name, source="remote_node", status=HealthStatus.UNKNOWN,
-                                summary=f"no token: set {self.node.token_env}")
-        client = self._client or httpx.Client(verify=self.node.verify_tls, timeout=6.0, follow_redirects=False)
         try:
-            resp = client.get(self.node.url.rstrip("/") + "/v1/health", headers={"Authorization": f"Bearer {token}"})
+            return self._poll()
+        except Exception as exc:  # noqa: BLE001 - never let one machine break the cycle, and never echo URLs or tokens
+            return self._result(HealthStatus.UNKNOWN, f"could not poll ({type(exc).__name__})")
+
+    def _poll(self) -> TargetHealth:
+        token = os.environ.get(self.node.token_env, "")
+        if not token:
+            return self._result(HealthStatus.UNKNOWN, f"no token: set {self.node.token_env}")
+        client = self._client or httpx.Client(verify=self.node.verify_tls, timeout=6.0, follow_redirects=False)
+        started = time.monotonic()
+        try:
+            with client.stream("GET", self.node.url.rstrip("/") + "/v1/health",
+                               headers={"Authorization": f"Bearer {token}"}) as resp:
+                status_code, body, too_big = resp.status_code, bytearray(), False
+                if status_code == 200:
+                    for chunk in resp.iter_bytes():
+                        body += chunk
+                        if len(body) > MAX_BODY:
+                            too_big = True
+                            break
+                        if time.monotonic() - started > DEADLINE_S:
+                            return self._result(HealthStatus.CRITICAL, "too slow to answer", metrics={"reachable": False})
         except httpx.HTTPError:
-            return TargetHealth(target_id=name, source="remote_node", status=HealthStatus.CRITICAL,
-                                summary="unreachable", metrics={"reachable": False})
+            return self._result(HealthStatus.CRITICAL, "unreachable", metrics={"reachable": False})
         finally:
             if self._client is None:
                 client.close()
-        if resp.status_code in (401, 403):
-            return TargetHealth(target_id=name, source="remote_node", status=HealthStatus.UNKNOWN, summary="token rejected")
-        if resp.status_code != 200 or len(resp.content) > MAX_BODY:
-            return TargetHealth(target_id=name, source="remote_node", status=HealthStatus.UNKNOWN,
-                                summary=f"unexpected reply ({resp.status_code})")
+        if status_code in (401, 403):
+            return self._result(HealthStatus.UNKNOWN, "token rejected")
+        if status_code != 200 or too_big:
+            return self._result(HealthStatus.UNKNOWN, f"unexpected reply ({status_code})" if not too_big else "reply too large")
         try:
-            doc = resp.json()
+            import json
+            doc = json.loads(bytes(body))
         except ValueError:
             doc = None
         if not isinstance(doc, dict):
-            return TargetHealth(target_id=name, source="remote_node", status=HealthStatus.UNKNOWN, summary="unreadable reply")
-        status = STATUS.get(str(doc.get("status")), HealthStatus.UNKNOWN)
+            return self._result(HealthStatus.UNKNOWN, "unreadable reply")
+        status = STATUS.get(doc.get("status") if isinstance(doc.get("status"), str) else "", HealthStatus.UNKNOWN)
         metrics: dict = {"reachable": True}
         raw = doc.get("metrics") if isinstance(doc.get("metrics"), dict) else {}
         raw = {**raw, "disk_root_pct": raw.get("disk_root_pct", doc.get("disk_root_pct"))}
         for key in METRIC_KEYS:
             if _num(raw.get(key)) and raw[key] >= 0:
                 metrics[key] = raw[key]
-        facts = []
-        for f in (doc.get("facts") if isinstance(doc.get("facts"), list) else [])[:24]:
-            if isinstance(f, dict) and f.get("kind") in FACT_KINDS and isinstance(f.get("key"), str):
-                facts.append({"key": plain(f["key"], 40), "label": plain(f.get("label", ""), 40), "kind": f["kind"], "value": f.get("value")})
+        facts = [f for f in (check_fact(x) for x in (doc.get("facts") if isinstance(doc.get("facts"), list) else [])[:24]) if f]
         problems = [plain(p, 80) for p in (doc.get("problems") if isinstance(doc.get("problems"), list) else [])[:8] if isinstance(p, str)]
         if status == HealthStatus.HEALTHY:
             summary = plain(next((f["value"] for f in facts if f["key"] == "os" and isinstance(f["value"], str)), "reachable"), 60)
         else:
-            summary = "; ".join(problems) or str(doc.get("status"))[:40]
-        return TargetHealth(target_id=name, source="remote_node", status=status, summary=summary, metrics=metrics,
-                            details={"facts": facts})
+            summary = "; ".join(problems) or plain(doc.get("status") if isinstance(doc.get("status"), str) else "unknown status", 40)
+        return self._result(status, summary, metrics=metrics, details={"facts": facts})

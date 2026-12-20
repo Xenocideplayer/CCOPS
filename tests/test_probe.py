@@ -218,6 +218,83 @@ def test_connection_flood_is_capped(serve, monkeypatch):
     assert httpx.get(url + "/v1/health", headers=AUTH).status_code == 200       # recovers once they leave
 
 
+def test_dripping_clients_are_cut_off_by_an_overall_deadline(serve, monkeypatch):
+    monkeypatch.setattr(agent, "CONNECTION_DEADLINE_S", 0.8)
+    srv, url = serve()
+    c = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=4)
+    started = time.monotonic()
+    try:
+        for _ in range(20):                       # one byte every 0.2 s would last 4 s
+            c.sendall(b"G")
+            time.sleep(0.2)
+    except OSError:
+        pass
+    assert time.monotonic() - started < 3.0, "the connection must be cut near the deadline"
+    c.close()
+    assert httpx.get(url + "/v1/health", headers=AUTH).status_code == 200
+
+
+def test_slow_collection_is_still_cached():
+    now = [0.0]
+
+    class Slow(Canned):
+        def collect(self, host):
+            now[0] += 8.0                         # takes longer than the cache window
+            return super().collect(host)
+    plugin = Slow()
+    reader = agent.Reader(plugin, Host(), "n", clock=lambda: now[0])
+    reader.body()
+    reader.body()
+    assert plugin.calls == 1
+
+
+def test_non_finite_numbers_do_not_break_the_reply(serve):
+    r = good_reading()
+    r.metrics.update(disk_root_pct=float("inf"), load_1m=float("nan"))
+    plugin = Canned(r)
+    srv, url = serve(plugin)
+    doc = httpx.get(url + "/v1/health", headers=AUTH).json()
+    assert doc["metrics"]["load_1m"] is None
+    httpx.get(url + "/v1/health", headers=AUTH)
+    assert plugin.calls == 1
+
+
+def test_token_with_non_ascii_characters_works():
+    token = "p\u00e4ssw\u00f6rd-0123456789"
+    srv = agent.make_server("127.0.0.1", 0, token, "n", plugin=Canned())
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    try:
+        r = httpx.get(f"http://127.0.0.1:{srv.server_address[1]}/v1/health", headers={"Authorization": f"Bearer {token}".encode("utf-8")})
+        assert r.status_code == 200
+        assert httpx.get(f"http://127.0.0.1:{srv.server_address[1]}/v1/health", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_connection_slot_is_returned_if_a_thread_cannot_start(serve, monkeypatch):
+    monkeypatch.setattr(agent, "MAX_CONNECTIONS", 2)
+    srv, url = serve()
+    import socketserver
+    original = socketserver.ThreadingMixIn.process_request
+    calls = []
+
+    def failing(self, request, client_address):
+        calls.append(1)
+        if len(calls) <= 2:
+            raise RuntimeError("can't start new thread")
+        return original(self, request, client_address)
+    monkeypatch.setattr(socketserver.ThreadingMixIn, "process_request", failing)
+    for _ in range(2):
+        try:
+            c = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=2)
+            c.close()
+        except OSError:
+            pass
+        time.sleep(0.1)
+    assert httpx.get(url + "/v1/health", headers=AUTH).status_code == 200       # slots were not leaked
+
+
 # ------------------------------------------------------------------ collector side
 
 def remote(url, **kw):
@@ -330,3 +407,99 @@ def test_agent_runs_from_a_plain_python_install(tmp_path):
     )
     out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert out.stdout.strip() == "ok", out.stderr
+
+
+# ---- fixes from the second blind audit of PR 26 ----
+
+def test_oversized_reply_is_cut_off_while_streaming(monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    sent = []
+
+    def endless():
+        for _ in range(10_000):                # 80 MB if fully read
+            sent.append(1)
+            yield b"x" * 8192
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, content=endless()))
+    h = client.RemoteNodeAdapter(remote("http://192.0.2.9:18445"), httpx.Client(transport=transport)).poll()
+    assert h.status == HealthStatus.UNKNOWN and "too large" in h.summary
+    assert len(sent) < 40, "must stop reading soon after the cap, not download everything"
+
+
+def test_dripping_reply_hits_an_overall_deadline(monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    monkeypatch.setattr(client, "DEADLINE_S", 0.3)
+
+    def drip():
+        for _ in range(100):
+            time.sleep(0.1)
+            yield b" "
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, content=drip()))
+    started = time.monotonic()
+    h = client.RemoteNodeAdapter(remote("http://192.0.2.9:18445"), httpx.Client(transport=transport)).poll()
+    assert time.monotonic() - started < 3 and h.status == HealthStatus.CRITICAL and "slow" in h.summary
+
+
+@pytest.mark.parametrize("url", ["http://user:pw@192.0.2.9:18445", "ftp://192.0.2.9", "http://[::1", "http://", "192.0.2.9:18445",
+                                 "http://192.0.2.9:99999", "file:///etc/passwd"])
+def test_bad_node_urls_are_rejected_by_the_config(url):
+    with pytest.raises(ValueError):
+        RemoteNodeConfig(name="x", url=url)
+
+
+def test_a_token_that_cannot_be_sent_does_not_escape(monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", "t\u00f6ken-\u20ac" + "x" * 20)
+    h = client.RemoteNodeAdapter(remote("http://192.0.2.9:18445")).poll()
+    assert h.target_id == "win-box" and h.status in (HealthStatus.UNKNOWN, HealthStatus.CRITICAL)
+    assert "t\u00f6ken" not in h.summary and "192.0.2.9" not in h.summary
+
+
+def test_failed_poll_is_filed_under_the_nodes_name(tmp_path, monkeypatch):
+    class Boom(client.RemoteNodeAdapter):
+        def _poll(self):
+            raise RuntimeError("secret " + TOKEN)
+    h = Boom(remote("http://192.0.2.9:18445")).poll()
+    assert h.target_id == "win-box" and TOKEN not in h.summary and h.summary == "could not poll (RuntimeError)"
+    assert Boom(remote("http://192.0.2.9:18445")).target.name == "win-box"
+
+
+def test_duplicate_names_are_rejected_across_sections():
+    n = {"name": "same", "url": "http://192.0.2.9:18445"}
+    with pytest.raises(ValueError):
+        ClawOpsConfig(workstation={"enabled": False}, remote_nodes=[n, n])
+    with pytest.raises(ValueError):
+        ClawOpsConfig(workstation={"enabled": True, "name": "same"}, remote_nodes=[n])
+    with pytest.raises(ValueError):
+        ClawOpsConfig(workstation={"enabled": False}, remote_nodes=[n], os_info={"enabled": True, "name": "same"})
+    ClawOpsConfig(workstation={"enabled": False}, remote_nodes=[n, {**n, "name": "other"}])
+
+
+def test_stored_facts_are_checked_before_storing(monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    reply = {"status": "ok", "facts": [{"key": "a", "label": "A", "kind": "percent", "value": "high"},
+                                       {"key": "b", "label": "B", "kind": "text", "value": {"nested": 1}},
+                                       {"key": "c", "label": "C", "kind": "bytes", "value": float("1e30")},
+                                       {"key": "d", "label": "D", "kind": "count", "value": 3}]}
+    h = client.RemoteNodeAdapter(remote("http://192.0.2.9:18445"), httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=reply)))).poll()
+    assert [f["key"] for f in h.details["facts"]] == ["d"]
+
+
+def test_status_text_is_cleaned(monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    h = client.RemoteNodeAdapter(remote("http://192.0.2.9:18445"), httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"status": "\x1b[31mweird\x07"})))).poll()
+    assert "\x1b" not in h.summary and "\x07" not in h.summary
+
+
+def test_remote_nodes_are_polled_at_the_same_time(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+
+    def slow(self):
+        time.sleep(0.5)
+        return client.TargetHealth(target_id=self.node.name, source="remote_node", status=HealthStatus.HEALTHY, summary="ok")
+    monkeypatch.setattr(client.RemoteNodeAdapter, "poll", slow)
+    nodes = [{"name": f"n{i}", "url": f"http://192.0.2.{10 + i}:18445", "token_env": "PROBE_TEST_TOKEN"} for i in range(6)]
+    config = ClawOpsConfig(workstation={"enabled": False}, remote_nodes=nodes, storage={"data_dir": tmp_path})
+    started = time.monotonic()
+    report = CollectorEngine(config, StateStore(tmp_path)).poll_once(enable_llm_triage=False)
+    assert time.monotonic() - started < 2.0, "six 0.5 s polls must overlap"
+    assert sorted(s.target_id for s in report.snapshots) == [f"n{i}" for i in range(6)]

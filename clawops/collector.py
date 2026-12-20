@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 from dataclasses import dataclass, field
 from typing import Callable
@@ -164,9 +165,15 @@ class CollectorEngine:
         report = PollCycleReport()
         before_calls = self.triage_worker.llm_call_count
 
-        for adapter in self._build_adapters():
+        adapters = self._build_adapters()
+        # Remote machines are asked at the same time, so a few black-holed ones cost one timeout, not one each.
+        remote = [a for a in adapters if isinstance(a, RemoteNodeAdapter)]
+        pool = ThreadPoolExecutor(max_workers=min(8, len(remote))) if remote else None
+        pending = {id(a): pool.submit(a.poll) for a in remote} if pool else {}
+
+        for adapter in adapters:
             try:
-                health = adapter.poll()
+                health = pending[id(adapter)].result() if id(adapter) in pending else adapter.poll()
             except Exception as exc:
                 target_obj = getattr(adapter, "target", None)
                 fallback_id = str(getattr(target_obj, "name", type(adapter).__name__))
@@ -247,4 +254,6 @@ class CollectorEngine:
             self._lockdown_active = False
 
         report.llm_calls_made = self.triage_worker.llm_call_count - before_calls
+        if pool:
+            pool.shutdown(wait=False, cancel_futures=True)
         return report

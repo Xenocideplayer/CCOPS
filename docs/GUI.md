@@ -70,6 +70,9 @@ The Settings page (key `8`) keeps its choices in this browser only (`localStorag
 | Appearance | Theme (match device, dark, light), spacing (comfortable or compact), text and interface size 90% to 175%. |
 | Accessibility | High contrast (also switches on if your device asks for more contrast), colour-blind safe status, thick keyboard focus outline, reduced motion, screen reader announcements, single-key shortcuts on or off. |
 | Units and time | Temperature (°C or °F), memory and disk sizes (1024-based KiB/GiB or 1000-based kB/GB), power (W, kW or BTU per hour), durations (3d 4h, 3 days 4 hours, or hours), number format (match device, 1,234.5, 1.234,5, 1 234,5), and 24-hour, 12-hour or UTC clocks. Applies to dials, graphs, readings and the System details card. |
+
+**System details.** A node's detail panel shows a System details card when its source sends typed facts: the machine ClawOps runs on (`os_info`, [OS_PLUGINS.md](OS_PLUGINS.md)) or a machine running `clawops-probe` ([PROBE.md](PROBE.md)). Values are re-validated before they are shown.
+
 | Behaviour | Refresh interval, start page, hide the end of IP addresses for screen sharing. |
 
 Also: Copy, paste-to-apply and reset for all settings at once (invalid pasted text changes nothing).

@@ -19,8 +19,8 @@ MIN_TOKEN_LEN = 16            # same floor as clawops-node
 CACHE_S = 5.0                 # one reading is shared this long
 MAX_CONNECTIONS = 64          # open connections, authenticated or not; more are closed at once
 MAX_CONCURRENT = 8            # requests being served at once; extra callers get 503, not a queue
-REQUEST_TIMEOUT_S = 5.0       # a client that stalls is dropped
-MAX_HEADER_BYTES = 8192
+REQUEST_TIMEOUT_S = 5.0       # one read may stall this long
+CONNECTION_DEADLINE_S = 5.0   # the whole request must arrive within this, however slowly it is dripped
 DEFAULT_PORT = 18445          # same as clawops-node, so discovery already recognises it
 
 _TAILNET = ipaddress.ip_network("100.64.0.0/10")
@@ -46,6 +46,17 @@ def is_lan_or_tailnet_bind_address(host: str) -> bool:
     except ValueError:
         return False
     return isinstance(addr, ipaddress.IPv4Address) and any(addr in net for net in _LAN)
+
+
+def _finite(value: object) -> object:
+    """Replace NaN and infinity (not valid JSON) with None, recursively."""
+    if isinstance(value, float):
+        return value if value == value and value not in (float("inf"), float("-inf")) else None
+    if isinstance(value, dict):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(v) for v in value]
+    return value
 
 
 class Reader:
@@ -85,8 +96,8 @@ class Reader:
                 "agent": "clawops-probe", "os_plugin": self.plugin.name, "problems": [plain(p, 80) for p in problems[:8]],
                 "metrics": metrics, "facts": facts,
             }
-            self._body = json.dumps(doc, separators=(",", ":"), allow_nan=False, default=str).encode("utf-8")
-            self._at = now
+            self._body = json.dumps(_finite(doc), separators=(",", ":"), allow_nan=False, default=str).encode("utf-8")
+            self._at = self.clock()      # after the work: a slow collection must still be cached for CACHE_S
             self.collections += 1
             return self._body
 
@@ -106,6 +117,26 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
         sys_version = ""
         protocol_version = "HTTP/1.0"
         timeout = REQUEST_TIMEOUT_S
+        _timer: threading.Timer | None = None
+
+        def setup(self) -> None:
+            super().setup()
+            # A read timeout alone lets a client drip one byte at a time forever. This closes the connection once
+            # CONNECTION_DEADLINE_S has passed no matter what.
+            self._timer = threading.Timer(CONNECTION_DEADLINE_S, self._cut)
+            self._timer.daemon = True
+            self._timer.start()
+
+        def _cut(self) -> None:
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        def finish(self) -> None:
+            if self._timer:
+                self._timer.cancel()
+            super().finish()
 
         def log_message(self, *_: object) -> None:           # never log: URLs and headers can carry secrets
             return
@@ -123,7 +154,8 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
 
         def _authorised(self) -> bool:
             try:
-                got = (self.headers.get("Authorization") or "").encode("utf-8")
+                # http.server decodes header bytes as latin-1; encoding back gives the bytes the client sent
+                got = (self.headers.get("Authorization") or "").encode("latin-1")
             except UnicodeEncodeError:
                 return False
             return hmac.compare_digest(got, expected)
@@ -164,7 +196,11 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
             if not open_slots.acquire(blocking=False):
                 self.shutdown_request(request)               # too many connections: drop, spend nothing
                 return
-            super().process_request(request, client_address)
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                open_slots.release()                         # the thread never started, so nothing else will
+                raise
 
         def process_request_thread(self, request, client_address) -> None:   # type: ignore[no-untyped-def]
             try:
@@ -179,7 +215,10 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
 
 def main() -> None:
     bind = os.environ.get("CLAWOPS_NODE_BIND", "127.0.0.1")
-    port = int(os.environ.get("CLAWOPS_NODE_PORT", str(DEFAULT_PORT)))
+    try:
+        port = int(os.environ.get("CLAWOPS_NODE_PORT", str(DEFAULT_PORT)))
+    except ValueError:
+        raise SystemExit("CLAWOPS_NODE_PORT must be a number.") from None
     allow_lan = os.environ.get("CLAWOPS_NODE_ALLOW_LAN_BIND", "0") == "1"
     allow_any = os.environ.get("CLAWOPS_NODE_ALLOW_ANY_BIND", "0") == "1"
     token = os.environ.get("CLAWOPS_NODE_TOKEN", "").strip()

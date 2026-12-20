@@ -205,7 +205,7 @@ def classify(ev: Evidence) -> tuple[str, str, str, str, list[str]]:
         lines.insert(0, "web page mentions UniFi")
         return "unifi", "ubiquiti", "medium", "", lines
     if 18445 in ports:
-        lines.insert(0, "ClawOps node port open")
+        lines.insert(0, "clawops-node or clawops-probe port open")
         return "clawops-node", "clawops", "medium", "", lines
     if ev.ipmi:
         lines.insert(0, "answers an IPMI presence ping")
@@ -289,7 +289,7 @@ def suggest(kind: str, vendor: str, ev: Evidence, name: str, label: str) -> tupl
         return "unifi", entry, [entry["api_key_env"]], ["Only one UniFi controller can be monitored. Create a read-only API key."]
     if kind == "clawops-node":
         entry = {"name": name, "url": f"http://{ev.ip}:18445", "token_env": f"{env}_TOKEN", "verify_tls": False}
-        return "remote_nodes", entry, [entry["token_env"]], ["Use the token printed when `clawops-node` was installed on that machine."]
+        return "remote_nodes", entry, [entry["token_env"]], ["Use the token you set as CLAWOPS_NODE_TOKEN on that machine (clawops-node for Linux, clawops-probe for Windows, macOS and BSD)."]
     if kind == "ups":
         entry = {"enabled": True, "name": name, "ups_spec": f"ups@{ev.ip}"}
         return "ups", entry, [], ["Replace `ups` in ups_spec with your UPS name from `upsc -l`. Only one UPS is monitored."]
