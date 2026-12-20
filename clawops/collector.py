@@ -167,7 +167,7 @@ class CollectorEngine:
         for f in facts if isinstance(facts, list) else []:
             if isinstance(f, dict):
                 f = dict(f)
-                for field in ("label", "value"):
+                for field in ("key", "label", "value"):
                     if isinstance(f.get(field), str):
                         f[field], _ = redact_text(f[field], self.config.redaction)
                 out.append(f)

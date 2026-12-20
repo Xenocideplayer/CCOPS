@@ -43,12 +43,13 @@ class RemoteNodeAdapter:
         The exchange runs on a daemon thread; if it outlives the deadline it is abandoned, and that node is not asked
         again until the old attempt ends, so a hostile node can hold at most one thread."""
         key = f"{self.node.name}|{self.node.url}"
+        done = threading.Event()
         with _LOCK:
             old = _STUCK.get(key)
             if old is not None and not old.is_set():
-                return self._result(HealthStatus.CRITICAL, "previous attempt still hanging", metrics={"reachable": False})
+                return self._result(HealthStatus.CRITICAL, "previous attempt still running", metrics={"reachable": False})
+            _STUCK[key] = done            # reserved before the thread exists, so two callers cannot both start one
         box: dict = {}
-        done = threading.Event()
 
         def run() -> None:
             try:
@@ -59,9 +60,10 @@ class RemoteNodeAdapter:
                 done.set()
         threading.Thread(target=run, name="clawops-remote-poll", daemon=True).start()
         if done.wait(DEADLINE_S + 1.0):
+            with _LOCK:
+                if _STUCK.get(key) is done:
+                    del _STUCK[key]
             return box["r"]
-        with _LOCK:
-            _STUCK[key] = done
         return self._result(HealthStatus.CRITICAL, "too slow to answer", metrics={"reachable": False})
 
     def _poll(self) -> TargetHealth:

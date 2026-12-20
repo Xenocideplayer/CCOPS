@@ -62,6 +62,13 @@ def serve():
         s.server_close()
 
 
+@pytest.fixture(autouse=True)
+def _clean_client_state():
+    client._STUCK.clear()
+    yield
+    client._STUCK.clear()
+
+
 def raw(port, request: bytes) -> bytes:
     c = socket.create_connection(("127.0.0.1", port), timeout=3)
     c.sendall(request)
@@ -540,7 +547,7 @@ def test_a_node_dripping_its_headers_cannot_stall_the_poll(monkeypatch):
     h = adapter.poll()
     assert time.monotonic() - started < 3 and h.status == HealthStatus.CRITICAL and "slow" in h.summary
     again = client.RemoteNodeAdapter(remote(f"http://127.0.0.1:{srv.getsockname()[1]}")).poll()      # same node, next cycle
-    assert "still hanging" in again.summary, "a stuck node must not collect more threads"
+    assert "still running" in again.summary, "a stuck node must not collect more threads"
     stop.set()
     srv.close()
     client._STUCK.clear()
@@ -602,3 +609,38 @@ def test_empty_and_duplicate_fact_keys_are_dropped(monkeypatch):
                                        {"key": "a", "label": "y", "kind": "count", "value": 2}]}
     h = client.RemoteNodeAdapter(remote("http://192.0.2.9:18445"), httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=reply)))).poll()
     assert [f["value"] for f in h.details["facts"]] == [1]
+
+
+def test_concurrent_polls_of_one_silent_node_start_one_thread(monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    monkeypatch.setattr(client, "DEADLINE_S", 0.3)
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(16)
+    held = []
+    threading.Thread(target=lambda: [held.append(srv.accept()[0]) for _ in range(16)], daemon=True).start()
+    node = remote(f"http://127.0.0.1:{srv.getsockname()[1]}")
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(client.RemoteNodeAdapter(node).poll())) for _ in range(5)]
+    [t.start() for t in threads]
+    [t.join(10) for t in threads]
+    assert len(results) == 5
+    time.sleep(0.2)
+    assert len(held) == 1, "only one connection attempt may be made while the first is outstanding"
+    for c in held:
+        c.close()
+    srv.close()
+
+
+def test_fact_keys_are_redacted_before_storing(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    reply = {"status": "ok", "facts": [{"key": "lan 192.168.7.7", "label": "x", "kind": "count", "value": 1}]}   # privacy-ok
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=reply))
+    config = ClawOpsConfig(workstation={"enabled": False}, remote_nodes=[remote("http://192.0.2.9:18445").model_dump()],
+                           storage={"data_dir": tmp_path})
+    real = client.httpx.Client
+    monkeypatch.setattr(client.httpx, "Client", lambda **kw: real(transport=transport, **kw))
+    store = StateStore(tmp_path)
+    CollectorEngine(config, store).poll_once(enable_llm_triage=False)
+    stored = next(r for r in store.latest_snapshots() if r["target_id"] == "win-box")
+    assert "192.168.7.7" not in json.dumps(stored["payload"])        # privacy-ok

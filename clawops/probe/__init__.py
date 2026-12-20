@@ -6,7 +6,8 @@ environment variables as `clawops-node`, so `remote_nodes:` entries and discover
 Design rules (see docs/PROBE.md):
 * standard library only, so it runs from a plain Python install on any OS (copy `clawops/probe` and `clawops/osinfo`);
 * read-only: GET only; every other method is refused; no endpoint takes an argument, runs a command or changes state;
-* nothing runs while nobody asks: no background thread, no timers, no polling loop;
+* nothing runs between requests: no polling loop, no standing background work (each connection has a short-lived
+  deadline timer);
 * one reading is shared for a few seconds, so many callers cost one collection;
 * same fail-closed token and bind rules as `clawops-node`.
 """
