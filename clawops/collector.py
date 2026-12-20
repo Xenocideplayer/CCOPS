@@ -160,6 +160,19 @@ class CollectorEngine:
         except Exception:
             pass
 
+    def _redacted_facts(self, details: object) -> list[dict]:
+        """Facts are stored like any other text: secrets removed first (a remote machine chooses these words)."""
+        facts = details.get("facts", []) if isinstance(details, dict) else []
+        out = []
+        for f in facts if isinstance(facts, list) else []:
+            if isinstance(f, dict):
+                f = dict(f)
+                for field in ("label", "value"):
+                    if isinstance(f.get(field), str):
+                        f[field], _ = redact_text(f[field], self.config.redaction)
+                out.append(f)
+        return out
+
     def poll_once(self, enable_llm_triage: bool = True) -> PollCycleReport:
         """Run one deterministic Tier-0 poll cycle across all configured targets."""
         report = PollCycleReport()
@@ -195,7 +208,7 @@ class CollectorEngine:
                 payload={
                     "metrics": health.metrics,
                     "pending_updates": health.pending_updates,
-                    "facts": health.details.get("facts", []) if isinstance(health.details, dict) else [],
+                    "facts": self._redacted_facts(health.details),
                     "log_raw_count": scrubbed.raw_line_count,
                     "log_unique_count": scrubbed.unique_line_count,
                     "injection_detected": scrubbed.injection_detected,

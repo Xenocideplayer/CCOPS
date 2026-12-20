@@ -160,7 +160,14 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
                 return False
             return hmac.compare_digest(got, expected)
 
+        def _request_read(self) -> None:
+            # The deadline exists to stop a client dripping its request. Once the request has been read it has
+            # done its job, and must not cut a legitimate answer that takes a while to collect.
+            if self._timer:
+                self._timer.cancel()
+
         def do_GET(self) -> None:  # noqa: N802
+            self._request_read()
             if not self._authorised():
                 return self._send(401, b'{"detail":"unauthorized"}')
             path = self.path.split("?", 1)[0]
@@ -174,6 +181,7 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
                 slots.release()
 
         def _refuse(self) -> None:
+            self._request_read()
             # Authenticate first so strangers learn nothing, then refuse: this agent never changes anything.
             if not self._authorised():
                 return self._send(401, b'{"detail":"unauthorized"}')

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import threading
 import time
 
 import httpx
@@ -14,6 +16,8 @@ from clawops.osinfo import check_fact, plain
 
 MAX_BODY = 131072
 DEADLINE_S = 8.0           # the whole exchange, however slowly the other side drips
+_STUCK: dict[str, threading.Event] = {}      # polls still running after their deadline, by node
+_LOCK = threading.Lock()
 METRIC_KEYS = ("cpu_pct", "mem_pct", "disk_root_pct", "max_temp_c", "temp_c", "uptime_s", "load_1m",
                "battery_charge_pct", "failed_unit_count")
 STATUS = {"ok": HealthStatus.HEALTHY, "healthy": HealthStatus.HEALTHY,
@@ -35,23 +39,46 @@ class RemoteNodeAdapter:
         return TargetHealth(target_id=self.node.name, source="remote_node", status=status, summary=summary, **kw)
 
     def poll(self) -> TargetHealth:
-        try:
-            return self._poll()
-        except Exception as exc:  # noqa: BLE001 - never let one machine break the cycle, and never echo URLs or tokens
-            return self._result(HealthStatus.UNKNOWN, f"could not poll ({type(exc).__name__})")
+        """Bounded by DEADLINE_S in total, including a peer that drips its headers (a per-read timeout cannot stop that).
+        The exchange runs on a daemon thread; if it outlives the deadline it is abandoned, and that node is not asked
+        again until the old attempt ends, so a hostile node can hold at most one thread."""
+        key = f"{self.node.name}|{self.node.url}"
+        with _LOCK:
+            old = _STUCK.get(key)
+            if old is not None and not old.is_set():
+                return self._result(HealthStatus.CRITICAL, "previous attempt still hanging", metrics={"reachable": False})
+        box: dict = {}
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                box["r"] = self._poll()
+            except Exception as exc:  # noqa: BLE001 - never echo URLs or tokens
+                box["r"] = self._result(HealthStatus.UNKNOWN, f"could not poll ({type(exc).__name__})")
+            finally:
+                done.set()
+        threading.Thread(target=run, name="clawops-remote-poll", daemon=True).start()
+        if done.wait(DEADLINE_S + 1.0):
+            return box["r"]
+        with _LOCK:
+            _STUCK[key] = done
+        return self._result(HealthStatus.CRITICAL, "too slow to answer", metrics={"reachable": False})
 
     def _poll(self) -> TargetHealth:
-        token = os.environ.get(self.node.token_env, "")
+        token = os.environ.get(self.node.token_env, "").strip()
         if not token:
             return self._result(HealthStatus.UNKNOWN, f"no token: set {self.node.token_env}")
         client = self._client or httpx.Client(verify=self.node.verify_tls, timeout=6.0, follow_redirects=False)
         started = time.monotonic()
         try:
             with client.stream("GET", self.node.url.rstrip("/") + "/v1/health",
-                               headers={"Authorization": f"Bearer {token}"}) as resp:
+                               headers={"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}) as resp:
                 status_code, body, too_big = resp.status_code, bytearray(), False
+                if status_code == 200 and resp.headers.get("content-encoding", "identity").lower() not in ("identity", ""):
+                    return self._result(HealthStatus.UNKNOWN, "unexpected reply (compressed)")
                 if status_code == 200:
-                    for chunk in resp.iter_bytes():
+                    # a real network response streams; a canned one in tests is already in memory
+                    for chunk in ([resp.content] if resp.is_stream_consumed else resp.iter_raw()):
                         body += chunk
                         if len(body) > MAX_BODY:
                             too_big = True
@@ -68,7 +95,6 @@ class RemoteNodeAdapter:
         if status_code != 200 or too_big:
             return self._result(HealthStatus.UNKNOWN, f"unexpected reply ({status_code})" if not too_big else "reply too large")
         try:
-            import json
             doc = json.loads(bytes(body))
         except ValueError:
             doc = None
@@ -81,7 +107,12 @@ class RemoteNodeAdapter:
         for key in METRIC_KEYS:
             if _num(raw.get(key)) and raw[key] >= 0:
                 metrics[key] = raw[key]
-        facts = [f for f in (check_fact(x) for x in (doc.get("facts") if isinstance(doc.get("facts"), list) else [])[:24]) if f]
+        facts, seen = [], set()
+        for x in (doc.get("facts") if isinstance(doc.get("facts"), list) else [])[:24]:
+            f = check_fact(x)
+            if f and f["key"] not in seen:
+                seen.add(f["key"])
+                facts.append(f)
         problems = [plain(p, 80) for p in (doc.get("problems") if isinstance(doc.get("problems"), list) else [])[:8] if isinstance(p, str)]
         if status == HealthStatus.HEALTHY:
             summary = plain(next((f["value"] for f in facts if f["key"] == "os" and isinstance(f["value"], str)), "reachable"), 60)

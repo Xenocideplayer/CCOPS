@@ -120,6 +120,14 @@ class RemoteNodeConfig(BaseModel):
     verify_tls: bool = False
     allowlisted_services: list[str] = Field(default_factory=list)
 
+    @field_validator("name")
+    @classmethod
+    def _safe_name(cls, value: str) -> str:
+        clean = value.strip()
+        if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
+            raise ValueError(f"Invalid target name: {value!r}")
+        return clean
+
     @field_validator("url")
     @classmethod
     def _plain_http_url(cls, value: str) -> str:
@@ -128,7 +136,8 @@ class RemoteNodeConfig(BaseModel):
         try:
             parts = urlsplit(value.strip())
             ok = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.username is None and parts.password is None
-            parts.port  # noqa: B018 - raises on a bad port
+            if parts.port == 0 or any(c.isspace() for c in (parts.hostname or "")):
+                ok = False
         except ValueError:
             ok = False
         if not ok:

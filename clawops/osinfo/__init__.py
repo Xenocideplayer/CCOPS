@@ -37,7 +37,7 @@ def plain(value: object, limit: int = MAX_TEXT) -> str:
 
 def check_fact(f: object) -> dict | None:
     """One fact from an untrusted source: known kind, sane value, cleaned and bounded text. None if unusable."""
-    if not isinstance(f, dict) or f.get("kind") not in FACT_KINDS or not isinstance(f.get("key"), str):
+    if not isinstance(f, dict) or f.get("kind") not in FACT_KINDS or not isinstance(f.get("key"), str) or not plain(f["key"], 40):
         return None
     kind, value = f["kind"], f.get("value")
     if kind == "text":

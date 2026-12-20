@@ -503,3 +503,102 @@ def test_remote_nodes_are_polled_at_the_same_time(tmp_path, monkeypatch):
     report = CollectorEngine(config, StateStore(tmp_path)).poll_once(enable_llm_triage=False)
     assert time.monotonic() - started < 2.0, "six 0.5 s polls must overlap"
     assert sorted(s.target_id for s in report.snapshots) == [f"n{i}" for i in range(6)]
+
+
+# ---- fixes from the third blind audit of PR 26 ----
+
+def test_a_slow_reading_is_not_cut_by_the_request_deadline(serve, monkeypatch):
+    monkeypatch.setattr(agent, "CONNECTION_DEADLINE_S", 0.5)
+
+    class Slow(Canned):
+        def collect(self, host):
+            time.sleep(1.5)                      # far past the request deadline, within the command budget
+            return super().collect(host)
+    srv, url = serve(Slow())
+    r = httpx.get(url + "/v1/health", headers=AUTH, timeout=10)
+    assert r.status_code == 200 and r.json()["facts"]
+
+
+def test_a_node_dripping_its_headers_cannot_stall_the_poll(monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    monkeypatch.setattr(client, "DEADLINE_S", 0.5)
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    stop = threading.Event()
+
+    def drip():
+        while not stop.is_set():
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=lambda c=c: [c.sendall(b"H") or time.sleep(0.2) for _ in range(40)] and None, daemon=True).start()
+    threading.Thread(target=drip, daemon=True).start()
+    adapter = client.RemoteNodeAdapter(remote(f"http://127.0.0.1:{srv.getsockname()[1]}"))
+    started = time.monotonic()
+    h = adapter.poll()
+    assert time.monotonic() - started < 3 and h.status == HealthStatus.CRITICAL and "slow" in h.summary
+    again = client.RemoteNodeAdapter(remote(f"http://127.0.0.1:{srv.getsockname()[1]}")).poll()      # same node, next cycle
+    assert "still hanging" in again.summary, "a stuck node must not collect more threads"
+    stop.set()
+    srv.close()
+    client._STUCK.clear()
+
+
+def test_compressed_replies_are_refused(monkeypatch):
+    import gzip
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    seen = {}
+
+    def handler(request):
+        seen["accept"] = request.headers.get("accept-encoding")
+        return httpx.Response(200, content=gzip.compress(b"{}"), headers={"content-encoding": "gzip"})
+    h = client.RemoteNodeAdapter(remote("http://192.0.2.9:18445"), httpx.Client(transport=httpx.MockTransport(handler))).poll()
+    assert seen["accept"] == "identity" and h.status == HealthStatus.UNKNOWN and "compressed" in h.summary
+
+
+def test_token_whitespace_is_ignored(monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", "  " + TOKEN + "\n")
+    got = {}
+
+    def handler(request):
+        got["auth"] = request.headers.get("authorization")
+        return httpx.Response(200, json={"status": "ok"})
+    client.RemoteNodeAdapter(remote("http://192.0.2.9:18445"), httpx.Client(transport=httpx.MockTransport(handler))).poll()
+    assert got["auth"] == f"Bearer {TOKEN}"
+
+
+@pytest.mark.parametrize("name", ["../x", "a b", "x\x1b[31m", "", "a" * 80, ".hidden"])
+def test_node_names_are_safe(name):
+    with pytest.raises(ValueError):
+        RemoteNodeConfig(name=name, url="http://192.0.2.9:18445")
+
+
+@pytest.mark.parametrize("url", ["http://192.0.2.9:0", "http://a b:80"])
+def test_more_bad_urls(url):
+    with pytest.raises(ValueError):
+        RemoteNodeConfig(name="x", url=url)
+
+
+def test_facts_are_redacted_before_storing(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    reply = {"status": "ok", "facts": [{"key": "os", "label": "OS", "kind": "text", "value": "Host 192.168.7.7 up"}]}   # privacy-ok
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=reply))
+    config = ClawOpsConfig(workstation={"enabled": False}, remote_nodes=[remote("http://192.0.2.9:18445").model_dump()],
+                           storage={"data_dir": tmp_path})
+    real = client.httpx.Client
+    monkeypatch.setattr(client.httpx, "Client", lambda **kw: real(transport=transport, **kw))
+    store = StateStore(tmp_path)
+    CollectorEngine(config, store).poll_once(enable_llm_triage=False)
+    stored = next(r for r in store.latest_snapshots() if r["target_id"] == "win-box")
+    assert "192.168.7.7" not in json.dumps(stored["payload"])        # privacy-ok
+
+
+def test_empty_and_duplicate_fact_keys_are_dropped(monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    reply = {"status": "ok", "facts": [{"key": "", "label": "x", "kind": "count", "value": 1},
+                                       {"key": "a", "label": "x", "kind": "count", "value": 1},
+                                       {"key": "a", "label": "y", "kind": "count", "value": 2}]}
+    h = client.RemoteNodeAdapter(remote("http://192.0.2.9:18445"), httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=reply)))).poll()
+    assert [f["value"] for f in h.details["facts"]] == [1]
