@@ -53,7 +53,7 @@ def _build_store(config: ClawOpsConfig) -> StateStore:
 def main(ctx: click.Context, config_path: Path | None) -> None:
     """ClawOps — Autonomous Homelab & Workstation Supervisor."""
     ctx.ensure_object(dict)
-    if ctx.invoked_subcommand in ("chat", "sandbox-feed", "sandbox-query"):
+    if ctx.invoked_subcommand in ("chat", "sandbox-feed", "sandbox-query", "gui"):
         # The offline demo must not even read a host config or its credentials.
         ctx.obj["config_path"] = config_path
     else:
@@ -466,6 +466,52 @@ def self_update(
     )
     if result.status in ("failed", "rolled_back"):
         sys.exit(1)
+
+
+def _free_port(host: str, start: int) -> int:
+    import socket
+
+    for port in range(start, start + 20):
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as probe:
+            if probe.connect_ex((host, port)) != 0:
+                return port
+    raise click.ClickException(f"No free port between {start} and {start + 19}.")
+
+
+@main.command()
+@click.option("--host", default="127.0.0.1", show_default=True, help="Loopback address only.")
+@click.option("--port", type=int, default=8765, show_default=True, help="First port to try.")
+@click.option("--demo", is_flag=True, help="Offline synthetic fleet. Reads no host config or credentials.")
+@click.option("--no-poll", is_flag=True, help="Only read the store. Let `clawops collect` do the polling.")
+@click.option("--llm", is_flag=True, help="Allow Tier-1 Ollama triage and the CPU gate judge.")
+@click.option("--no-open", is_flag=True, help="Do not open a browser tab.")
+@click.pass_context
+def gui(ctx: click.Context, host: str, port: int, demo: bool, no_poll: bool, llm: bool, no_open: bool) -> None:
+    """Open the optional local web dashboard (read-only, loopback only)."""
+    import atexit
+    import webbrowser
+
+    import uvicorn
+
+    from clawops.gui import ALLOWED_HOSTS, create_app
+    from clawops.gui.demo import DemoFeed
+
+    if host.lower() not in {h.strip("[]") for h in ALLOWED_HOSTS}:
+        raise click.ClickException("The GUI has no login. Use 127.0.0.1, localhost or ::1 only.")
+    if demo:
+        config, store, feed, directory = DemoFeed.create()
+        atexit.register(shutil.rmtree, directory, True)
+    else:
+        config = load_config(ctx.obj["config_path"])
+        store, feed = _build_store(config), None
+    app = create_app(config, store, demo=feed, poll=not no_poll, llm=llm)
+    port = _free_port(host, port)
+    shown = f"[{host}]" if ":" in host else host
+    url = f"http://{shown}:{port}/"
+    click.echo(f"ClawCenterOPS GUI{' (offline demo)' if demo else ''} at {url}  (Ctrl+C to stop)")
+    if not no_open:
+        webbrowser.open(url)
+    uvicorn.run(app, host=host, port=port, log_level="warning")
 
 
 @main.command()

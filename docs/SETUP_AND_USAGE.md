@@ -64,6 +64,8 @@ uv run clawops tui --once                        # one dashboard frame (polls th
 
 The [README](../README.md) lists the chat grammar. Chat never queues, approves or runs maintenance.
 
+Prefer buttons and dials? `uv run clawops gui --demo` opens an offline web dashboard with the same synthetic fleet. See [GUI.md](GUI.md).
+
 ## 5. Configure
 
 Copy the example and edit the copy. The example points at `127.0.0.1` stand-ins, so it never touches real gear until you change it.
@@ -132,6 +134,7 @@ Global option: `--config PATH` goes **before** the subcommand, for example `uv r
 | `collect [--once] [--no-llm] [--interval N]` | Poll all configured targets, store snapshots, create incidents. Prints `polled N targets \| incidents=... \| llm_calls=...`. | Yes, read-only |
 | `status [--json] [--no-poll]` | Show fleet, WAN, incidents and deployments. Polls first unless `--no-poll`. | Yes unless `--no-poll` |
 | `tui [--once] [--refresh S] [--no-llm]` | Live Rich dashboard. Polls the configured targets. | Yes |
+| `gui [--demo] [--no-poll] [--llm] [--no-open] [--port N]` | Optional local web dashboard: dials, graphs, node detail, gate tester. Read-only, loopback only. See [GUI.md](GUI.md). | Yes unless `--demo` or `--no-poll` |
 | `chat [--demo] [--json] [--discord-preview] [REQUEST]` | Inspect stored readings and preview node ranges. Never runs maintenance. | No (reads the store) |
 | `gate COMMAND --scope TEXT [--allow-target X] [--wan2] [--ups-battery] [--no-llm]` | Judge a proposed command. Exit code 2 means not `safe`. | No |
 | `update-canary --version V [--target T] [--verify-seconds S]` | Dual-WAN-gated canary update with automatic rollback. | Writes to the canary target |

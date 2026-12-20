@@ -166,6 +166,31 @@ class StateStore:
             results.append(item)
         return results
 
+    def snapshot_history(
+        self, since: float = 0.0, target_id: str | None = None, limit: int = 5000
+    ) -> list[dict[str, Any]]:
+        """Read-only time series of snapshots (oldest first) for graphs."""
+        query = "SELECT ts, target_id, source, status, payload_json FROM snapshots WHERE ts >= ?"
+        args: list[Any] = [since]
+        if target_id is not None:
+            query += " AND target_id = ?"
+            args.append(target_id)
+        query += " ORDER BY ts DESC LIMIT ?"
+        args.append(max(1, min(int(limit), 200000)))
+        with self._connect() as conn:
+            rows = conn.execute(query, args).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            item = dict(row)
+            try:
+                payload = json.loads(item.pop("payload_json"))
+            except ValueError:
+                payload = {}
+            metrics = payload.get("metrics") if isinstance(payload, dict) else None
+            item["metrics"] = metrics if isinstance(metrics, dict) else {}
+            results.append(item)
+        return results
+
     def record_incident(
         self,
         target_id: str,

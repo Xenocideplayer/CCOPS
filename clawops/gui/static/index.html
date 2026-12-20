@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="clawops-token" content="__TOKEN__">
+<title>ClawCenterOPS</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#view">Skip to content</a>
+<div class="app" id="app">
+  <aside class="sidebar" aria-label="Primary">
+    <div class="brand">
+      <img src="/static/favicon.svg" width="32" height="32" alt="">
+      <div class="brand-text"><strong>ClawCenterOPS</strong><span>Operations dashboard</span></div>
+    </div>
+    <nav id="nav" class="nav"></nav>
+    <div class="side-foot">
+      <button class="btn ghost icon-only" id="theme" type="button" aria-label="Switch colour theme" title="Switch colour theme"></button>
+      <span class="ver">v__VERSION__</span>
+    </div>
+  </aside>
+  <div class="main">
+    <header class="topbar">
+      <div class="title"><h1 id="page-title">Overview</h1><p id="page-sub"></p></div>
+      <div class="top-actions">
+        <div class="live" id="live" role="status" aria-live="off"><span class="dot"></span><span id="live-text">Connecting</span></div>
+        <label class="select-wrap" title="Refresh interval"><span class="sr">Refresh interval</span>
+          <select id="refresh">
+            <option value="2">2 s</option><option value="5" selected>5 s</option>
+            <option value="15">15 s</option><option value="60">60 s</option><option value="0">Paused</option>
+          </select></label>
+        <button class="btn primary" id="poll" type="button"><span class="btn-ic" id="poll-ic"></span>Poll now</button>
+      </div>
+    </header>
+    <div id="banner" class="banner" hidden></div>
+    <div id="demo-bar" class="demo-bar" hidden></div>
+    <main id="view" tabindex="-1"></main>
+  </div>
+</div>
+<div id="scrim" class="scrim" hidden></div>
+<aside id="drawer" class="drawer" aria-label="Node detail" aria-hidden="true"></aside>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<noscript><p style="padding:2rem">ClawCenterOPS needs JavaScript. Nothing is loaded from the internet.</p></noscript>
+</body>
+</html>
