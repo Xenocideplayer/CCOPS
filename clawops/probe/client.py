@@ -70,7 +70,8 @@ class RemoteNodeAdapter:
         token = os.environ.get(self.node.token_env, "").strip()
         if not token:
             return self._result(HealthStatus.UNKNOWN, f"no token: set {self.node.token_env}")
-        client = self._client or httpx.Client(verify=self.node.verify_tls, timeout=6.0, follow_redirects=False)
+        client = self._client or httpx.Client(verify=self.node.verify_tls, timeout=6.0, follow_redirects=False,
+                                              trust_env=False)   # proxy variables would hand the bearer token to the proxy
         started = time.monotonic()
         try:
             with client.stream("GET", self.node.url.rstrip("/") + "/v1/health",
@@ -117,7 +118,7 @@ class RemoteNodeAdapter:
                 facts.append(f)
         problems = [plain(p, 80) for p in (doc.get("problems") if isinstance(doc.get("problems"), list) else [])[:8] if isinstance(p, str)]
         if status == HealthStatus.HEALTHY:
-            summary = plain(next((f["value"] for f in facts if f["key"] == "os" and isinstance(f["value"], str)), "reachable"), 60)
+            summary = "reachable"          # a healthy node's own words stay in its facts, never in the summary
         else:
             # The summary reaches the triage prompt as trusted context, so it never carries text the node chose.
             # What the node says about itself goes in logs, which are scrubbed and marked untrusted downstream.

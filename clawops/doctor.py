@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from clawops.config import ClawOpsConfig
+from clawops.safe_which import which as safe_which
 
 LEVELS = ("ok", "info", "warn", "fail")
 
@@ -188,7 +189,7 @@ def run_checks(config: ClawOpsConfig, *, config_source: str, policy: Path, reach
     podman = shutil.which("podman")
     checks.append(Check("podman", "ok" if podman else "warn", podman or "not found",
                         "" if podman else "Optional. Only needed for OpenShell sandboxes."))
-    os_bin = shutil.which("openshell")
+    os_bin = safe_which("openshell")
     if os_bin and policy.exists():
         proc = subprocess.run([os_bin, "policy", "lint", str(policy)], capture_output=True, text=True, check=False)
         text = (proc.stdout or proc.stderr).strip().splitlines()

@@ -312,7 +312,7 @@ def test_collector_side_reads_a_probe(serve, monkeypatch):
     monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
     srv, url = serve()
     h = client.RemoteNodeAdapter(remote(url)).poll()
-    assert h.status == HealthStatus.HEALTHY and h.source == "remote_node" and h.summary == "Sample OS 1"
+    assert h.status == HealthStatus.HEALTHY and h.source == "remote_node" and h.summary == "reachable" and any(f["value"] == "Sample OS 1" for f in h.details["facts"])
     assert h.metrics["mem_pct"] == 30.0 and h.metrics["reachable"] is True
     assert {f["key"] for f in h.details["facts"]} == {"os", "uptime", "mem_total"}
 
@@ -701,3 +701,71 @@ def test_port_cannot_be_shared():
                     s.bind(("127.0.0.1", port))
     finally:
         first.server_close()
+
+
+def _raw(url, payload, read=True):
+    host, port = url.split("//")[1].split(":")
+    with socket.create_connection((host, int(port)), timeout=3) as s:
+        s.sendall(payload)
+        data = b""
+        try:
+            while chunk := s.recv(4096):
+                data += chunk
+        except OSError:
+            pass
+    return data
+
+
+def test_one_address_cannot_hold_every_slot(serve):
+    _, url = serve()
+    host, port = url.split("//")[1].split(":")
+    held = [socket.create_connection((host, int(port)), timeout=3) for _ in range(agent.MAX_PER_CLIENT)]
+    try:
+        time.sleep(0.3)
+        extra = _raw(url, f"GET /v1/health HTTP/1.0\r\nAuthorization: Bearer {TOKEN}\r\n\r\n".encode())
+        assert b"200" not in extra.split(b"\r\n", 1)[0]          # the same address is over its share
+    finally:
+        for c in held:
+            c.close()
+    time.sleep(0.5)
+    assert httpx.get(url + "/v1/health", headers=AUTH).status_code == 200      # and the share comes back
+
+
+def test_two_authorization_headers_are_refused(serve):
+    _, url = serve()
+    data = _raw(url, f"GET /v1/health HTTP/1.0\r\nAuthorization: Bearer {TOKEN}\r\nAuthorization: Bearer other\r\n\r\n".encode())
+    assert data.startswith(b"HTTP/1.0 401")
+
+
+@pytest.mark.parametrize("payload", [b"FOO / HTTP/1.0\r\n\r\n", b"TRACE / HTTP/1.0\r\n\r\n", b"GET / HTTP/9.9\r\n\r\n"])
+def test_protocol_errors_are_plain_json_with_no_banner(serve, payload):
+    _, url = serve()
+    data = _raw(url, payload)
+    assert b"<html" not in data.lower() and b"clawops-probe" not in data and b"Python" not in data
+    assert data.rstrip().endswith(b'{"detail":"bad request"}') or data.startswith(b"HTTP/1.0 401")
+
+
+def test_collector_ignores_proxy_environment(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    seen = {}
+    real = httpx.Client
+
+    def spy(*a, **k):
+        seen.update(k)
+        return real(*a, **k)
+
+    monkeypatch.setattr(client.httpx, "Client", spy)
+    client.RemoteNodeAdapter(remote("http://127.0.0.1:1")).poll()
+    assert seen.get("trust_env") is False
+
+
+def test_windows_lookup_never_uses_path_or_cwd(tmp_path, monkeypatch):
+    import os as _os
+    monkeypatch.setattr("clawops.osinfo.os.name", "nt")
+    monkeypatch.setenv("SystemRoot", str(tmp_path / "nowhere"))
+    (tmp_path / "systemctl.bat").write_text("@echo hi")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert Host()._find("systemctl") is None

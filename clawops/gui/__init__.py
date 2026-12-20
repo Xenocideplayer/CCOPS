@@ -9,6 +9,7 @@ header against DNS rebinding, and requires a per-run token on every API call.
 from __future__ import annotations
 
 import hmac
+import re
 import secrets
 import shutil
 import threading
@@ -47,9 +48,14 @@ ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 RANGES_MINUTES = {5, 15, 60, 360, 1440}
 
 
+_HOST_RE = re.compile(r"^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$")
+
+
 def _host_name(host: str) -> str:
+    """The host part of a Host header or Origin, or "" when it is not exactly name or name:port."""
     host = host.strip().lower()
-    return host[: host.index("]") + 1] if host.startswith("[") and "]" in host else host.split(":")[0]
+    m = _HOST_RE.match(host)
+    return m.group(1) if m else ""
 
 
 class AskRequest(BaseModel):
@@ -85,7 +91,7 @@ class GuiState:
         self.poll_enabled = poll
         self.llm = llm and demo is None
         self.token = token
-        self.approval_key = secrets.token_hex(4)
+        self.approval_key = secrets.token_hex(8)
         self.approvals = ApprovalQueue(store, config)
         self.engine = None if demo else CollectorEngine(config, store)
         self.started = time.time()
@@ -281,8 +287,20 @@ def create_app(
     csp = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
            "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
+    def _harden(response):
+        response.headers["Content-Security-Policy"] = csp
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     @app.middleware("http")
     async def guard(request: Request, call_next):
+        refused = await _guard_checks(request)
+        return _harden(refused if refused is not None else await call_next(request))
+
+    async def _guard_checks(request: Request):
         if _host_name(request.headers.get("host", "")) not in ALLOWED_HOSTS:
             return PlainTextResponse("Forbidden host", status_code=403)
         if request.url.path.startswith("/api/"):
@@ -293,17 +311,11 @@ def create_app(
                 origin = request.headers.get("origin")
                 if origin is not None:
                     scheme, _, rest = origin.partition("://")
-                    if scheme != "http" or _host_name(rest) not in ALLOWED_HOSTS:
+                    if scheme != "http" or _host_name(rest) not in ALLOWED_HOSTS or rest.strip().lower() != request.headers.get("host", "").strip().lower():
                         return JSONResponse({"detail": "Cross-origin request refused."}, status_code=403)
                 if not request.headers.get("content-type", "").startswith("application/json"):
                     return JSONResponse({"detail": "JSON body required."}, status_code=415)
-        response = await call_next(request)
-        response.headers["Content-Security-Policy"] = csp
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Cache-Control"] = "no-store"
-        return response
+        return None
 
     page = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
 

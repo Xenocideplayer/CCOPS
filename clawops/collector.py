@@ -25,6 +25,7 @@ from clawops.config import ClawOpsConfig
 from clawops.generic import GenericAdapter
 from clawops.osinfo.adapter import OsInfoAdapter
 from clawops.probe.client import RemoteNodeAdapter
+from clawops.safe_which import which as safe_which
 from clawops.scrubber import redact_text, scrub_logs
 from clawops.store import StateStore
 from clawops.triage.worker import Tier1TriageWorker, TriageBrief
@@ -68,7 +69,7 @@ class CollectorEngine:
         if not sandbox or not _SANDBOX_NAME_RE.match(sandbox):
             return False
         policy_path = self.config.ups.lockdown_policy_path
-        openshell_bin = shutil.which("openshell")
+        openshell_bin = safe_which("openshell")
         if not openshell_bin or not policy_path.exists():
             logger.warning("lockdown requested (%s) but openshell CLI or policy %s missing", reason, policy_path)
             return False
@@ -156,7 +157,7 @@ class CollectorEngine:
         )
         try:
             with httpx.Client(timeout=5.0) as client:
-                client.post(webhook, json={"content": content})
+                client.post(webhook, json={"content": content, "allowed_mentions": {"parse": []}})
         except Exception:
             pass
 
@@ -190,7 +191,8 @@ class CollectorEngine:
             except Exception as exc:
                 target_obj = getattr(adapter, "target", None)
                 fallback_id = str(getattr(target_obj, "name", type(adapter).__name__))
-                logger.error("adapter poll failed for %s: %s", fallback_id, exc)
+                logger.error("adapter poll failed for %s: %s: %s", fallback_id, type(exc).__name__,
+                             redact_text(str(exc), self.config.redaction)[0])
                 health = TargetHealth(
                     target_id=fallback_id,
                     source=type(adapter).__name__.lower().removesuffix("adapter") or "adapter",

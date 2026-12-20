@@ -18,6 +18,7 @@ from clawops.osinfo import Host, Plugin, plain, select
 MIN_TOKEN_LEN = 16            # same floor as clawops-node
 CACHE_S = 5.0                 # one reading is shared this long
 MAX_REQUEST_BYTES = 8192       # whole request, request line plus headers
+MAX_PER_CLIENT = 8              # open connections from one address; one peer must not be able to hold every slot
 MAX_CONNECTIONS = 64          # open connections, authenticated or not; more are closed at once
 MAX_CONCURRENT = 8            # requests being served at once; extra callers get 503, not a queue
 REQUEST_TIMEOUT_S = 5.0       # one read may stall this long
@@ -138,6 +139,8 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
     reader = Reader(plugin or select(), os_host or Host(), plain(node, 64) or "probe")
     slots = threading.BoundedSemaphore(MAX_CONCURRENT)
     open_slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+    per_client: dict[str, int] = {}
+    per_client_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "clawops-probe"
@@ -166,6 +169,22 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
                 self._timer.cancel()
             super().finish()
 
+        def version_string(self) -> str:                      # say nothing about what is listening
+            return ""
+
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+            # http.server's own errors (501 unknown method, 505, 431 ...) are HTML and answer before any token check.
+            # Every one of them becomes the same fixed JSON.
+            self.close_connection = True
+            body = b'{"detail":"bad request"}'
+            self.send_response(code, "Error")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
         def log_message(self, *_: object) -> None:           # never log: URLs and headers can carry secrets
             return
 
@@ -182,6 +201,8 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
                 self.wfile.write(body)
 
         def _authorised(self) -> bool:
+            if len(self.headers.get_all("Authorization") or []) != 1:      # none, or two to see which one is read
+                return False
             try:
                 # http.server decodes header bytes as latin-1; encoding back gives the bytes the client sent
                 got = (self.headers.get("Authorization") or "").encode("latin-1")
@@ -238,20 +259,36 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
             return
 
         def process_request(self, request, client_address) -> None:      # type: ignore[no-untyped-def]
+            who = str(client_address[0])
+            with per_client_lock:
+                if per_client.get(who, 0) >= MAX_PER_CLIENT:
+                    self.shutdown_request(request)           # one address may not hold every slot
+                    return
+                per_client[who] = per_client.get(who, 0) + 1
             if not open_slots.acquire(blocking=False):
+                self._left(who)
                 self.shutdown_request(request)               # too many connections: drop, spend nothing
                 return
             try:
                 super().process_request(request, client_address)
             except BaseException:
                 open_slots.release()                         # the thread never started, so nothing else will
+                self._left(who)
                 raise
+
+        def _left(self, who: str) -> None:
+            with per_client_lock:
+                if per_client.get(who, 0) <= 1:
+                    per_client.pop(who, None)
+                else:
+                    per_client[who] -= 1
 
         def process_request_thread(self, request, client_address) -> None:   # type: ignore[no-untyped-def]
             try:
                 super().process_request_thread(request, client_address)
             finally:
                 open_slots.release()
+                self._left(str(client_address[0]))
 
     srv = Server((host, port), Handler)
     srv.reader = reader                                    # type: ignore[attr-defined]

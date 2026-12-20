@@ -113,7 +113,10 @@ class Host:
 
     def _find(self, name: str) -> str | None:
         if os.name == "nt":
-            return shutil.which(name)
+            # Never PATH and never the current folder: only the system's own programs.
+            root = os.environ.get("SystemRoot") or r"C:\Windows"
+            candidate = os.path.join(root, "System32", name + ".exe")
+            return candidate if os.path.isfile(candidate) else None
         for folder in self.SYSTEM_DIRS:
             candidate = os.path.join(folder, name)
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):

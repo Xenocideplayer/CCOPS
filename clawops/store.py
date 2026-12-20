@@ -112,6 +112,18 @@ class StateStore:
     def append_event(self, kind: str, payload: dict[str, Any]) -> None:
         """Append a structured event line to events.jsonl with size-based rotation."""
         self._rotate_jsonl_if_needed()
+        from clawops.scrubber import redact_text            # local import: scrubber must not depend on the store
+
+        def clean(value: Any) -> Any:
+            if isinstance(value, str):
+                return redact_text(value)[0]
+            if isinstance(value, dict):
+                return {k: clean(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [clean(v) for v in value]
+            return value
+
+        payload = clean(payload)
         record = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "kind": kind,
