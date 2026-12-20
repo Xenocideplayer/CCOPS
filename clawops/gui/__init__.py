@@ -36,6 +36,7 @@ from clawops.tui import (
 STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {
     "app.js": "text/javascript",
+    "layout.js": "text/javascript",
     "app.css": "text/css",
     "favicon.svg": "image/svg+xml",
 }

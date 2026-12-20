@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -62,7 +64,7 @@ def test_index_serves_token_and_security_headers(demo_env):
 
 def test_static_files_whitelisted(demo_env):
     client, *_ = demo_env
-    for name in ("app.js", "app.css", "favicon.svg"):
+    for name in ("app.js", "layout.js", "app.css", "favicon.svg"):
         assert client.get(f"/static/{name}").status_code == 200
     assert client.get("/static/index.html").status_code == 404
     assert client.get("/static/..%2fgui%2f__init__.py").status_code == 404
@@ -72,7 +74,7 @@ def test_static_files_whitelisted(demo_env):
 
 def test_no_external_resources_or_inline_markup_sinks():
     """The page must stay offline-capable and must never render server text as markup."""
-    for name in ("index.html", "app.js", "app.css"):
+    for name in ("index.html", "app.js", "layout.js", "app.css"):
         text = (STATIC / name).read_text(encoding="utf-8")
         urls = re.findall(r"""(?:src|href|url\()\s*=?\s*["']?(https?:)?//""", text)
         assert not urls, f"{name} loads an external resource"
@@ -403,3 +405,47 @@ def test_demo_feed_is_deterministic_and_all_scenarios_tick():
     finally:
         shutil.rmtree(a[3], ignore_errors=True)
         shutil.rmtree(b[3], ignore_errors=True)
+
+
+# --- snap-grid panel layout (pure maths in static/layout.js, exercised with node when it is installed) ---
+
+LAYOUT_CASES = r"""
+const L = require(process.argv[2]);
+const out = {};
+const defs = [
+  {id: 'a', x: 0, y: 0, w: 6, h: 2, minW: 2, minH: 2},
+  {id: 'b', x: 6, y: 0, w: 6, h: 2, minW: 2, minH: 2},
+  {id: 'c', x: 0, y: 2, w: 12, h: 3, minW: 3, minH: 3},
+];
+const noOverlap = (items) => items.every((p, i) => items.every((q, j) => i === j || !L.overlap(p, q)));
+const inside = (items) => items.every((i) => i.x >= 0 && i.y >= 0 && i.w >= 1 && i.h >= 1 && i.x + i.w <= L.COLS);
+out.defaultOk = noOverlap(L.restore(null, defs)) && inside(L.restore(null, defs));
+out.roundTrip = L.serialise(L.restore(L.serialise(L.restore(null, defs)), defs)) === L.serialise(L.restore(null, defs));
+const bad = ['{', 'null', '[]', '"x"', '{"a":[0,0,99,2]}', '{"a":[-1,0,6,2]}', '{"a":[0,0,1.5,2]}', '{"a":"zz"}',
+  '{"__proto__":[0,0,6,2]}', '{"a":[0,0,6,2,9]}', '{"a":[0,0,1,2]}', '{"a":[0,0,6,9999]}'];
+out.badFallsBack = bad.every((raw) => L.serialise(L.restore(raw, defs)) === L.serialise(L.restore(null, defs)));
+const mins = {a: {w: 2, h: 2}, b: {w: 2, h: 2}, c: {w: 3, h: 3}};
+let items = L.restore(null, defs);
+items = L.nudge(items, 'a', 0, 5, 0, 0, mins);                // drop a on top of c: c is pushed, nothing overlaps
+out.pushNoOverlap = noOverlap(items) && inside(items);
+out.movedStaysPut = items.find((i) => i.id === 'a').y === 5;
+items = L.nudge(items, 'b', 50, 0, 0, 0, mins);               // far past the right edge: clamped
+out.clampRight = items.find((i) => i.id === 'b').x + items.find((i) => i.id === 'b').w <= L.COLS;
+items = L.nudge(items, 'c', 0, 0, -50, -50, mins);            // shrink below minimum: clamped to the minimum
+out.minSize = items.find((i) => i.id === 'c').w === 3 && items.find((i) => i.id === 'c').h === 3;
+items = L.nudge(items, 'c', -50, -50, 0, 0, mins);
+out.clampTopLeft = items.find((i) => i.id === 'c').x === 0 && items.find((i) => i.id === 'c').y >= 0;
+out.finalOk = noOverlap(items) && inside(items);
+console.log(JSON.stringify(out));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_layout_engine_keeps_panels_valid(tmp_path):
+    script = tmp_path / "layout_case.js"
+    script.write_text(LAYOUT_CASES, encoding="utf-8")
+    run = subprocess.run(["node", str(script), str((STATIC / "layout.js").resolve())],
+                         capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+    result = json.loads(run.stdout)
+    assert all(result.values()), result

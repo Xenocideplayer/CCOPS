@@ -43,6 +43,7 @@ const ICONS = {
   x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
   info: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
   ban: '<circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/>',
+  grip: '<circle cx="9" cy="6" r="1.3"/><circle cx="15" cy="6" r="1.3"/><circle cx="9" cy="12" r="1.3"/><circle cx="15" cy="12" r="1.3"/><circle cx="9" cy="18" r="1.3"/><circle cx="15" cy="18" r="1.3"/>',
   scope: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><line x1="12" y1="1" x2="12" y2="5"/>',
 };
 function icon(name, size = 18) {
@@ -188,15 +189,28 @@ function niceMax(v) {
   const p = 10 ** Math.floor(Math.log10(v)), f = v / p;
   return ([1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find((x) => f <= x + 1e-9)) * p;
 }
+const chartObserver = typeof ResizeObserver === 'function' ? new ResizeObserver((entries) => {
+  for (const e of entries) {
+    const o = charts.get(e.target);
+    if (!o || !o.fit || !e.target.isConnected) continue;
+    const w = e.target.clientWidth, ht = e.target.clientHeight;
+    if (w === o.drawnW && ht === o.drawnH) continue;
+    cancelAnimationFrame(o.raf);
+    o.raf = requestAnimationFrame(() => drawChart(e.target, o));
+  }
+}) : null;
 function chart(el, opts) {
   charts.set(el, opts);
+  if (opts.fit && chartObserver) chartObserver.observe(el);
   drawChart(el, opts);
 }
 function drawChart(el, o) {
   el.replaceChildren();
   el.classList.add('chart');
   const n = o.t.length;
-  const W = Math.max(260, el.clientWidth || 520), H = o.height || 190;
+  const W = Math.max(260, el.clientWidth || 520);
+  const H = o.fit ? Math.max(120, Math.min(640, (el.clientHeight || 190) - (o.legend === false ? 0 : 30))) : (o.height || 190);
+  o.drawnW = el.clientWidth; o.drawnH = el.clientHeight;
   if (n < 2) { el.append(empty('Collecting data', 'The graph fills in as polls arrive.', 'activity')); return; }
   const L = 42, R = 12, T = 10, B = 24;
   const t0 = o.t[0], t1 = o.t[n - 1], span = Math.max(1, t1 - t0);
@@ -421,6 +435,133 @@ async function pollNow() {
   b.disabled = false; $('#poll-ic').firstChild?.classList.remove('spin');
 }
 
+/* ---------- snap-grid panels ---------- */
+const GRID = { cols: ClawLayout.COLS, row: 68, gap: 16 };
+const prefersCoarse = () => matchMedia('(max-width: 900px)').matches;
+
+/* defs: [{id, el, label, x, y, w, h, minW, minH}]. Returns {bar, grid}. Layout is remembered in localStorage. */
+function snapGrid(key, defs) {
+  const L = ClawLayout;
+  const byId = new Map(defs.map((d) => [d.id, d]));
+  const mins = Object.fromEntries(defs.map((d) => [d.id, { w: d.minW, h: d.minH }]));
+  let saved = null;
+  try { saved = localStorage.getItem(key); } catch (_) { /* private mode */ }
+  let items = L.restore(saved, defs);
+  let editing = false;
+  const grid = h('div', { class: 'pgrid' });
+  const live = h('div', { class: 'sr', role: 'status', 'aria-live': 'polite' });
+  const hint = h('span', { class: 'hint', text: 'Drag a panel to move it, drag its corner to resize. Panels snap to the grid. Arrow keys move the focused panel, Shift plus arrows resize it.' });
+  const toggle = h('button', { class: 'btn small', type: 'button', 'aria-pressed': 'false', onclick: () => setEditing(!editing) });
+  const reset = h('button', { class: 'btn small ghost', type: 'button', hidden: true, onclick: () => { items = L.restore(null, defs); place(true); persist(); announce('Layout reset'); } },
+    icon('refresh', 15), 'Reset layout');
+  const bar = h('div', { class: 'pbar' }, h('div', { class: 'pbar-r' }, hint, reset, toggle), live);
+
+  function paintToggle() {
+    toggle.replaceChildren(icon(editing ? 'check' : 'overview', 15), editing ? 'Done' : 'Arrange panels');
+    toggle.setAttribute('aria-pressed', String(editing));
+    toggle.classList.toggle('primary', editing);
+  }
+  function persist() { try { localStorage.setItem(key, L.serialise(items)); } catch (_) { /* ignore */ } }
+  function announce(msg) { live.textContent = msg; }
+  function describe(it) { const d = byId.get(it.id); return `${d.label}: column ${it.x + 1}, row ${it.y + 1}, ${it.w} by ${it.h}`; }
+
+  /* Write grid positions; animate the panels that moved (FLIP). `list` is the layout to show. */
+  function place(animate, list = items, skip = null) {
+    const before = animate ? new Map(defs.map((d) => [d.id, d.el.getBoundingClientRect()])) : null;
+    for (const it of list) {
+      const d = byId.get(it.id);
+      if (d.el === skip) continue;
+      d.el.style.gridColumn = `${it.x + 1} / span ${it.w}`;
+      d.el.style.gridRow = `${it.y + 1} / span ${it.h}`;
+      d.el.style.setProperty('--h', it.h);
+    }
+    if (!before) return;
+    for (const d of defs) {
+      if (d.el === skip) continue;
+      const a = before.get(d.id), b = d.el.getBoundingClientRect();
+      const dx = a.left - b.left, dy = a.top - b.top;
+      if (!dx && !dy) continue;
+      d.el.style.transition = 'none'; d.el.style.transform = `translate(${dx}px,${dy}px)`;
+      d.el.getBoundingClientRect();
+      d.el.style.transition = ''; d.el.style.transform = '';
+    }
+  }
+
+  function setEditing(on) {
+    editing = on && !prefersCoarse();
+    grid.classList.toggle('editing', editing);
+    reset.hidden = !editing; hint.hidden = !editing;
+    for (const d of defs) {
+      d.el.tabIndex = editing ? 0 : -1;
+      if (editing) { d.el.setAttribute('role', 'group'); d.el.setAttribute('aria-label', `${d.label} panel. Arrow keys move, Shift plus arrows resize.`); }
+      else { d.el.removeAttribute('role'); d.el.removeAttribute('aria-label'); }
+    }
+    paintToggle();
+  }
+
+  function drag(ev, id, mode) {
+    if (!editing || (ev.button !== undefined && ev.button !== 0)) return;
+    ev.preventDefault(); ev.stopPropagation();
+    const d = byId.get(id), el = d.el, origin = items.find((i) => i.id === id);
+    const g = grid.getBoundingClientRect();
+    const stepX = (g.width - GRID.gap * (GRID.cols - 1)) / GRID.cols + GRID.gap, stepY = GRID.row + GRID.gap;
+    const box = el.getBoundingClientRect(), x0 = ev.clientX, y0 = ev.clientY;
+    const ghost = h('div', { class: 'ghost' }); grid.append(ghost);
+    el.classList.add('dragging');
+    try { el.setPointerCapture(ev.pointerId); } catch (_) { /* synthetic events */ }
+    let preview = items;
+    const showGhost = (m) => { ghost.style.gridColumn = `${m.x + 1} / span ${m.w}`; ghost.style.gridRow = `${m.y + 1} / span ${m.h}`; };
+    showGhost(origin);
+    const move = (e) => {
+      const dx = e.clientX - x0, dy = e.clientY - y0;
+      const next = items.map((i) => ({ ...i })), m = next.find((i) => i.id === id);
+      if (mode === 'move') {
+        el.style.transform = `translate(${dx}px,${dy}px)`;
+        m.x = L.clamp(Math.round((box.left + dx - g.left) / stepX), 0, GRID.cols - m.w);
+        m.y = Math.max(0, Math.round((box.top + dy - g.top) / stepY));
+      } else {
+        m.w = L.clamp(Math.round((box.width + dx + GRID.gap) / stepX), d.minW, GRID.cols - m.x);
+        m.h = L.clamp(Math.round((box.height + dy + GRID.gap) / stepY), d.minH, 40);
+      }
+      L.settle(next, m);
+      preview = next; showGhost(m);
+      place(true, next, mode === 'move' ? el : null);
+    };
+    const end = () => {
+      removeEventListener('pointermove', move); removeEventListener('pointerup', end); removeEventListener('pointercancel', end);
+      const before = el.getBoundingClientRect();
+      el.classList.remove('dragging'); el.style.transform = '';
+      ghost.remove();
+      items = preview;
+      place(false); persist();
+      const a = el.getBoundingClientRect();
+      el.style.transition = 'none'; el.style.transform = `translate(${before.left - a.left}px,${before.top - a.top}px)`;
+      el.getBoundingClientRect(); el.style.transition = ''; el.style.transform = '';
+      announce(describe(items.find((i) => i.id === id)));
+    };
+    addEventListener('pointermove', move); addEventListener('pointerup', end); addEventListener('pointercancel', end);
+  }
+
+  for (const d of defs) {
+    const rs = h('span', { class: 'rs', 'aria-hidden': 'true', onpointerdown: (e) => drag(e, d.id, 'size') });
+    const gr = h('span', { class: 'grip', 'aria-hidden': 'true' }, icon('grip', 14));
+    d.el.classList.add('panel');
+    d.el.append(gr, rs);
+    d.el.addEventListener('pointerdown', (e) => { if (e.target === d.el || e.target === gr) drag(e, d.id, 'move'); });
+    d.el.addEventListener('keydown', (e) => {
+      if (!editing || e.target !== d.el) return;
+      const k = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+      if (!k) return;
+      e.preventDefault();
+      items = e.shiftKey ? L.nudge(items, d.id, 0, 0, k[0], k[1], mins) : L.nudge(items, d.id, k[0], k[1], 0, 0, mins);
+      place(true); persist(); announce(describe(items.find((i) => i.id === d.id)));
+    });
+    grid.append(d.el);
+  }
+  place(false); setEditing(false);
+  return { bar, grid };
+}
+
 /* ---------- pages ---------- */
 const MOUNT = {};
 
@@ -451,19 +592,31 @@ MOUNT.overview = (root) => {
     fan: gauge({ ...GAUGES.max_fan_rpm, label: 'Fastest fan' }), bat: gauge({ ...GAUGES.battery_charge_pct, label: 'UPS battery' }),
   };
   const attention = h('div', { class: 'list' }), incidents = h('div', { class: 'list' }), decisions = h('div', { class: 'list' });
-  root.append(
-    h('div', { class: 'grid g-kpi' }, k.fleet, k.wan, k.pwr, k.inc, k.llm),
-    h('div', { class: 'grid g-main' },
-      h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Fleet health over time' }), rangeSeg), fleetChart,
-        h('div', { class: 'card-h', style: { marginTop: '20px' } }, h('h2', { text: 'Average load' })), loadChart),
-      h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Needs attention' }), h('span', { class: 'sub', text: 'Select a node for detail' })), attention)),
-    h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Fleet vitals' }), h('span', { class: 'sub', text: 'Live readings across all nodes' })),
-      h('div', { class: 'grid g-gauges' }, Object.values(gauges).map((g) => g.el))),
-    h('div', { class: 'grid g-2' },
-      h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Recent incidents' }),
-        h('button', { class: 'btn small ghost', type: 'button', text: 'View all', onclick: () => { S.tab = 'incidents'; go('activity'); } })), incidents),
-      h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Gatekeeper decisions' }),
-        h('button', { class: 'btn small ghost', type: 'button', text: 'Open gatekeeper', onclick: () => go('gate') })), decisions)));
+  const rangeLabel = h('span', { class: 'sub', text: 'Follows the health graph range' });
+  const healthPanel = h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Fleet health over time' }), rangeSeg), fleetChart);
+  const loadPanel = h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Average load' }), rangeLabel), loadChart);
+  const attnPanel = h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Needs attention' }), h('span', { class: 'sub', text: 'Select a node' })), attention);
+  const vitalsGrid = h('div', { class: 'grid g-gauges p-fill' }, Object.values(gauges).map((g) => g.el));
+  const vitalsPanel = h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Fleet vitals' }), h('span', { class: 'sub', text: 'Live readings across all nodes' })), vitalsGrid);
+  const incPanel = h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Recent incidents' }),
+    h('button', { class: 'btn small ghost', type: 'button', text: 'View all', onclick: () => { S.tab = 'incidents'; go('activity'); } })), incidents);
+  const decPanel = h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Gatekeeper decisions' }),
+    h('button', { class: 'btn small ghost', type: 'button', text: 'Open gatekeeper', onclick: () => go('gate') })), decisions);
+  fleetChart.classList.add('p-fill'); loadChart.classList.add('p-fill');
+  const { bar, grid } = snapGrid('clawops-layout-overview-v1', [
+    { id: 'fleet', el: k.fleet, label: 'Fleet health', x: 0, y: 0, w: 4, h: 2, minW: 3, minH: 2 },
+    { id: 'wan', el: k.wan, label: 'Uplink', x: 4, y: 0, w: 2, h: 2, minW: 2, minH: 2 },
+    { id: 'pwr', el: k.pwr, label: 'Site power', x: 6, y: 0, w: 2, h: 2, minW: 2, minH: 2 },
+    { id: 'inc', el: k.inc, label: 'Open incidents', x: 8, y: 0, w: 2, h: 2, minW: 2, minH: 2 },
+    { id: 'llm', el: k.llm, label: 'LLM calls', x: 10, y: 0, w: 2, h: 2, minW: 2, minH: 2 },
+    { id: 'health', el: healthPanel, label: 'Fleet health over time', x: 0, y: 2, w: 6, h: 4, minW: 4, minH: 3 },
+    { id: 'load', el: loadPanel, label: 'Average load', x: 6, y: 2, w: 6, h: 4, minW: 4, minH: 3 },
+    { id: 'attn', el: attnPanel, label: 'Needs attention', x: 0, y: 6, w: 4, h: 4, minW: 3, minH: 3 },
+    { id: 'vitals', el: vitalsPanel, label: 'Fleet vitals', x: 4, y: 6, w: 8, h: 4, minW: 4, minH: 3 },
+    { id: 'inc-list', el: incPanel, label: 'Recent incidents', x: 0, y: 10, w: 6, h: 4, minW: 3, minH: 3 },
+    { id: 'gate-list', el: decPanel, label: 'Gatekeeper decisions', x: 6, y: 10, w: 6, h: 4, minW: 3, minH: 3 },
+  ]);
+  root.append(bar, grid);
 
   async function loadTrend() {
     if (Date.now() - S.trendAt < (S.trendRange >= 360 ? 30000 : 900)) { paintTrend(); return; }
@@ -473,12 +626,12 @@ MOUNT.overview = (root) => {
   function paintTrend() {
     const tr = S.trend; if (!tr || !fleetChart.isConnected) return;
     const pts = tr.points, t = pts.map((p) => p.t);
-    chart(fleetChart, { t, stacked: true, label: 'Fleet health over time', height: 170, series: [
+    chart(fleetChart, { t, stacked: true, label: 'Fleet health over time', fit: true, series: [
       { name: 'Healthy', color: 'var(--ok)', v: pts.map((p) => p.healthy) },
       { name: 'Degraded', color: 'var(--warn)', v: pts.map((p) => p.degraded) },
       { name: 'Critical', color: 'var(--bad)', v: pts.map((p) => p.critical) },
       { name: 'Unknown', color: 'var(--unk)', v: pts.map((p) => p.unknown) }] });
-    chart(loadChart, { t, ymax: 100, unit: '%', label: 'Average load', height: 150, series: [
+    chart(loadChart, { t, ymax: 100, unit: '%', label: 'Average load', fit: true, series: [
       { name: 'CPU', color: 'var(--accent)', v: pts.map((p) => p.cpu) },
       { name: 'Memory', color: 'var(--accent-2)', v: pts.map((p) => p.mem) }] });
   }

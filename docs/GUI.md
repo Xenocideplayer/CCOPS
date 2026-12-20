@@ -30,6 +30,8 @@ It opens `http://127.0.0.1:8765/` (the next free port if that one is busy). Pres
 | Gatekeeper | Type a command, scope and allowlist, toggle WAN2 or UPS-on-battery, and see the verdict, which stage decided, the matched rules and the reason. Four presets. |
 | Console | The same closed-grammar questions as `clawops chat` (status, check node N, storage, power, history, review) as buttons and a prompt, plus a node picker that previews `update nodes ...`. |
 
+**Snappable panels.** The Overview is a 12-column snap grid. Press *Arrange panels* to drag any panel to a new spot or drag its bottom-right corner to resize it; panels snap to whole cells, can't overlap (neighbours are pushed down) and can't shrink below a readable minimum. Graphs redraw to fit. The arrangement is remembered in this browser only (`localStorage`, never sent to the server) and *Reset layout* restores the default. With the keyboard, focus a panel in arrange mode and use the arrow keys to move it and Shift plus the arrows to resize it. On phones the panels stack in a single column and arranging is off.
+
 Also: light and dark themes, keyboard shortcuts (`1`-`5` pages, `r` poll now, `/` search, `Esc` closes the drawer), refresh interval control, responsive layout down to phone width, reduced-motion support, and no network request outside the page's own origin.
 
 **Out of scope, deliberately:** anything that changes a system. There is no execute, approve, update, rollback, restart or "apply" button and no route that could back one. The gate tester classifies only. Update previews queue nothing. The automated tests assert that the only POST routes are `poll`, `ask`, `gate` and `demo/scenario`.
@@ -46,11 +48,11 @@ Also: light and dark themes, keyboard shortcuts (`1`-`5` pages, `r` poll now, `/
 
 ## How it is built
 
-`clawops/gui/__init__.py` is a small FastAPI app over the existing `StateStore`, `Fleet`, `answer()`, `CollectorEngine` and `CommandSafetyGate`. Health classification reuses the TUI's functions, so the dashboard and terminal cannot disagree. The front end is three static files in `clawops/gui/static/` (plain JavaScript, hand-drawn SVG dials and charts, no libraries, no build step). The one change to shared code is a read-only `StateStore.snapshot_history()` for the graphs.
+`clawops/gui/__init__.py` is a small FastAPI app over the existing `StateStore`, `Fleet`, `answer()`, `CollectorEngine` and `CommandSafetyGate`. Health classification reuses the TUI's functions, so the dashboard and terminal cannot disagree. The front end is a handful of static files in `clawops/gui/static/` (`layout.js` holds the pure panel-layout maths so it can be unit tested) (plain JavaScript, hand-drawn SVG dials and charts, no libraries, no build step). The one change to shared code is a read-only `StateStore.snapshot_history()` for the graphs.
 
 ## Testing
 
-`tests/test_gui.py` (51 tests) covers: token, Host, Origin and content-type enforcement, security headers, the static-file whitelist, a check that the page loads nothing external and never uses markup sinks, every API route and its input limits, all six demo scenarios, redaction and control-character stripping, injection withholding, stale readings never shown as healthy, gate verdicts and what the gate records, poll locking, the background poller starting and stopping, error non-disclosure, and the route list itself.
+`tests/test_gui.py` (52 tests) covers: token, Host, Origin and content-type enforcement, security headers, the static-file whitelist, a check that the page loads nothing external and never uses markup sinks, every API route and its input limits, all six demo scenarios, redaction and control-character stripping, injection withholding, stale readings never shown as healthy, gate verdicts and what the gate records, poll locking, the background poller starting and stopping, error non-disclosure, the route list itself, and the panel layout engine (no overlaps, bounds, minimum sizes, and rejection of malformed saved layouts; that test runs when `node` is installed).
 
 Run `uv run python -m pytest tests/test_gui.py`, or the whole gate with `uv run python tests/ci_gate.py --fast --fuzz`.
 
