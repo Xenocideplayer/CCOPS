@@ -143,6 +143,8 @@ function ago(ts) {
 }
 const fmt = (v, d = 0) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : CS.number(v, d, S.prefs.numberFormat);
 /* A reading and its unit, in the units this person chose. `unit` is the spec's own unit string. */
+/* Decimal places: kilowatts need two (0.13 kW), everything else keeps what the caller asked for. */
+const places = (c, base) => (c.u.trim() === 'kW' ? 2 : base);
 function conv(v, unit) {
   if (unit === '°C') return { v: CS.temp(v, S.prefs.temp), u: CS.tempUnit(S.prefs.temp) };
   if (unit === 'W' || unit === ' W') { const p = CS.power(v, S.prefs.powerUnit); return p ? { v: p.value, u: (unit[0] === ' ' ? ' ' : '') + p.unit } : { v, u: unit }; }
@@ -203,7 +205,7 @@ function gauge(spec) {
     el,
     set(v, max) {
       const top = max || spec.max;
-      hi.textContent = fmt(top);
+      hi.textContent = fmt(conv(top, spec.unit).v, places(conv(top, spec.unit), 0));
       if (v === null || v === undefined) {
         el.classList.add('na'); read.textContent = '—'; val.style.strokeDasharray = '0 100';
         needle.style.transform = 'rotate(0deg)'; svg.setAttribute('aria-label', `${spec.label}: no data`); return;
@@ -220,7 +222,7 @@ function gauge(spec) {
       }
       val.style.stroke = color;
       const c = conv(v, spec.unit), shown = c.v, u = c.u;
-      read.textContent = fmt(shown, shown < 100 && spec.unit !== 'rpm' ? 1 : 0);
+      read.textContent = fmt(shown, places(c, shown < 100 && spec.unit !== 'rpm' ? 1 : 0));
       unit.textContent = u;
       svg.setAttribute('aria-label', `${spec.label}: ${read.textContent} ${u}`);
     },
@@ -248,9 +250,9 @@ function chartSummary(o) {
   const vals = (o.series || []).flatMap((sr) => (sr.v || []).filter((v) => typeof v === 'number'));
   const name = o.label || 'Graph';
   if (!vals.length) return `${name}: no data yet`;
-  const u = conv(0, o.unit).u, cv = (v) => conv(v, o.unit).v;
+  const u = conv(0, o.unit).u, d = places(conv(0, o.unit), 1), cv = (v) => conv(v, o.unit).v;
   const first = o.series[0].v.filter((v) => typeof v === 'number');
-  return `${name}: latest ${fmt(cv(first[first.length - 1]), 1)}${u}, lowest ${fmt(cv(Math.min(...vals)), 1)}${u}, highest ${fmt(cv(Math.max(...vals)), 1)}${u}`;
+  return `${name}: latest ${fmt(cv(first[first.length - 1]), d)}${u}, lowest ${fmt(cv(Math.min(...vals)), d)}${u}, highest ${fmt(cv(Math.max(...vals)), d)}${u}`;
 }
 function chart(el, opts) {
   charts.set(el, opts);
@@ -281,7 +283,7 @@ function drawChart(el, o) {
   for (let i = 0; i <= 4; i++) {
     const v = lo + ((hi - lo) * i) / 4, y = Y(v);
     svg.append(s('line', { class: 'grid-l', x1: L, x2: W - R, y1: y, y2: y }),
-      s('text', { class: 'axis', x: L - 8, y: y + 3.5, 'text-anchor': 'end', text: `${fmt(conv(v, o.unit).v, o.unit === '°C' || o.unit === ' W' ? 0 : hi < 10 ? 1 : 0)}${conv(v, o.unit).u}` }));
+      s('text', { class: 'axis', x: L - 8, y: y + 3.5, 'text-anchor': 'end', text: `${fmt(conv(v, o.unit).v, places(conv(v, o.unit), o.unit === '°C' || o.unit === ' W' ? 0 : conv(hi, o.unit).v < 10 ? 1 : 0))}${conv(v, o.unit).u}` }));
   }
   const long = span > 3 * 3600;
   for (let i = 0; i <= 4; i++) {
@@ -338,7 +340,7 @@ function drawChart(el, o) {
       }
       const sw = h('i'); sw.style.background = sr.color;
       tip.append(h('div', { class: 'r' }, h('span', {}, sw, sr.name),
-        h('b', { class: 'num', text: v === null || v === undefined ? '—' : `${fmt(conv(v, o.unit).v, 1)}${conv(v, o.unit).u}` })));
+        h('b', { class: 'num', text: v === null || v === undefined ? '—' : `${fmt(conv(v, o.unit).v, places(conv(v, o.unit), 1))}${conv(v, o.unit).u}` })));
     });
     tip.classList.add('on');
     const w = tip.offsetWidth;

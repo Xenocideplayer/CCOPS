@@ -22,6 +22,7 @@ PKG = Path(osinfo.__file__).parent
 
 class FakeHost(Host):
     def __init__(self, files=None, commands=None, disk=(1000, 400)):
+        super().__init__()
         self.files, self.commands, self._disk = files or {}, commands or {}, disk
 
     def read(self, path, limit=262144):
@@ -253,3 +254,65 @@ def test_demo_shows_system_details():
         assert len(with_facts) == 1 and {f["kind"] for f in with_facts[0]["facts"]} >= {"bytes", "duration", "temp"}
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+
+
+# ---- fixes from the second blind audit ----
+
+def test_os_info_and_workstation_report_once(tmp_path):
+    config = ClawOpsConfig(workstation={"enabled": True}, os_info={"enabled": True}, storage={"data_dir": tmp_path})
+    full = adapter.OsInfoAdapter(config.os_info, plugin=linux.Linux(), host=FakeHost(LINUX_FILES, disk=(1000, 990)),
+                                 informational=True).poll()
+    assert full.status == HealthStatus.HEALTHY            # the workstation check owns the alarm
+    loud = adapter.OsInfoAdapter(config.os_info, plugin=linux.Linux(), host=FakeHost(LINUX_FILES, disk=(1000, 990))).poll()
+    assert loud.status == HealthStatus.CRITICAL
+
+
+def test_os_info_name_cannot_collide_with_another_target():
+    with pytest.raises(ValueError):
+        ClawOpsConfig(workstation={"enabled": True, "name": "box"}, os_info={"enabled": True, "name": "box"})
+    with pytest.raises(ValueError):
+        ClawOpsConfig(generic_targets=[{"name": "nas", "address": "192.0.2.5", "probes": [{"kind": "tcp", "port": 22}]}],
+                      workstation={"enabled": False}, os_info={"enabled": True, "name": "nas"})
+    ClawOpsConfig(workstation={"enabled": True}, os_info={"enabled": True, "name": "this-host"})
+
+
+def test_threshold_order_is_checked():
+    with pytest.raises(ValueError):
+        OsInfoConfig(disk_warn_pct=99, disk_crit_pct=50)
+
+
+def test_freebsd_memory_counts_reclaimable_pages_as_free():
+    host = FakeHost(commands={"sysctl -n hw.physmem": str(8 * 1024**3), "sysctl -n hw.pagesize": "4096",
+                              "sysctl -n vm.stats.vm.v_free_count": "100000",
+                              "sysctl -n vm.stats.vm.v_inactive_count": str(1024**3 * 5 // 4096),
+                              "sysctl -n vm.stats.vm.v_laundry_count": "0"})
+    r = bsd.BSD().collect(host)
+    assert r.metrics["mem_pct"] < 40
+
+
+def test_netbsd_uses_64_bit_memory_and_ignores_negative():
+    host = FakeHost(commands={"sysctl -n hw.physmem64": str(16 * 1024**3), "sysctl -n hw.physmem": "-2147483648"})
+    assert by_key(bsd.BSD().collect(host))["mem_total"]["value"] == 16 * 1024**3
+    bad = bsd.BSD().collect(FakeHost(commands={"sysctl -n hw.physmem": "-5"}))
+    assert "mem_total" not in by_key(bad)
+
+
+def test_boottime_ignores_usec():
+    assert macos.parse_boottime("{ usec = 5, sec = 1700000000 }", now=1700000100) == 100
+
+
+def test_host_run_uses_system_folders_and_a_time_budget(monkeypatch):
+    h = Host()
+    h.BUDGET_S = 0.0
+    assert h.run(["sysctl", "-n", "x"]) is None            # budget spent: nothing runs
+    h = Host()
+    if h.__class__.__mro__ and __import__("os").name != "nt":
+        assert h._find("sh") in ("/bin/sh", "/usr/bin/sh")
+
+
+def test_windows_name_matches_build():
+    from clawops.osinfo import windows
+    r = windows.Windows().collect(FakeHost())
+    name = by_key(r)["os"]["value"]
+    if sys.platform == "win32":
+        assert name.startswith("Windows ") and "-" not in name

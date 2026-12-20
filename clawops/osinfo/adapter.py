@@ -8,12 +8,17 @@ from clawops.osinfo import Host, Plugin, plain, select
 
 
 class OsInfoAdapter:
-    def __init__(self, cfg: OsInfoConfig, plugin: Plugin | None = None, host: Host | None = None) -> None:
+    def __init__(self, cfg: OsInfoConfig, plugin: Plugin | None = None, host: Host | None = None,
+                 informational: bool = False) -> None:
+        # informational: another adapter (the workstation check) already judges this machine's disk and services.
+        # Then this one only supplies facts and never raises a second alarm or a second triage brief.
+        self.informational = informational
         self.cfg = cfg
         self.plugin = plugin or select()
         self.host = host or Host()
 
     def poll(self) -> TargetHealth:
+        self.host.reset()
         reading = self.plugin.collect(self.host)
         problems, critical = list(reading.problems), list(reading.critical)
         disk = reading.metrics.get("disk_root_pct")
@@ -25,6 +30,8 @@ class OsInfoAdapter:
         mem = reading.metrics.get("mem_pct")
         if isinstance(mem, (int, float)) and mem >= self.cfg.mem_warn_pct:
             problems.append(f"memory {mem:g}% in use")
+        if self.informational:
+            problems, critical = [], []
         if not reading.facts:
             status, summary = HealthStatus.UNKNOWN, f"{self.plugin.name} plugin returned nothing"
         elif critical:

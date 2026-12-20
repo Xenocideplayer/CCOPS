@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -80,16 +81,42 @@ class Host:
         except OSError:
             return []
 
+    # Only system folders: a writable folder earlier on PATH must not be able to supply a fake `sysctl`.
+    SYSTEM_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin")
+    BUDGET_S = 8.0           # total time all commands of one poll may take
+    MAX_OUTPUT = 262144
+
+    def __init__(self) -> None:
+        self._spent = 0.0
+
+    def reset(self) -> None:
+        self._spent = 0.0
+
+    def _find(self, name: str) -> str | None:
+        if os.name == "nt":
+            return shutil.which(name)
+        for folder in self.SYSTEM_DIRS:
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
+
     def run(self, argv: list[str], timeout: float = 4.0) -> str | None:
-        exe = shutil.which(argv[0])
+        left = self.BUDGET_S - self._spent
+        if left <= 0.2:
+            return None
+        exe = self._find(argv[0])
         if not exe:
             return None
+        started = time.monotonic()
         try:
-            proc = subprocess.run([exe, *argv[1:]], capture_output=True, text=True, timeout=timeout, check=False,
-                                  stdin=subprocess.DEVNULL)
+            proc = subprocess.run([exe, *argv[1:]], capture_output=True, text=True, timeout=min(timeout, left),
+                                  check=False, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             return None
-        return proc.stdout if proc.returncode == 0 else None
+        finally:
+            self._spent += time.monotonic() - started
+        return proc.stdout[: self.MAX_OUTPUT] if proc.returncode == 0 else None
 
     def disk(self, path: str) -> tuple[int, int] | None:
         try:

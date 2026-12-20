@@ -96,7 +96,7 @@
     if (unit !== 'f' || typeof text !== 'string') return text;
     const f = (n) => Math.round(toF(parseFloat(n)) * 10) / 10;
     /* "10-20 °C" is a range, not 10 minus 20. A leading minus only counts as a sign when it is not glued to a number. */
-    return text.replace(/(?<![\d.])(-?\d+(?:\.\d+)?)(?:\s?[-\u2013]\s?(\d+(?:\.\d+)?))?\s?°\s?C\b/g,
+    return text.replace(/(?<![\d.,])(-?\d+(?:\.\d+)?)(?:\s?[-\u2013]\s?(\d+(?:\.\d+)?))?\s?°\s?C\b/g,
       (_, a, b) => (b === undefined ? `${f(a)} °F` : `${f(a)}-${f(b)} °F`));
   }
 
@@ -117,33 +117,43 @@
     const units = dec ? ['B', 'kB', 'MB', 'GB', 'TB', 'PB', 'EB'] : ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
     let i = 0;
     while (n >= base && i < units.length - 1) { n /= base; i++; }
-    return { value: i === 0 ? n : Math.round(n * 10) / 10, unit: units[i] };
+    let value = i === 0 ? n : Math.round(n * 10) / 10;
+    if (value >= base && i < units.length - 1) { value = Math.round(value / base * 10) / 10; i++; }   /* 1023.97 KiB -> 1 MiB, never 1024 KiB */
+    return { value, unit: units[i] };
   }
 
   /* Watts, kilowatts or BTU per hour (what air-conditioning and rack heat loads are quoted in). */
   function power(w, unit) {
     w = Number(w);
     if (!Number.isFinite(w)) return null;
-    if (unit === 'kw') return { value: Math.round(w / 10) / 100, unit: 'kW' };
+    if (unit === 'kw') return { value: Math.round(w) / 1000, unit: 'kW' };
     if (unit === 'btu') return { value: Math.round(w * 3.41214), unit: 'BTU/h' };
     return { value: w, unit: 'W' };
   }
   /* Server text such as "Power 127 W". Only a number directly followed by W (not "WAN", "Wh") is touched. */
   function convertPowerText(text, unit) {
     if (unit === 'w' || typeof text !== 'string') return text;
-    return text.replace(/(?<![\w.])(\d+(?:\.\d+)?)\s?W\b(?!\w|\/)/g, (_, n) => { const p = power(parseFloat(n), unit); return `${p.value} ${p.unit}`; });
+    /* Not after a digit-group separator ("1,200 W"), and "500-750 W" is a range. */
+    return text.replace(/(?<![\w.,])(\d+(?:\.\d+)?)(?:\s?[-\u2013]\s?(\d+(?:\.\d+)?))?\s?W\b(?!\w|\/)/g, (_, a, b) => {
+      const pa = power(parseFloat(a), unit);
+      if (b === undefined) return `${pa.value} ${pa.unit}`;
+      return `${pa.value}-${power(parseFloat(b), unit).value} ${pa.unit}`;
+    });
   }
 
   function duration(sec, style) {
     sec = Math.floor(Number(sec));
     if (!Number.isFinite(sec) || sec < 0) return null;
-    if (style === 'hours') return `${Math.round(sec / 360) / 10} hours`;
+    if (style === 'hours') { const hrs = Math.round(sec / 360) / 10; return `${hrs} ${hrs === 1 ? 'hour' : 'hours'}`; }
     const parts = [[86400, 'day', 'd'], [3600, 'hour', 'h'], [60, 'minute', 'm'], [1, 'second', 's']];
     const out = [];
-    let left = sec;
+    let left = sec, started = false;
     for (const [size, long, short] of parts) {
       const n = Math.floor(left / size);
       left -= n * size;
+      /* two adjacent units: 1d 0h is "1d", 1d 0h 5m is "1d" too, never "1d 5m" */
+      if (started && out.length >= 1 && n === 0) break;
+      if (n > 0 || started) started = true;
       if (n > 0 && out.length < 2) out.push(style === 'long' ? `${n} ${long}${n === 1 ? '' : 's'}` : `${n}${short}`);
     }
     if (!out.length) return style === 'long' ? '0 seconds' : '0s';

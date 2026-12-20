@@ -106,6 +106,12 @@ r.fact_formatting = (() => { const p = S.defaults();
     && S.fact({ kind: 'duration', value: 93784 }, p) === '1d 2h' && S.fact({ kind: 'temp', value: 41 }, { temp: 'f' }) === '105.8 °F'
     && S.fact({ kind: 'flag', value: false }, p) === 'No' && S.fact({ kind: 'percent', value: 37.5 }, p) === '37.5%' && S.fact({ kind: 'count', value: 12 }, p) === '12'
     && S.fact({ kind: 'text', value: 'x' }, p) === 'x' && S.fact({ kind: 'nope', value: 1 }, p) === '' && S.fact(null, p) === ''; })();
+r.fix_kw_precision = S.power(127, 'kw').value === 0.127 && S.power(4, 'kw').value === 0.004 && S.power(600, 'kw').value === 0.6;
+r.fix_thousands = S.convertPowerText('1,200 W', 'kw') === '1,200 W' && S.convertTempText('1,200 °C', 'f') === '1,200 °C';
+r.fix_power_range = S.convertPowerText('PSU 500-750 W', 'kw') === 'PSU 0.5-0.75 kW' && S.convertPowerText('PSU 500-750 W', 'btu') === 'PSU 1706-2559 BTU/h';
+r.fix_bytes_rollover = S.bytes(1048575, 'binary').unit === 'MiB' && S.bytes(999999, 'decimal').unit === 'MB' && S.bytes(1023, 'binary').unit === 'B';
+r.fix_hours_singular = S.duration(3600, 'hours') === '1 hour' && S.duration(0, 'hours') === '0 hours' && S.duration(7200, 'hours') === '2 hours';
+r.fix_duration_gap = S.duration(86400 + 300, 'short') === '1d' && S.duration(86400 + 7200, 'short') === '1d 2h' && S.duration(3605, 'short') === '1h';
 r.mask_ipv6 = S.maskAddress('host fe80::1ff:fe23:4567:890a up') === 'host fe80:••• up' && S.maskAddress('2001:db8::1') === '2001:•••';
 r.mask_mac = S.maskAddress('mac aa:bb:cc:dd:ee:ff ok') === 'mac aa:••• ok'; // privacy-ok
 r.mask_leaves_times_alone = S.maskAddress('updated 12:05:09 and 10:11') === 'updated 12:05:09 and 10:11' && S.maskAddress('ratio 3:2') === 'ratio 3:2';

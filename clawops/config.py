@@ -151,6 +151,12 @@ class OsInfoConfig(BaseModel):
             raise ValueError(f"Invalid target name: {value!r}")
         return clean
 
+    @model_validator(mode="after")
+    def _thresholds_in_order(self) -> OsInfoConfig:
+        if self.disk_warn_pct > self.disk_crit_pct:
+            raise ValueError("disk_warn_pct must not be higher than disk_crit_pct")
+        return self
+
 
 class GenericProbeConfig(BaseModel):
     """One read-only reachability check: a TCP connect or an unauthenticated HTTP(S) GET."""
@@ -314,6 +320,17 @@ class ClawOpsConfig(BaseModel):
     storage: StorageConfig = Field(default_factory=StorageConfig)
     redaction: RedactionConfig = Field(default_factory=RedactionConfig)
     discord_webhook_env: str = "CLAWOPS_DISCORD_WEBHOOK"
+
+    @model_validator(mode="after")
+    def _os_info_name_is_free(self) -> ClawOpsConfig:
+        # Two sources writing one target id overwrite each other's snapshot row.
+        if self.os_info.enabled:
+            taken = {t.name for t in (*self.proxmox_targets, *self.idrac_targets, *self.generic_targets)}
+            if self.workstation.enabled:
+                taken.add(self.workstation.name)
+            if self.os_info.name in taken:
+                raise ValueError(f"os_info.name {self.os_info.name!r} is already used by another target")
+        return self
 
     @field_validator("mode", mode="before")
     @classmethod

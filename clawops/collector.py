@@ -124,7 +124,7 @@ class CollectorEngine:
         if self.config.workstation.enabled:
             adapters.append(WorkstationAdapter(self.config.workstation))
         if self.config.os_info.enabled:
-            adapters.append(OsInfoAdapter(self.config.os_info))
+            adapters.append(OsInfoAdapter(self.config.os_info, informational=self.config.workstation.enabled))
         if self.config.ups.enabled:
             adapters.append(UpsAdapter(self.config.ups))
         if self.config.storage_probe.enabled:

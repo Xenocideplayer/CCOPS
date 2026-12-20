@@ -25,7 +25,7 @@ The right one is chosen from the OS. Health: `degraded` when a restart is needed
 - **It reports on the machine ClawOps runs on only.** There is no remote agent for Windows or macOS. For another Linux server use `clawops-node`; for any other device use `generic_targets` or a BMC.
 - **Read-only, no privileges, standard library only.** Fixed argument lists, no shell, short timeouts, nothing raises, and every string is cleaned and length-limited. The dashboard re-checks stored facts before showing them.
 - **Plugins are built in.** ClawOps does not load code from a folder or the network, because that would let a file on disk run as the monitoring user. To add an OS or a fact, add a module under `clawops/osinfo/` with a `Plugin` subclass and open a PR.
-- On Linux, `workstation` already checks CPU, disk, SMART and the journal in more depth. `os_info` adds the typed facts and works the same way on other systems. Using both is fine.
+- On Linux, `workstation` already checks CPU, disk, SMART and the journal in more depth. `os_info` adds the typed facts and works the same way on other systems. If both are enabled, `os_info` only supplies facts and never raises a second alarm, so one problem is reported once. `os_info.name` must differ from every other target name.
 
 ## Tested how
 

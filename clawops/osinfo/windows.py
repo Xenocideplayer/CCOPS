@@ -57,11 +57,17 @@ def _reboot_pending() -> bool | None:
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending")
     for key in keys:
         try:
-            winreg.CloseKey(winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key))
+            winreg.CloseKey(winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY))
             return True
         except OSError:
             continue
-    return False
+    try:   # files queued to be replaced at the next start
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager", 0,
+                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            value, _ = winreg.QueryValueEx(k, "PendingFileRenameOperations")
+            return bool(value)
+    except OSError:
+        return False
 
 
 class Windows(Plugin):
@@ -70,8 +76,13 @@ class Windows(Plugin):
 
     def collect(self, host: Host) -> Reading:
         r = Reading()
-        r.fact("os", "Operating system", "text", platform.platform(terse=False))
-        r.fact("build", "Build", "text", platform.version())
+        build = platform.version()
+        try:
+            major = f"Windows {'11' if int(build.split('.')[2]) >= 22000 else platform.release()}"
+        except (IndexError, ValueError):
+            major = f"Windows {platform.release()}"
+        r.fact("os", "Operating system", "text", major)
+        r.fact("build", "Build", "text", build)
         if sys.platform == "win32":
             try:
                 up = _uptime()
