@@ -58,13 +58,29 @@ class RemoteNodeAdapter:
                 box["r"] = self._result(HealthStatus.UNKNOWN, f"could not poll ({type(exc).__name__})")
             finally:
                 done.set()
-        threading.Thread(target=run, name="clawops-remote-poll", daemon=True).start()
+        try:
+            threading.Thread(target=run, name="clawops-remote-poll", daemon=True).start()
+        except Exception:                    # no thread could be made: give the slot back, or this node is never polled again
+            done.set()
+            with _LOCK:
+                if _STUCK.get(key) is done:
+                    del _STUCK[key]
+            return self._result(HealthStatus.UNKNOWN, "could not start a poll")
         if done.wait(DEADLINE_S + 1.0):
             with _LOCK:
                 if _STUCK.get(key) is done:
                     del _STUCK[key]
             return box["r"]
+        self._abort()                        # close the connection under the stuck thread so it ends instead of lingering
         return self._result(HealthStatus.CRITICAL, "too slow to answer", metrics={"reachable": False})
+
+    def _abort(self) -> None:
+        live = getattr(self, "_live", None)
+        if live is not None and self._client is None:
+            try:
+                live.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _poll(self) -> TargetHealth:
         token = os.environ.get(self.node.token_env, "").strip()
@@ -72,6 +88,7 @@ class RemoteNodeAdapter:
             return self._result(HealthStatus.UNKNOWN, f"no token: set {self.node.token_env}")
         client = self._client or httpx.Client(verify=self.node.verify_tls, timeout=6.0, follow_redirects=False,
                                               trust_env=False)   # proxy variables would hand the bearer token to the proxy
+        self._live = client
         started = time.monotonic()
         try:
             with client.stream("GET", self.node.url.rstrip("/") + "/v1/health",
@@ -108,7 +125,7 @@ class RemoteNodeAdapter:
         raw = doc.get("metrics") if isinstance(doc.get("metrics"), dict) else {}
         raw = {**raw, "disk_root_pct": raw.get("disk_root_pct", doc.get("disk_root_pct"))}
         for key in METRIC_KEYS:
-            if _num(raw.get(key)) and raw[key] >= 0:
+            if _num(raw.get(key)) and 0 <= raw[key] <= (1000 if key.endswith("_pct") else 1e12):
                 metrics[key] = raw[key]
         facts, seen = [], set()
         for x in (doc.get("facts") if isinstance(doc.get("facts"), list) else [])[:24]:

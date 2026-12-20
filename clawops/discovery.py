@@ -266,7 +266,8 @@ def _generic_entry(name: str, ev: Evidence, label: str) -> dict[str, Any]:
 
 def suggest(kind: str, vendor: str, ev: Evidence, name: str, label: str) -> tuple[str, dict[str, Any], list[str], list[str]]:
     """-> (config section, entry, env vars needed, notes)."""
-    env = slug(name).upper().replace("-", "_")
+    # Always prefixed: a device that calls itself "github" must not make the collector read GITHUB_TOKEN and send it to it.
+    env = "CLAWOPS_" + re.sub(r"[^A-Z0-9_]", "_", slug(name).upper())[:40]
     if kind == "proxmox":
         entry = {"name": name, "url": _host_url(ev.ip, 8006, True), "node": slug(ev.hostname) if ev.hostname else "pve",
                  "token_id_env": f"{env}_TOKEN_ID", "token_secret_env": f"{env}_TOKEN_SECRET", "verify_tls": False}

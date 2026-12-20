@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import platform
 import re
 
@@ -32,17 +33,19 @@ def parse_meminfo(text: str | None) -> tuple[int, int] | None:
 
 def parse_uptime(text: str | None) -> float | None:
     try:
-        return float((text or "").split()[0])
-    except (IndexError, ValueError):
+        value = float((text or "").split()[0])
+    except (IndexError, ValueError, OverflowError):
         return None
+    return value if math.isfinite(value) and 0 <= value < 1e10 else None
 
 
 def parse_loadavg(text: str | None) -> tuple[float, float, float] | None:
     try:
         a, b, c = (text or "").split()[:3]
-        return float(a), float(b), float(c)
-    except ValueError:
+        got = float(a), float(b), float(c)
+    except (ValueError, OverflowError):
         return None
+    return got if all(math.isfinite(x) and 0 <= x < 1e7 for x in got) else None
 
 
 def count_failed_units(text: str | None) -> int:

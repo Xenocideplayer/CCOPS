@@ -64,15 +64,16 @@ def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key: str
             raise HTTPException(404, "No such approval request.")
         with lock:
             now = time.monotonic()
-            fails[:] = [t for t in fails if now - t < LOCKOUT_S]
-            real = {a["id"] for a in queue.pending()}
-            for gone in [i for i in per_request if i not in real]:
-                del per_request[gone]                           # bounded by the number of pending requests
-            mine = per_request.get(approval_id, []) if approval_id in real else []
-            mine = [t for t in mine if now - t < LOCKOUT_S]
-            if len(mine) >= MAX_BAD_KEYS or len(fails) >= MAX_BAD_KEYS_ALL:
-                raise HTTPException(429, "Too many wrong keys. Wait a minute.")
             if not hmac.compare_digest(body.key.encode(), key.encode()):
+                # Only wrong keys count, and the right key is never turned away: someone spraying junk must not be
+                # able to lock the operator out. With a 64-bit key the cap exists to make guessing pointless.
+                fails[:] = [t for t in fails if now - t < LOCKOUT_S]
+                real = {a["id"] for a in queue.pending()}
+                for gone in [i for i in per_request if i not in real]:
+                    del per_request[gone]                       # bounded by the number of pending requests
+                mine = [t for t in (per_request.get(approval_id, []) if approval_id in real else []) if now - t < LOCKOUT_S]
+                if len(mine) >= MAX_BAD_KEYS or len(fails) >= MAX_BAD_KEYS_ALL:
+                    raise HTTPException(429, "Too many wrong keys. Wait a minute.")
                 fails.append(now)
                 if approval_id in real:
                     per_request[approval_id] = mine + [now]

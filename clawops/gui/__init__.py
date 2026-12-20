@@ -385,8 +385,17 @@ def create_app(
             "executed": False,
         }
 
+    gate_times: list[float] = []
+    gate_lock = threading.Lock()
+
     @app.post("/api/gate")
     def gate(body: GateRequest) -> dict[str, Any]:
+        with gate_lock:                                   # each call writes a row (and may call a model): cap the rate
+            now = time.monotonic()
+            gate_times[:] = [t for t in gate_times if now - t < 10.0]
+            if len(gate_times) >= 20:
+                raise HTTPException(429, "Too many checks at once. Wait a few seconds.")
+            gate_times.append(now)
         verdict = CommandSafetyGate(config.ollama).evaluate(
             body.command, scope=body.scope,
             allowed_targets=[t for t in body.allow_targets if t.strip()] or None,

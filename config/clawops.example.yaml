@@ -55,7 +55,7 @@ generic_targets: []
 # remote_nodes:
 #   - name: vps-1
 #     url: http://192.0.2.40:18445
-#     token_env: VPS_1_TOKEN
+#     token_env: CLAWOPS_VPS_1_TOKEN
 #     allowlisted_services: [nginx]
 
 # One NUT-managed UPS (optional). Used to hold updates while on battery.

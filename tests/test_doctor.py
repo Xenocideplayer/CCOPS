@@ -59,7 +59,7 @@ def test_reachability_reports_which_device_does_not_answer(tmp_path):
 
 
 def test_optional_tools_warn_but_do_not_fail(tmp_path, monkeypatch):
-    monkeypatch.setattr("clawops.doctor.shutil.which", lambda _n: None)
+    monkeypatch.setattr("clawops.doctor.safe_which", lambda _n: None)
     config = cfg(tmp_path, generic_targets=[{"name": "n", "host": "127.0.0.1", "probes": [{"kind": "tcp", "port": 9}]}])
     checks = run_checks(config, config_source="x", policy=POLICY, reach=False, env={})
     c = by_name(checks)
@@ -68,7 +68,7 @@ def test_optional_tools_warn_but_do_not_fail(tmp_path, monkeypatch):
 
 
 def test_ipmi_target_needs_ipmitool(tmp_path, monkeypatch):
-    monkeypatch.setattr("clawops.doctor.shutil.which", lambda _n: None)
+    monkeypatch.setattr("clawops.doctor.safe_which", lambda _n: None)
     config = cfg(tmp_path, idrac_targets=[{"name": "old", "transport": "ipmi", "ipmitool_host": "192.0.2.12"}])
     assert by_name(run_checks(config, config_source="x", policy=POLICY, reach=False, env={"BMC_USER": "u", "BMC_PASS": "p"}))["ipmitool"].level == "fail"
 

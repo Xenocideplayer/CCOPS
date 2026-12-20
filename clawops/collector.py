@@ -192,15 +192,15 @@ class CollectorEngine:
                 target_obj = getattr(adapter, "target", None)
                 fallback_id = str(getattr(target_obj, "name", type(adapter).__name__))
                 logger.error("adapter poll failed for %s: %s: %s", fallback_id, type(exc).__name__,
-                             redact_text(str(exc), self.config.redaction)[0])
+                             redact_text(str(exc)[:1000], self.config.redaction)[0])
                 health = TargetHealth(
                     target_id=fallback_id,
                     source=type(adapter).__name__.lower().removesuffix("adapter") or "adapter",
                     status=HealthStatus.UNKNOWN,
-                    summary=f"adapter poll error: {type(exc).__name__}: {exc}",
+                    summary=f"adapter poll error: {type(exc).__name__}: {str(exc)[:300]}",
                 )
-            scrubbed = scrub_logs(health.logs, self.config.redaction)
-            safe_summary, _ = redact_text(health.summary, self.config.redaction)
+            scrubbed = scrub_logs([str(x)[:1000] for x in health.logs][:200], self.config.redaction)
+            safe_summary, _ = redact_text(health.summary[:1000], self.config.redaction)
 
             self.store.record_snapshot(
                 target_id=health.target_id,

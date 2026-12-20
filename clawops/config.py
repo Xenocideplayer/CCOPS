@@ -12,6 +12,7 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 _SAFE_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_ROOT = Path(__file__).resolve().parent.parent      # the install folder: default policy files are found here, never in the working directory
 _SAFE_TEMPLATE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 
 
@@ -126,6 +127,16 @@ class RemoteNodeConfig(BaseModel):
         clean = value.strip()
         if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
             raise ValueError(f"Invalid target name: {value!r}")
+        return clean
+
+    @field_validator("token_env")
+    @classmethod
+    def _own_token_variable(cls, value: str) -> str:
+        # The token is sent to the remote machine, so it may only come from a variable made for that: never
+        # ANTHROPIC_API_KEY, GITHUB_TOKEN or the Discord webhook, however the entry came to be written.
+        clean = value.strip()
+        if not re.fullmatch(r"CLAWOPS_[A-Z0-9_]{1,56}", clean):
+            raise ValueError("token_env must be a variable named CLAWOPS_<something>, for example CLAWOPS_VPS_1_TOKEN")
         return clean
 
     @field_validator("url")
@@ -249,7 +260,7 @@ class UpsTargetConfig(BaseModel):
     name: str = "rack-ups"
     ups_spec: str = "ups@localhost"
     lockdown_sandbox: str | None = None
-    lockdown_policy_path: Path = Path("openshell/policy-wan2-lockdown.yaml")
+    lockdown_policy_path: Path = _ROOT / "openshell/policy-wan2-lockdown.yaml"
 
 
 class StorageProbeConfig(BaseModel):
@@ -297,7 +308,7 @@ class SelfUpdateConfig(BaseModel):
     install_root: Path = Field(
         default_factory=lambda: Path.home() / ".local" / "share" / "clawops"
     )
-    policy_path: Path = Path("openshell/policy.yaml")
+    policy_path: Path = _ROOT / "openshell/policy.yaml"
     health_check_timeout_s: float = 30.0
     keep_releases: int = 3
     require_primary_wan: bool = True

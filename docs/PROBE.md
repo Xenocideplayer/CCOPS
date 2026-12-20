@@ -28,7 +28,7 @@ On the monitoring machine, set the same secret in an environment variable and ad
 remote_nodes:
   - name: windows-server
     url: http://<tailnet-address>:18445
-    token_env: WINDOWS_SERVER_TOKEN
+    token_env: CLAWOPS_WINDOWS_SERVER_TOKEN
 ```
 
 For a private LAN instead of a tailnet, also set `CLAWOPS_NODE_ALLOW_LAN_BIND=1` and bind to that machine's exact LAN address. Traffic is plain HTTP, so prefer a tailnet or an encrypted network.

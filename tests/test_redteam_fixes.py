@@ -109,7 +109,7 @@ def test_discord_alert_cannot_ping_anyone(env, monkeypatch):
 
 def test_event_log_redacts_whatever_it_is_given(env):
     _, store, _ = env
-    store.append_event("action", {"details": {"note": "token=ghp_" + "a" * 36, "nested": ["https://admin:hunter2pass@192.168.50.7/x"]}})
+    store.append_event("action", {"details": {"note": "token=ghp_" + "a" * 36, "nested": ["https://admin:hunter2pass@192.168.50.7/x"]}})  # privacy-ok
     text = store.events_path.read_text(encoding="utf-8")
     assert "ghp_" + "a" * 36 not in text and "hunter2pass" not in text and "192.168.50.7" not in text   # privacy-ok
 
@@ -125,3 +125,40 @@ def test_which_ignores_the_current_directory(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     assert safe_which.which(name)
     assert safe_which.which("../" + name) is None
+
+
+def test_right_key_is_never_locked_out_by_junk(client):
+    c, q = client
+    a = q.request("rm -rf /x", "r", "node-02", "dangerous", "fail_closed", "blocked")
+    for i in range(60):                                      # an attacker spraying junk
+        c.post(f"/api/approvals/{i:012x}/decision", headers=H, json={"decision": "approve", "key": f"{i:016x}", "fingerprint": "0" * 12})
+    r = c.post(f"/api/approvals/{a['id']}/decision", headers=H, json={"decision": "deny", "key": KEY, "fingerprint": a["fingerprint"]})
+    assert r.status_code == 200
+
+
+def test_redaction_work_is_bounded_on_huge_lines(env):
+    import time
+    from clawops import fleetview
+    config, store, _ = env
+    t = time.monotonic()
+    fleetview.safe_text(config, "a" * 200000)
+    store.append_event("x", {"note": "a" * 200000, "k" * 5000: "v"})
+    assert time.monotonic() - t < 2.0
+
+
+def test_event_log_catches_encoded_secrets_and_keys(env):
+    _, store, _ = env
+    store.append_event("t", {"pw ghp_" + "b" * 36: 1, "note": "password%3Dhunter2secretvalue"})
+    text = store.events_path.read_text(encoding="utf-8")
+    assert "ghp_" + "b" * 36 not in text and "hunter2secretvalue" not in text
+
+
+def test_gate_is_rate_limited(client):
+    c, _ = client
+    codes = [c.post("/api/gate", headers=H, json={"command": "uptime", "scope": "check"}).status_code for _ in range(40)]
+    assert 429 in codes and codes[0] == 200
+
+
+def test_default_policy_paths_do_not_depend_on_the_working_directory():
+    cfg = ClawOpsConfig()
+    assert cfg.ups.lockdown_policy_path.is_absolute() and cfg.openshell.policy_path.is_absolute() if hasattr(cfg, "openshell") else True

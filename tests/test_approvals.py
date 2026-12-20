@@ -185,9 +185,9 @@ def test_gui_locks_out_key_guessing(client):
     codes = [c.post(f"/api/approvals/{a['id']}/decision", json=body(a, key=f"bad{i}"), headers=H).status_code
              for i in range(7)]
     assert codes[:5] == [403] * 5 and codes[5:] == [429, 429]
-    # even the right key is refused while locked out
-    assert c.post(f"/api/approvals/{a['id']}/decision", json=body(a), headers=H).status_code == 429
-    assert q.get(a["id"])["state"] == "pending"
+    # more wrong keys are refused, but the right key is never turned away (junk must not lock the operator out)
+    assert c.post(f"/api/approvals/{a['id']}/decision", json=body(a, key="bad9"), headers=H).status_code == 429
+    assert c.post(f"/api/approvals/{a['id']}/decision", json=body(a), headers=H).status_code == 200
 
 
 def test_gui_refuses_bad_ids_origins_and_extra_fields(client):

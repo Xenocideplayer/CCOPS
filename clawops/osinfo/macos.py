@@ -11,7 +11,7 @@ from clawops.osinfo import Host, Plugin, Reading, common, pct
 
 def parse_boottime(text: str | None, now: float | None = None) -> float | None:
     """`{ sec = 1700000000, usec = 0 } Tue ...` -> seconds since boot."""
-    m = re.search(r"\bsec\s*=\s*(\d+)", text or "")
+    m = re.search(r"\bsec\s*=\s*(\d{1,12})\b", text or "")
     if not m:
         return None
     up = (now if now is not None else time.time()) - int(m.group(1))

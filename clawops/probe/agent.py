@@ -123,6 +123,10 @@ class _Capped:
         self._left -= len(data)
         return data
 
+    @property
+    def exhausted(self) -> bool:
+        return self._left <= 0
+
     def close(self) -> None:
         self._raw.close()
 
@@ -168,6 +172,20 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
             if self._timer:
                 self._timer.cancel()
             super().finish()
+
+        def parse_request(self) -> bool:
+            ok = super().parse_request()
+            if ok and self.request_version == "HTTP/0.9":
+                self.close_connection = True
+                self.send_error(400)                         # no status line, so no headers: refuse the style outright
+                return False
+            if ok and getattr(self.rfile, "exhausted", False):
+                self.send_error(431)                         # the headers did not fit: never serve a cut-off request
+                return False
+            return ok
+
+        def send_response(self, code: int, message: str | None = None) -> None:
+            self.send_response_only(code, message)           # no Server or Date header: say nothing about the host
 
         def version_string(self) -> str:                      # say nothing about what is listening
             return ""
@@ -231,6 +249,17 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
                 slots.release()
 
         def _refuse(self) -> None:
+            # Read a small body before answering: closing with unread data makes some stacks (Windows) reset the
+            # connection and the client never sees the 405. The whole-request deadline still applies while it is read.
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if 0 < length <= 4096:
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    pass
             self._request_read()
             # Authenticate first so strangers learn nothing, then refuse: this agent never changes anything.
             if not self._authorised():
@@ -244,6 +273,7 @@ def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | No
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
+        address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         # On Windows SO_REUSEADDR lets another program bind a port that is already listening, and so receive some of
         # the collector's connections (and the bearer token). Windows gets an exclusive bind instead.
         allow_reuse_address = os.name != "nt"

@@ -170,11 +170,11 @@ def run_checks(config: ClawOpsConfig, *, config_source: str, policy: Path, reach
 
     # tools
     if any(t.transport == "ipmi" for t in config.idrac_targets):
-        path = shutil.which("ipmitool")
+        path = safe_which("ipmitool")
         checks.append(Check("ipmitool", "ok" if path else "fail", path or "not found",
                             "" if path else "Install ipmitool (apt install ipmitool) for IPMI-only servers."))
     if config.ups.enabled:
-        path = shutil.which("upsc")
+        path = safe_which("upsc")
         checks.append(Check("nut_upsc", "ok" if path else "fail", path or "not found",
                             "" if path else "Install NUT client tools (apt install nut-client)."))
     for mod, label in (("fastapi", "gui_support"), ("uvicorn", "gui_support")):
@@ -186,7 +186,7 @@ def run_checks(config: ClawOpsConfig, *, config_source: str, policy: Path, reach
         checks.append(Check("gui_support", "ok", "web dashboard dependencies present"))
 
     # optional runtime pieces: missing is a warning, not a failure
-    podman = shutil.which("podman")
+    podman = safe_which("podman")
     checks.append(Check("podman", "ok" if podman else "warn", podman or "not found",
                         "" if podman else "Optional. Only needed for OpenShell sandboxes."))
     os_bin = safe_which("openshell")
@@ -197,7 +197,7 @@ def run_checks(config: ClawOpsConfig, *, config_source: str, policy: Path, reach
     else:
         checks.append(Check("openshell_policy_lint", "warn", f"openshell={os_bin or 'missing'} policy_exists={policy.exists()}",
                             "Optional. Needed only for sandboxed command execution."))
-    ollama = shutil.which("ollama")
+    ollama = safe_which("ollama")
     checks.append(Check("ollama", "ok" if ollama else "warn", ollama or "not found",
                         "" if ollama else "Optional. Without it, triage and the command judge use fixed rules only."))
 

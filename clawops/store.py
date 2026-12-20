@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -71,7 +72,12 @@ class StateStore:
         max_jsonl_backups: int = 7,
     ) -> None:
         self.data_dir = Path(data_dir).expanduser()
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name != "nt":
+            try:
+                os.chmod(self.data_dir, 0o700)             # approvals and summaries are for this user only
+            except OSError:
+                pass
         self.db_path = self.data_dir / "clawops.db"
         self.events_path = self.data_dir / "events.jsonl"
         self.retention_days = retention_days
@@ -114,11 +120,17 @@ class StateStore:
         self._rotate_jsonl_if_needed()
         from clawops.scrubber import redact_text            # local import: scrubber must not depend on the store
 
+        from urllib.parse import unquote
+
         def clean(value: Any) -> Any:
             if isinstance(value, str):
+                value = value[:2000]                          # bound the work before the regexes run
+                decoded = unquote(value)                      # password%3Dx and pass%77ord=x must not slip through
+                if decoded != value and redact_text(decoded)[1]:
+                    value = decoded
                 return redact_text(value)[0]
             if isinstance(value, dict):
-                return {k: clean(v) for k, v in value.items()}
+                return {clean(str(k))[:200]: clean(v) for k, v in value.items()}
             if isinstance(value, (list, tuple)):
                 return [clean(v) for v in value]
             return value
