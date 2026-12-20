@@ -11,7 +11,7 @@ The GUI Setup page is the same wizard. It shows the YAML to copy or download and
 
 ## What it does
 
-1. Picks your private network automatically (or use `--network 192.168.1.0/24`). Only private ranges are allowed (10/8, 172.16/12, 192.168/16, 100.64/10), at most 1024 addresses. Public addresses are refused.
+1. Picks your private network automatically (or use `--network 192.168.1.0/24`). Only private ranges are allowed (10/8, 172.16/12, 192.168/16, 100.64/10), at most 1024 addresses. Public addresses are refused. <!-- privacy-ok -->
 2. Checks each address for a short list of ports, plus an IPMI presence ping for BMCs.
 3. Looks at what answered, without logging in: the SSH banner, the title and `Server` header of the web front page, the Redfish root, and whether Ollama answers.
 4. Names each device (server BMC, Proxmox, NAS, Raspberry Pi, router, printer, UPS, other) and suggests how to monitor it.

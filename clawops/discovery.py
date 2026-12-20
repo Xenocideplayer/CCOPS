@@ -24,6 +24,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import httpx
 import yaml
@@ -41,6 +42,7 @@ _PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))  # privacy-ok
 _LOOPBACK = ipaddress.ip_network("127.0.0.0/8")
 _CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+PEEK_DEADLINE_S = 6.0
 _TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 _SLUG = re.compile(r"[^a-z0-9]+")
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -391,12 +393,13 @@ def http_peek(ip: str, port: int, timeout: float = 2.0, path: str = "/") -> tupl
         with httpx.Client(timeout=timeout, verify=False, follow_redirects=False) as client:  # noqa: S501
             with client.stream("GET", url) as resp:
                 body = b""
-                for chunk in resp.iter_bytes(8192):
+                give_up = time.monotonic() + PEEK_DEADLINE_S      # a device that drips bytes cannot hold a worker forever
+                for chunk in resp.iter_bytes():          # no chunk size: yield whatever has arrived
                     body += chunk
-                    if len(body) >= MAX_BODY:
+                    if len(body) >= MAX_BODY or time.monotonic() > give_up:
                         break
                 text = body[:MAX_BODY].decode("utf-8", "replace")
-                m = _TITLE.search(text)
+                m = _TITLE.search(text[:4096])      # bounded: a hostile page cannot make the regex slow
                 info = {"status": str(resp.status_code), "server": plain(resp.headers.get("server", ""), 60),
                         "title": plain(m.group(1), 80) if m else ""}
                 return info, text
@@ -466,7 +469,8 @@ def scan(network: str, *, progress: Callable[[str, int, int], None] | None = Non
     alive: dict[str, list[int]] = {}
     done = 0
     note("Checking addresses", 0, len(hosts))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         futures = {pool.submit(sweep_host, h): h for h in hosts}
         for fut in as_completed(futures):
             done += 1
@@ -479,11 +483,14 @@ def scan(network: str, *, progress: Callable[[str, int, int], None] | None = Non
                 alive[futures[fut]] = open_ports
             if done % 8 == 0 or done == len(hosts):
                 note("Checking addresses", done, len(hosts))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)       # never wait on a stuck device
 
     evidence: list[Evidence] = []
     items = list(alive.items())
     note("Identifying devices", 0, len(items))
-    with ThreadPoolExecutor(max_workers=min(16, max(1, len(items)))) as pool:
+    pool = ThreadPoolExecutor(max_workers=min(16, max(1, len(items))))
+    try:
         futures = {pool.submit(fingerprint, ip, ports): ip for ip, ports in items}
         done = 0
         for fut in as_completed(futures):
@@ -497,6 +504,8 @@ def scan(network: str, *, progress: Callable[[str, int, int], None] | None = Non
             except Exception:  # one odd device must not abort the scan
                 evidence.append(Evidence(ip=futures[fut], ports=alive[futures[fut]]))
             note("Identifying devices", done, len(items))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     devices = build_devices(evidence, monitored_hosts)
     return ScanResult(network=str(net), hosts_scanned=len(hosts), alive=len(alive),
                       seconds=round(time.monotonic() - started, 1), devices=devices, truncated=cancelled())
@@ -557,12 +566,16 @@ def build_config(selected: list[Selection], *, validate: bool = True) -> tuple[d
     cfg: dict[str, Any] = {"mode": "live"}
     needs: list[str] = []
     notes: list[str] = []
+    used_names: set[str] = set()
     for sel in selected:
         d = sel.device
         entry = json.loads(json.dumps(d.entry))
         if "name" in entry:
             if not _SAFE_NAME.match(sel.name):
                 raise ValueError(f"Name {sel.name!r} may use letters, digits, dot, dash and underscore only.")
+            if sel.name in used_names:
+                raise ValueError(f"Two devices are both named {sel.name!r}. Give each device its own name.")
+            used_names.add(sel.name)
             entry["name"] = sel.name
         if d.section in SINGLE_SECTIONS:
             if d.section in cfg:
@@ -587,27 +600,52 @@ def render_yaml(cfg: dict[str, Any], needs: list[str], notes: list[str]) -> str:
     return "\n".join(head) + "\n\n" + yaml.safe_dump(cfg, sort_keys=False, default_flow_style=False)
 
 
+def _ident(e: dict[str, Any]) -> str | None:
+    """The address a target points at, without scheme or port, so the same device is recognised under any name."""
+    raw = e.get("host") or e.get("ipmitool_host") or e.get("url") or ""
+    raw = str(raw)
+    host = urlsplit(raw if "//" in raw else f"//{raw}").hostname
+    return host.lower() if host else None
+
+
 def merge_config(existing: dict[str, Any], new: dict[str, Any]) -> tuple[dict[str, Any], list[str], list[str]]:
-    """Append new targets to an existing config dict without duplicating or overwriting. -> (merged, added, skipped)."""
+    """Append new targets to an existing config dict without duplicating or overwriting. -> (merged, added, skipped).
+
+    A device already present (same address) is skipped. A new device whose *name* is already used anywhere in the
+    config gets a numeric suffix, because target names become reading ids and must be unique across all sections.
+    """
     merged = json.loads(json.dumps(existing))
     added: list[str] = []
     skipped: list[str] = []
+    list_keys = [k for k, v in {**merged, **new}.items() if isinstance(v, list)]
+    taken = {e.get("name") for k in list_keys for e in merged.get(k, []) if isinstance(e, dict)}
     for key, val in new.items():
         if key == "mode":
             merged.setdefault("mode", val)
         elif key in SINGLE_SECTIONS:
-            if key in merged and merged[key]:
+            cur = merged.get(key)
+            if cur and not (isinstance(cur, dict) and cur.get("enabled") is False):
                 skipped.append(key)
             else:
-                merged[key] = val; added.append(key)
+                merged[key] = val
+                added.append(key)
         else:
             cur = merged.setdefault(key, [])
-            have = {(e.get("name"), e.get("url") or e.get("host") or e.get("ipmitool_host")) for e in cur}
-            names = {e.get("name") for e in cur}
+            have = {_ident(e) for k in list_keys for e in merged.get(k, []) if isinstance(e, dict)} - {None}
             for e in val:
-                ident = (e.get("name"), e.get("url") or e.get("host") or e.get("ipmitool_host"))
-                if ident in have or e.get("name") in names:
+                addr = _ident(e)
+                if addr and addr in have:
                     skipped.append(f"{key}:{e.get('name')}")
-                else:
-                    cur.append(e); added.append(f"{key}:{e.get('name')}")
+                    continue
+                name = e.get("name")
+                if name in taken:
+                    n = 2
+                    while f"{name}-{n}" in taken:
+                        n += 1
+                    e = {**e, "name": f"{name}-{n}"}
+                taken.add(e.get("name"))
+                if addr:
+                    have.add(addr)
+                cur.append(e)
+                added.append(f"{key}:{e.get('name')}")
     return merged, added, skipped

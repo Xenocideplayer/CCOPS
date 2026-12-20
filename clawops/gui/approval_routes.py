@@ -46,7 +46,7 @@ def _view(config: ClawOpsConfig, a: dict[str, Any]) -> dict[str, Any]:
 
 
 def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key: str, enabled: bool) -> None:
-    fails: list[float] = []
+    fails: dict[str, list[float]] = {}
     lock = threading.Lock()
 
     @app.get("/api/approvals")
@@ -62,11 +62,14 @@ def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key: str
             raise HTTPException(404, "No such approval request.")
         with lock:
             now = time.monotonic()
-            fails[:] = [t for t in fails if now - t < LOCKOUT_S]
-            if len(fails) >= MAX_BAD_KEYS:
-                raise HTTPException(429, "Too many wrong keys. Wait a minute.")
+            # Lock per request, so guessing at one request never blocks the operator answering another.
+            mine = fails[approval_id] = [t for t in fails.get(approval_id, []) if now - t < LOCKOUT_S]
+            if len(mine) >= MAX_BAD_KEYS:
+                raise HTTPException(429, "Too many wrong keys for this request. Wait a minute.")
             if not hmac.compare_digest(body.key.encode(), key.encode()):
-                fails.append(now)
+                mine.append(now)
+                if len(fails) > 500:
+                    fails.clear()
                 raise HTTPException(403, "That approval key is wrong. It is printed in the terminal running the GUI.")
         try:
             done = queue.decide(approval_id, body.decision == "approve", "gui", fingerprint_prefix=body.fingerprint)

@@ -71,7 +71,8 @@ def _plain(config: ClawOpsConfig | None, text: object, limit: int) -> str:
     value = str(text)
     if config is not None:
         value, _ = redact_text(value, config.redaction)
-    return "".join(c if (c.isprintable() or c in "\n\t") else " " for c in value)[:limit]
+    # Newlines and tabs are shown as visible marks so a command cannot fake extra lines in a listing.
+    return "".join(c if c.isprintable() else ("\u23ce" if c == "\n" else "\u21e5" if c == "\t" else " ") for c in value)[:limit]
 
 
 class ApprovalQueue:

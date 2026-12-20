@@ -39,7 +39,8 @@ def _endpoint(url: str, default_port: int = 443) -> tuple[str, int] | None:
         parts = urlsplit(url if "//" in url else f"//{url}")
         if not parts.hostname:
             return None
-        return parts.hostname, parts.port or (80 if parts.scheme == "http" else default_port)
+        scheme_port = {"http": 80, "https": 443}.get(parts.scheme)
+        return parts.hostname, parts.port or scheme_port or default_port
     except ValueError:
         return None
 
@@ -124,8 +125,11 @@ def run_checks(config: ClawOpsConfig, *, config_source: str, policy: Path, reach
         store = StateStore(config.storage.data_dir, config.storage.retention_days)
         checks.append(Check("sqlite_wal_store", "ok", str(store.db_path)))
         try:
-            from clawops.approvals import ApprovalQueue
-            waiting = len(ApprovalQueue(store, config).pending())
+            import time as _time
+            with store._connect() as conn:       # read-only: doctor never creates tables or writes the log
+                has = conn.execute("SELECT 1 FROM sqlite_master WHERE name='approvals'").fetchone()
+                waiting = conn.execute("SELECT COUNT(*) FROM approvals WHERE state='pending' AND expires>?",
+                                       (_time.time(),)).fetchone()[0] if has else 0
             checks.append(Check("approvals", "info" if not waiting else "warn",
                                 f"{waiting} blocked command(s) waiting for a decision" if waiting else "nothing waiting",
                                 "Run `clawops approvals list`, or open the GUI Approvals page." if waiting else ""))

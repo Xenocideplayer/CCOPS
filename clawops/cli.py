@@ -47,6 +47,15 @@ def _build_store(config: ClawOpsConfig) -> StateStore:
     )
 
 
+class _Obj(dict):
+    """Command context. Asking for a config that could not be loaded stops with the explanation."""
+
+    def __missing__(self, key):
+        if key == "config" and "config_error" in self:
+            raise click.ClickException(self["config_error"])
+        raise KeyError(key)
+
+
 @click.group()
 @click.version_option(version=__version__)
 @click.option(
@@ -54,20 +63,22 @@ def _build_store(config: ClawOpsConfig) -> StateStore:
     "config_path",
     type=click.Path(exists=False, path_type=Path),
     default=None,
-    help="Path to clawops YAML config (defaults to mock/hybrid Mini-Homelab config).",
+    help="Path to clawops YAML config. Default: $CLAWOPS_CONFIG, then config/clawops.local.yaml (create it with `clawops setup`).",
 )
 @click.pass_context
 def main(ctx: click.Context, config_path: Path | None) -> None:
     """ClawOps — Autonomous Homelab & Workstation Supervisor."""
-    ctx.ensure_object(dict)
+    ctx.obj = _Obj()
+    ctx.obj["config_path"] = config_path
     if ctx.invoked_subcommand in ("chat", "sandbox-feed", "sandbox-query", "gui", "discover", "setup"):
         # The offline demo must not even read a host config or its credentials.
-        ctx.obj["config_path"] = config_path
-    else:
-        try:
-            ctx.obj["config"] = load_config(config_path)
-        except ConfigMissingError as exc:
-            raise click.ClickException(str(exc)) from exc
+        return
+    try:
+        ctx.obj["config"] = load_config(config_path)
+    except ConfigMissingError as exc:
+        # Do not fail yet: `clawops doctor --help` must work before any config exists, and doctor reports this as a
+        # failed check. Any command that actually needs the config raises this when it asks for it (see _Obj).
+        ctx.obj["config_error"] = str(exc)
 
 
 @main.command()
@@ -467,9 +478,12 @@ def gate(
     click.echo(verdict.model_dump_json(indent=2))
     if verdict.verdict != "safe":
         if request_approval:
-            from clawops.approvals import ApprovalQueue
-            queued = ApprovalQueue(_build_store(config), config).request(
-                command_text, scope, target_id, verdict.verdict, verdict.stage, verdict.reason)
+            from clawops.approvals import ApprovalError, ApprovalQueue
+            try:
+                queued = ApprovalQueue(_build_store(config), config).request(
+                    command_text, scope, target_id, verdict.verdict, verdict.stage, verdict.reason)
+            except ApprovalError as exc:
+                raise click.ClickException(f"Could not queue the approval: {exc}") from exc
             click.echo(f"Approval requested: {queued['id']} (expires {int(queued['expires'] - time.time())}s)", err=True)
         sys.exit(2)
 
@@ -484,10 +498,17 @@ def doctor(ctx: click.Context, policy: Path, as_json: bool, offline: bool) -> No
     """Check that this install is ready: config, devices, credentials (names only), tools and reachability."""
     from clawops.doctor import run_checks, summarize
 
-    config: ClawOpsConfig = ctx.obj["config"]
+    from clawops.doctor import Check
+
     source = (str(ctx.obj["config_path"]) if ctx.obj.get("config_path")
               else os.environ.get("CLAWOPS_CONFIG") or str(DEFAULT_CONFIG_PATH))
-    checks = run_checks(config, config_source=source, policy=policy, reach=not offline)
+    source = str(Path(source).expanduser().resolve())      # show exactly which file was read
+    config = ctx.obj.get("config")
+    if config is None:
+        checks = [Check("config", "fail", ctx.obj.get("config_error", "no configuration"),
+                        "Run `clawops setup` to detect your devices and create one.")]
+    else:
+        checks = run_checks(config, config_source=source, policy=policy, reach=not offline)
     if as_json:
         click.echo(json.dumps([c.as_dict() for c in checks]))
     else:

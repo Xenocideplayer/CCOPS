@@ -22,6 +22,8 @@ htmlcov/
 *.pem
 *.token
 config/clawops.local.yaml
+config/*.local.yaml*
+config/*.bak
 openshell/policy.local*.yaml
 
 # Unsanitized hardware captures and scratch work

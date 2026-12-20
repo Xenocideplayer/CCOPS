@@ -730,7 +730,7 @@ MOUNT.approvals = (root) => {
 };
 
 MOUNT.setup = (root) => {
-  const st = { data: null, picks: new Map(), mask: false, built: null, timer: 0 };
+  const st = { data: null, picks: new Map(), mask: false, built: null, timer: 0, gone: false };
   const netInput = h('input', { type: 'text', class: 'input', placeholder: 'Detecting…', 'aria-label': 'Network to scan', spellcheck: 'false', autocomplete: 'off', maxlength: '64' });
   const scanBtn = h('button', { class: 'btn primary', type: 'button', onclick: () => start() }, icon('search', 16), 'Scan network');
   const stopBtn = h('button', { class: 'btn', type: 'button', hidden: true, onclick: () => api('/api/setup/cancel', {}).then(paint) }, 'Stop');
@@ -766,6 +766,7 @@ MOUNT.setup = (root) => {
   async function poll() {
     clearTimeout(st.timer);
     try { st.data = await api('/api/setup'); } catch (_) { return; }
+    if (st.gone) return;
     paint();
     if (st.data.state === 'scanning') st.timer = setTimeout(poll, 700);
   }
@@ -832,7 +833,7 @@ MOUNT.setup = (root) => {
       h('div', { class: 'row-f', style: { margin: '10px 0' } }, copy, dl, pill('Config is valid', 'healthy', true)), pre);
   }
   poll();
-  return { update() { /* the page polls its own endpoint */ }, destroy() { clearTimeout(st.timer); } };
+  return { update() { /* the page polls its own endpoint */ }, destroy() { st.gone = true; clearTimeout(st.timer); } };
 };
 
 /* Nodes */
