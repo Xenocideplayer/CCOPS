@@ -26,9 +26,9 @@ from clawops.config import (
     UnifiTargetConfig,
     UpsTargetConfig,
     WorkstationTargetConfig,
-    default_mock_config,
 )
 from sim.homelab_sim import HomelabSim
+from sim.mock_config import default_mock_config
 from tests._mock_infra import MockInfraState, make_proxmox_app, make_redfish_app, make_unifi_app
 
 

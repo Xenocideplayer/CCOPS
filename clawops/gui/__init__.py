@@ -15,7 +15,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
@@ -25,13 +25,15 @@ from clawops import __version__
 from clawops.collector import CollectorEngine
 from clawops.config import ClawOpsConfig
 from clawops.gatekeeper import CommandSafetyGate
-from clawops.gui.demo import SCENARIO_LABELS, SCENARIOS, TICK_SECONDS, DemoFeed
 from clawops.scrubber import redact_text
 from clawops.store import StateStore
 from clawops.tui import (
     HELP, Fleet, _count, _faults, _health, _metrics, _missing_evidence, _node_reason, _number,
     _readings, answer, recent_decisions,
 )
+
+if TYPE_CHECKING:  # demo code is never imported by the live GUI at module level
+    from clawops.demo.gui_feed import DemoFeed
 
 STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {
@@ -106,7 +108,7 @@ class GuiState:
 
     @property
     def interval(self) -> float:
-        return TICK_SECONDS if self.demo else float(self.config.poll_interval_seconds)
+        return self.demo.tick_seconds if self.demo else float(self.config.poll_interval_seconds)
 
     def poll_once(self) -> dict[str, Any]:
         """One poll cycle. Skips (never queues) if another is already running."""
@@ -410,7 +412,7 @@ def create_app(
             "uptime_s": int(time.time() - state.started), "poll_interval": state.interval,
             "polling": state.poll_enabled, "llm": state.llm, "help": HELP,
             "tools": {name: shutil.which(name) is not None for name in ("podman", "openshell", "ollama")},
-            "scenarios": [{"id": s, "label": SCENARIO_LABELS[s]} for s in SCENARIOS] if state.demo else [],
+            "scenarios": state.demo.scenario_options() if state.demo else [],
         }
 
     @app.post("/api/poll")

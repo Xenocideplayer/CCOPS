@@ -296,7 +296,6 @@ def main() -> int:
 
     try:
         cfg = ClawOpsConfig(
-            mode="mock",
             proxmox_targets=[
                 ProxmoxTargetConfig(
                     name="dc-pve-r730-1",

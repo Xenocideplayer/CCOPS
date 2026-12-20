@@ -6,7 +6,8 @@ from fastapi.testclient import TestClient
 
 from clawops.adapters.proxmox import ProxmoxAdapter
 from clawops.adapters.unifi import UnifiAdapter
-from clawops.config import ProxmoxTargetConfig, UnifiTargetConfig, default_mock_config
+from clawops.config import ProxmoxTargetConfig, UnifiTargetConfig
+from sim.mock_config import default_mock_config
 from clawops.state_machine import UpdatePhase, UpdateStateMachine
 from clawops.store import StateStore
 from tests._mock_infra import MockInfraState, make_proxmox_app, make_unifi_app
