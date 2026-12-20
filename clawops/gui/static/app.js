@@ -1030,7 +1030,7 @@ const CHART_SPECS = [
   ['disk_root_pct', 'Root disk', '%', 'var(--warn)', 100], ['max_temp_c', 'Peak temperature', '°C', 'var(--bad)'],
   ['temp_c', 'Drive temperature', '°C', 'var(--bad)'], ['power_watts', 'Power draw', ' W', 'var(--ok)'],
   ['max_fan_rpm', 'Fan speed', '', 'var(--accent)'], ['percentage_used', 'SSD wear', '%', 'var(--warn)', 100],
-  ['online_nodes', 'Peers online', '', 'var(--ok)'], ['battery_charge_pct', 'Battery', '%', 'var(--ok)', 100],
+  ['online_nodes', 'Peers online', '', 'var(--ok)'], ['latency_ms', 'Response time', ' ms', 'var(--accent)'], ['battery_charge_pct', 'Battery', '%', 'var(--ok)', 100],
 ];
 function paintHist() {
   const hs = S.hist, box = drawerRefs && drawerRefs.charts;
