@@ -47,7 +47,7 @@ chmod 600 ~/.config/clawops/secrets.env
 
 ## Step 3 — Create Gitignored `config/clawops.local.yaml` & Render OpenShell Policies
 
-1. Copy the example config and fill in your real LAN hostnames (or private IPs):
+1. Easiest: run `clawops setup` and let it find your devices ([DISCOVERY.md](DISCOVERY.md)). Or copy the example config and fill in your real LAN hostnames (or private IPs):
    ```bash
    cp config/clawops.example.yaml config/clawops.local.yaml
    ```

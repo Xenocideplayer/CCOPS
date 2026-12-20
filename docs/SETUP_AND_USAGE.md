@@ -40,7 +40,7 @@ uv run clawops --version
 uv run clawops doctor
 ```
 
-`doctor` checks the SQLite store, Podman, OpenShell policy lint and Ollama. A missing optional tool shows `FAIL` and a non-zero exit. That is expected on a machine without them.
+`doctor` checks your config, devices, credentials (only whether each named variable is set), the SQLite store, the tools your setup needs and whether each device answers. Optional tools (Podman, OpenShell, Ollama) show `WARN`. Only things that stop monitoring from working show `FAIL` and a non-zero exit. Run it before the first poll and whenever something looks wrong.
 
 Confirm the checkout is healthy before touching hardware:
 
@@ -68,16 +68,18 @@ Prefer buttons and dials? `uv run clawops gui --demo` opens an offline web dashb
 
 ## 5. Configure
 
-Copy the example and edit the copy. The example points at `127.0.0.1` stand-ins, so it never touches real gear until you change it.
+The easy way is to let ClawOps find your devices and write the file for you:
 
 ```bash
-cp config/clawops.example.yaml config/clawops.local.yaml     # gitignored
-export CLAWOPS_CONFIG=config/clawops.local.yaml               # or pass --config on every command
+uv run clawops setup          # scans your private network, asks which devices to monitor, writes config/clawops.local.yaml
+uv run clawops doctor         # checks it
 ```
 
-With no config at all, `clawops` uses a built-in mock layout that polls `127.0.0.1` ports. Nothing is listening there by default, so those targets report unreachable. That is normal.
+See [DISCOVERY.md](DISCOVERY.md) for what it probes, what it never does, and which hardware is supported. The same wizard is on the GUI Setup page. To write the file by hand, copy `config/clawops.example.yaml` to `config/clawops.local.yaml` (gitignored) and edit it.
 
-> `mode` (`mock`, `hybrid`, `live`) is a label shown in the dashboard and in `status --json`. It does not switch the probes. What is polled is decided only by which targets you list.
+`clawops` looks for a config in this order: `--config FILE`, the `CLAWOPS_CONFIG` variable, then `config/clawops.local.yaml`. **With none of those it stops and tells you to run `clawops setup`. It never invents a fleet.** Simulated data exists only in the clearly labelled offline demos (`clawops gui --demo`, `clawops chat --demo`) and in `sim/`, which the live code never imports.
+
+> `mode` is always `live`. Old files that say `mock` or `hybrid` still load, with a warning. What is polled is decided only by which targets you list.
 
 ### 5.1 Secrets
 
@@ -134,14 +136,17 @@ Global option: `--config PATH` goes **before** the subcommand, for example `uv r
 | `collect [--once] [--no-llm] [--interval N]` | Poll all configured targets, store snapshots, create incidents. Prints `polled N targets \| incidents=... \| llm_calls=...`. | Yes, read-only |
 | `status [--json] [--no-poll]` | Show fleet, WAN, incidents and deployments. Polls first unless `--no-poll`. | Yes unless `--no-poll` |
 | `tui [--once] [--refresh S] [--no-llm]` | Live Rich dashboard. Polls the configured targets. | Yes |
-| `gui [--demo] [--no-poll] [--llm] [--no-open] [--port N]` | Optional local web dashboard: dials, graphs, node detail, gate tester. Read-only, loopback only. See [GUI.md](GUI.md). | Yes unless `--demo` or `--no-poll` |
+| `gui [--demo] [--no-poll] [--llm] [--no-open] [--no-approvals] [--port N]` | Optional local web dashboard: dials, graphs, node detail, gate tester, setup wizard and approvals. Loopback only. See [GUI.md](GUI.md). | Yes unless `--demo` or `--no-poll` |
+| `setup [--network CIDR] [--yes] [--output FILE]` | Find devices on your network and write a validated config. See [DISCOVERY.md](DISCOVERY.md). | Scans your private range |
+| `discover [--network CIDR] [--json]` | Same scan, prints what it found and writes nothing. | Scans your private range |
+| `approvals list\|show\|approve\|deny\|consume` | Answer blocked commands from the terminal or Discord. The GUI answers the same queue. | No (records decisions) |
 | `chat [--demo] [--json] [--discord-preview] [REQUEST]` | Inspect stored readings and preview node ranges. Never runs maintenance. | No (reads the store) |
-| `gate COMMAND --scope TEXT [--allow-target X] [--wan2] [--ups-battery] [--no-llm]` | Judge a proposed command. Exit code 2 means not `safe`. | No |
+| `gate COMMAND --scope TEXT [--allow-target X] [--wan2] [--ups-battery] [--no-llm] [--request-approval]` | Judge a proposed command. Exit code 2 means not `safe`. With `--request-approval`, a blocked command is also queued for a human. | No |
 | `update-canary --version V [--target T] [--verify-seconds S]` | Dual-WAN-gated canary update with automatic rollback. | Writes to the canary target |
 | `rollback-canary [--target T] [--snapshot-id ID]` | Roll back an allowlisted canary. | Writes to the canary target |
 | `self-update [--repo-url U] [--branch B] [--dry-run]` | Atomic in-place update with policy lint and rollback. | No (changes the install only) |
-| `doctor [--policy PATH]` | Check store, Podman, OpenShell lint, Ollama. | No |
-| `sandbox-feed`, `sandbox-query` | Synthetic simulator for the OpenClaw sandbox demo. | No |
+| `doctor [--policy PATH] [--offline] [--json]` | Check config, devices, credential variable names (never values), tools and reachability. | Plain TCP connects to your own targets |
+| `sandbox-feed`, `sandbox-query` | Synthetic simulator for the OpenClaw sandbox demo only. Not part of live monitoring. | No |
 | `clawops-node` | The remote node daemon (separate entry point). | Local to that host |
 
 `status` and `tui` poll real systems and can fire collector webhooks. Use `--no-poll` to read the store only. Keep `status --json` and `gate` output local. Both can include internal names.
