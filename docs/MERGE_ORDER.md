@@ -6,8 +6,8 @@ Each step is its own PR, stacked on the one before, so each can be reviewed and 
 | --- | --- | --- | --- | --- |
 | 1 | `feat/gui-dashboard` (PR 21) | The optional web dashboard | Everything else builds on it. Self-contained, no change to protected files. | Keebler (UX), Xenocideplayer |
 | 2 | `feat/gui-setup-discovery` | Device discovery, generic targets, `clawops setup`, GUI Setup page | Needs the GUI. Adds `generic.py` outside `adapters/`, so no protected file is touched. Edits `cli.py` (Keebler). | Keebler, Xenocideplayer |
-| 3 | `feat/live-no-simulation` | Simulation moved to `clawops/demo` and `sim/`; no fallback fleet; example config rewritten | Must land after setup exists, or a fresh clone would have no way to create a config. | Keebler, Chino (config), Xenocideplayer |
-| 4 | `feat/approvals-decision-log` | Shared fleet view, approval queue, `clawops approvals`, GUI Approvals page, new `doctor` | Last, because it changes the GUI's read-only stance and is a security-model change. | **Chino and Xenocideplayer must both review** |
+| 3 | `feat/live-no-simulation` | Simulation moved to `clawops/demo` and `sim/`; no fallback fleet; example config rewritten; shared fleet view (`fleetview.py`) | Must land after setup exists, or a fresh clone would have no way to create a config. | Keebler, Chino (config), Xenocideplayer |
+| 4 | `feat/approvals-decision-log` | Approval queue, `clawops approvals`, GUI Approvals page, new `doctor` | Last, because it changes the GUI's read-only stance and is a security-model change. | **Chino and Xenocideplayer must both review** |
 
 ## Needs a decision before step 4
 
