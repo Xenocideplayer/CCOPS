@@ -358,3 +358,11 @@ td.sub{color:var(--muted)}
   .stages{grid-template-columns:1fr}
 }
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* Approvals */
+.row-item { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; padding: 12px 0; border-top: 1px solid var(--border); }
+.row-item:first-child { border-top: 0; }
+.row-item > div:first-child { min-width: 0; flex: 1; }
+.row-item .code { margin: 6px 0; word-break: break-all; }
+.row-item .actions { display: flex; gap: 8px; flex: none; }
+@media (max-width: 640px) { .row-item { flex-direction: column; } }

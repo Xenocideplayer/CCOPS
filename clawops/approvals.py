@@ -1,0 +1,215 @@
+"""One approval queue and one decision log, usable from the GUI, Discord (via the CLI) or a terminal.
+
+Flow
+----
+1. Something proposes a command and the gatekeeper says `dangerous` or `out_of_scope`.
+   `request()` queues it. Only a redacted copy of the command is stored, for the human to read.
+2. A human approves or denies it from the GUI, from Discord (the OpenClaw skill calls
+   `clawops approvals approve/deny ... --via discord`) or from a terminal. The first decision wins;
+   later attempts are refused. Every step is written to the decision log.
+3. Just before running, the executor calls `consume()` with the *original* command. It succeeds
+   only if a matching approval is granted, unexpired and unused, and it uses it up (single use).
+
+An approval is bound to a hash of the exact command, scope and target. Approving one command can never
+authorise a different one, and the stored text is never trusted for execution.
+
+This module records and checks decisions. It executes nothing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+import time
+from typing import Any
+
+from clawops.config import ClawOpsConfig
+from clawops.scrubber import redact_text
+from clawops.store import StateStore
+
+VIA = ("gui", "discord", "cli")
+DEFAULT_TTL_S = 900          # a request waits this long for a human
+VALID_AFTER_APPROVAL_S = 900  # an approval can be used for this long
+NEEDS_APPROVAL = ("dangerous", "out_of_scope")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    expires REAL NOT NULL,
+    state TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    command TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    decided_ts REAL,
+    decided_via TEXT,
+    used_ts REAL
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_state ON approvals(state, expires);
+CREATE INDEX IF NOT EXISTS idx_approvals_fp ON approvals(fingerprint);
+"""
+
+
+class ApprovalError(ValueError):
+    """The approval cannot be created or decided (unknown, expired, already decided, bad input)."""
+
+
+def fingerprint(command: str, scope: str, target: str) -> str:
+    h = hashlib.sha256()
+    for part in (command, scope, target):
+        data = part.encode("utf-8")
+        h.update(len(data).to_bytes(4, "big"))
+        h.update(data)
+    return h.hexdigest()
+
+
+def _plain(config: ClawOpsConfig | None, text: object, limit: int) -> str:
+    value = str(text)
+    if config is not None:
+        value, _ = redact_text(value, config.redaction)
+    return "".join(c if (c.isprintable() or c in "\n\t") else " " for c in value)[:limit]
+
+
+class ApprovalQueue:
+    def __init__(self, store: StateStore, config: ClawOpsConfig | None = None) -> None:
+        self.store = store
+        self.config = config
+        with store._connect() as conn:
+            conn.executescript(SCHEMA)
+
+    # -- helpers
+    def _log(self, row: dict[str, Any], outcome: str, via: str | None = None) -> None:
+        details: dict[str, Any] = {"ref": row["id"], "verdict": row["verdict"]}
+        if via:
+            details["via"] = via
+        self.store.record_action(row["target_id"], "approval", outcome, details)
+
+    def _expire(self, conn: Any, now: float) -> list[dict[str, Any]]:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM approvals WHERE state='pending' AND expires<=?", (now,)).fetchall()]
+        for r in rows:
+            conn.execute("UPDATE approvals SET state='expired' WHERE id=? AND state='pending'", (r["id"],))
+        return rows
+
+    def sweep(self) -> int:
+        now = time.time()
+        with self.store._connect() as conn:
+            expired = self._expire(conn, now)
+        for r in expired:
+            self._log(r, "expired")
+        return len(expired)
+
+    # -- queue
+    def request(self, command: str, scope: str, target: str, verdict: str, stage: str, reason: str = "",
+                ttl: int = DEFAULT_TTL_S) -> dict[str, Any]:
+        if verdict not in NEEDS_APPROVAL:
+            raise ApprovalError("Only blocked commands need approval; safe commands never reach the queue.")
+        if not command.strip() or len(command) > 500 or len(scope) > 200 or len(target) > 80:
+            raise ApprovalError("Command, scope or target is empty or too long.")
+        ttl = max(30, min(int(ttl), 86400))
+        fp = fingerprint(command, scope, target)
+        now = time.time()
+        with self.store._connect() as conn:
+            self._expire(conn, now)
+            existing = conn.execute(
+                "SELECT * FROM approvals WHERE fingerprint=? AND state='pending' AND expires>?", (fp, now)).fetchone()
+            if existing:
+                return self._public(dict(existing))
+            row = {
+                "id": secrets.token_hex(6), "ts": now, "expires": now + ttl, "state": "pending",
+                "target_id": _plain(self.config, target, 80) or "unknown", "verdict": verdict,
+                "stage": _plain(None, stage, 40), "reason": _plain(self.config, reason, 240),
+                "command": _plain(self.config, command, 500), "scope": _plain(self.config, scope, 200),
+                "fingerprint": fp, "decided_ts": None, "decided_via": None, "used_ts": None,
+            }
+            conn.execute(
+                "INSERT INTO approvals (id, ts, expires, state, target_id, verdict, stage, reason, command, scope, "
+                "fingerprint, decided_ts, decided_via, used_ts) VALUES (:id,:ts,:expires,:state,:target_id,:verdict,"
+                ":stage,:reason,:command,:scope,:fingerprint,:decided_ts,:decided_via,:used_ts)", row)
+        self._log(row, "requested")
+        return self._public(row)
+
+    @staticmethod
+    def _public(row: dict[str, Any]) -> dict[str, Any]:
+        keys = ("id", "ts", "expires", "state", "target_id", "verdict", "stage", "reason", "command", "scope",
+                "decided_ts", "decided_via", "used_ts")
+        out = {k: row[k] for k in keys}
+        out["fingerprint"] = row["fingerprint"][:12]
+        return out
+
+    def get(self, approval_id: str) -> dict[str, Any] | None:
+        with self.store._connect() as conn:
+            row = conn.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        return self._public(dict(row)) if row else None
+
+    def pending(self) -> list[dict[str, Any]]:
+        self.sweep()
+        with self.store._connect() as conn:
+            rows = conn.execute("SELECT * FROM approvals WHERE state='pending' ORDER BY ts DESC LIMIT 100").fetchall()
+        return [self._public(dict(r)) for r in rows]
+
+    def recent(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self.store._connect() as conn:
+            rows = conn.execute("SELECT * FROM approvals WHERE state!='pending' ORDER BY ts DESC LIMIT ?",
+                                (max(1, min(limit, 100)),)).fetchall()
+        return [self._public(dict(r)) for r in rows]
+
+    def decide(self, approval_id: str, approve: bool, via: str, *, fingerprint_prefix: str | None = None) -> dict[str, Any]:
+        """First decision wins. `fingerprint_prefix` proves the decider saw this exact command."""
+        if via not in VIA:
+            raise ApprovalError("Unknown approval channel.")
+        now = time.time()
+        error: str | None = None
+        expired: list[dict[str, Any]] = []
+        row: dict[str, Any] | None = None
+        # Raise only after the transaction commits, so an expiry recorded here is never rolled back.
+        with self.store._connect() as conn:
+            expired = self._expire(conn, now)
+            found = conn.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+            if found is None:
+                error = "No such approval request."
+            else:
+                row = dict(found)
+                if fingerprint_prefix is not None and not secrets.compare_digest(
+                        row["fingerprint"][:12], fingerprint_prefix[:12].ljust(12, "?")):
+                    error = "The request changed. Reload and read it again."
+                elif row["state"] != "pending":
+                    error = f"Already {row['state']}."
+                else:
+                    new_state = "approved" if approve else "denied"
+                    cur = conn.execute(
+                        "UPDATE approvals SET state=?, decided_ts=?, decided_via=? WHERE id=? AND state='pending' AND expires>?",
+                        (new_state, now, via, approval_id, now))
+                    if cur.rowcount != 1:
+                        error = "Already decided or expired."
+                    else:
+                        row.update(state=new_state, decided_ts=now, decided_via=via)
+        for r in expired:
+            self._log(r, "expired")
+        if error or row is None:
+            raise ApprovalError(error or "No such approval request.")
+        self._log(row, row["state"], via)
+        return self._public(row)
+
+    # -- executor side
+    def consume(self, command: str, scope: str, target: str) -> bool:
+        """True exactly once per approval, only for the exact command that was approved."""
+        fp = fingerprint(command, scope, target)
+        now = time.time()
+        with self.store._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM approvals WHERE fingerprint=? AND state='approved' AND decided_ts>? "
+                "ORDER BY decided_ts DESC LIMIT 1", (fp, now - VALID_AFTER_APPROVAL_S)).fetchone()
+            if row is None:
+                return False
+            cur = conn.execute("UPDATE approvals SET state='used', used_ts=? WHERE id=? AND state='approved'",
+                               (now, row["id"]))
+            used = cur.rowcount == 1
+            full = dict(conn.execute("SELECT * FROM approvals WHERE id=?", (row["id"],)).fetchone()) if used else None
+        if used and full:
+            self._log(full, "used")
+        return used

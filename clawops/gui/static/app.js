@@ -69,6 +69,7 @@ const PAGES = {
   gate: { label: 'Gatekeeper', icon: 'gate', sub: 'Classify a proposed command. Nothing is ever run.' },
   console: { label: 'Console', icon: 'console', sub: 'Ask the fleet. Preview only.' },
   setup: { label: 'Setup', icon: 'setup', sub: 'Find devices on your network and start monitoring them' },
+  approvals: { label: 'Approvals', icon: 'gate', sub: 'Blocked commands waiting for a human. Approve here, in Discord or in the terminal.' },
 };
 let current = null;   // { id, update(data) }
 
@@ -379,7 +380,7 @@ function go(id) {
 function updateShell(d) {
   const bad = d.nodes.filter((n) => n.health !== 'healthy').length;
   const high = d.incidents.filter((i) => !i.resolved && ['high', 'critical'].includes(i.severity)).length;
-  for (const [id, n] of [['nodes', bad], ['activity', high]]) {
+  for (const [id, n] of [['nodes', bad], ['activity', high], ['approvals', d.approvals_pending || 0]]) {
     const b = $(`[data-badge="${id}"]`); b.hidden = !n; b.textContent = n;
   }
   const bar = $('#demo-bar');
@@ -682,6 +683,52 @@ const decisionItem = (e) => h('div', { class: 'item' }, pill(e.outcome), h('div'
   h('span', { class: 'when', text: ago(e.ts) }));
 
 /* Setup: find devices, choose, build config */
+MOUNT.approvals = (root) => {
+  const st = { data: null, key: (S.system && S.system.approvals && S.system.approvals.key) || '', busy: false, timer: 0 };
+  const keyBox = h('input', { type: 'password', class: 'input', id: 'ap-key', maxlength: '64', autocomplete: 'off', spellcheck: 'false',
+    placeholder: 'Approval key from the terminal', 'aria-label': 'Approval key', value: st.key, oninput: (e) => { st.key = e.target.value; } });
+  const note = h('p', { class: 'sub', text: 'A decision is only recorded here. This page never runs a command. The first answer from the GUI, Discord or the terminal wins.' });
+  const list = h('div', { class: 'list' });
+  const recent = h('div', { class: 'list' });
+  root.append(h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Waiting for a decision' })),
+    h('div', { class: 'form' }, h('div', { class: 'field' }, h('label', { for: 'ap-key', text: 'Approval key' }), keyBox), note), list),
+    h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Recently decided' })), recent));
+  async function decide(a, decision) {
+    if (st.busy) return;
+    if (!st.key) { toast('Type the approval key first. It is printed in the terminal that started the GUI.', 'err'); keyBox.focus(); return; }
+    st.busy = true;
+    try {
+      await api(`/api/approvals/${encodeURIComponent(a.id)}/decision`, { decision, key: st.key, fingerprint: a.fingerprint });
+      toast(decision === 'approve' ? 'Approved. The command was not run.' : 'Denied.');
+    } catch (e) { toast(e.message, 'err'); }
+    st.busy = false;
+    load();
+  }
+  const card = (a) => h('div', { class: 'row-item' },
+    h('div', {}, h('div', {}, pill(a.verdict), ' ', h('b', { text: a.target })),
+      h('div', { class: 'code', text: a.command }),
+      h('div', { class: 'sub', text: `Scope: ${a.scope || '—'} · ${a.reason || a.stage}` }),
+      h('div', { class: 'sub', text: `Expires in ${Math.max(0, Math.round(a.expires - Date.now() / 1000))} s · ref ${a.id}` })),
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn primary', type: 'button', text: 'Approve', onclick: () => decide(a, 'approve') }),
+      h('button', { class: 'btn', type: 'button', text: 'Deny', onclick: () => decide(a, 'deny') })));
+  function paint() {
+    const d = st.data;
+    if (!d) return;
+    list.replaceChildren(...(d.pending.length ? d.pending.map(card)
+      : [empty('Nothing waiting', 'Blocked commands that need a human show up here.', 'check')]));
+    recent.replaceChildren(...(d.recent.length ? d.recent.map((a) => h('div', { class: 'row-item' },
+      h('div', {}, h('div', {}, pill(a.state), ' ', h('b', { text: a.target })), h('div', { class: 'code', text: a.command })),
+      h('div', { class: 'sub', text: a.via ? `via ${a.via}` : '' })))
+      : [empty('No decisions yet', 'Approved, denied and expired requests are kept here.', 'info')]));
+    if (!d.enabled) note.textContent = 'Approving from this page is turned off. Use Discord or `clawops approvals`.';
+  }
+  async function load() { try { st.data = await api('/api/approvals'); paint(); } catch (_) { /* refresh banner covers it */ } }
+  load();
+  st.timer = setInterval(load, 4000);
+  return { update: () => {}, destroy: () => clearInterval(st.timer) };
+};
+
 MOUNT.setup = (root) => {
   const st = { data: null, picks: new Map(), mask: false, built: null, timer: 0 };
   const netInput = h('input', { type: 'text', class: 'input', placeholder: 'Detecting…', 'aria-label': 'Network to scan', spellcheck: 'false', autocomplete: 'off', maxlength: '64' });
@@ -1049,7 +1096,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && S.sel) closeNode();
   if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
   const pages = Object.keys(PAGES);
-  if (/^[1-6]$/.test(e.key)) go(pages[+e.key - 1]);
+  if (/^[1-7]$/.test(e.key)) go(pages[+e.key - 1]);
   if (e.key === 'r') pollNow();
   if (e.key === '/' && S.page === 'nodes') { e.preventDefault(); $('#view input[type=search]').focus(); }
 });

@@ -28,6 +28,7 @@ OUTCOMES = {
     "canary_rollback": {"restored", "rollback_degraded"},
     "self_update": {"deferred", "skipped_blacklisted"},
     "self_update_rollback": {"restored"},
+    "approval": {"requested", "approved", "denied", "expired", "used"},
 }
 STAGES = {"deterministic_prefilter", "cpu_llm_judge", "fail_closed"}
 HELP = "Try status, check node 2, update nodes 1-8, history, review, help or quit."
@@ -71,6 +72,8 @@ def recent_decisions(store: PreviewSource, limit: int = 8) -> list[dict]:
             stage = row["details"].get("stage")
             if stage in STAGES:
                 event["stage"] = stage
+        if kind == "approval" and row["details"].get("via") in ("gui", "discord", "cli"):
+            event["via"] = row["details"]["via"]
         events.append(event)
         if len(events) == limit:
             break

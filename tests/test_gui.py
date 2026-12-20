@@ -305,8 +305,9 @@ def test_gui_exposes_no_mutating_routes():
         app = create_app(config, store, demo=feed, poll=False, token=TOKEN)
         posts = {r.path for r in app.routes if "POST" in getattr(r, "methods", set())}
         assert posts == {"/api/poll", "/api/ask", "/api/gate", "/api/demo/scenario",
-                         "/api/setup/scan", "/api/setup/cancel", "/api/setup/config"}
-        for forbidden in ("update", "rollback", "approve", "restart", "exec", "run"):
+                         "/api/setup/scan", "/api/setup/cancel", "/api/setup/config",
+                         "/api/approvals/{approval_id}/decision"}
+        for forbidden in ("update", "rollback", "restart", "exec", "run"):
             assert not any(forbidden in p for p in posts)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
