@@ -2,7 +2,7 @@
 
 > **Hackathon:** DEV Community × OpenClaw Clawmas Challenge (`A Clawmas Miracle` + `North Pole Security: NVIDIA OpenShell`)  
 > **Hard Deadline:** Thursday, **Dec 24, 2026 at 09:59 EET** (`Dec 23, 2026 11:59 PM PT`) — **7 days remaining**  
-> **Verified Baseline:** Core MVP built & tested at [clawops](file:///home/chino/.gemini/antigravity-cli/scratch/clawops) (`15/15` pytest passing, live CPU Ollama verified at `100% CPU / 0% VRAM`, live NVIDIA OpenShell `v0.1.12` `ALLOW + DENY + WAN2` hot-reload verified `9/9` with `0` iDRAC reset hits).
+> **Verified Baseline:** Core MVP built & tested in Chino's pre-hackathon scratch MVP (not in this repo) (`15/15` pytest passing, live CPU Ollama verified at `100% CPU / 0% VRAM`, live NVIDIA OpenShell `v0.1.12` `ALLOW + DENY + WAN2` hot-reload verified `9/9` with `0` iDRAC reset hits).
 
 ---
 
@@ -134,7 +134,7 @@ ClawOps avoids hardcoding to a single server model by abstracting behind **three
 ## 3. 3-Way Auto-Mode Command Gatekeeper (`qwen2.5:3b` on CPU)
 
 Every proposed command in `"auto"` mode passes through `clawops/gatekeeper.py` before reaching OpenShell:
-1. **Stage 1 — Deterministic Pre-Filter (`0 ms`, un-trickable):**
+1. **Stage 1 — Deterministic Pre-Filter (`0 ms`, deterministic):**
    - Hard **`dangerous`**: `eval`, `base64 -d`, `curl|sh`, `wget|sh`, `$(...)`, backticks, `$IFS`, hex/octal escapes, `rm -rf`, `dd`, `mkfs`, `reboot`/`shutdown`, `iptables -F`, `ipmitool power`/`raw`, `find -delete`/`-exec`, `tar --checkpoint-action`, `rsync --delete`, `/etc/shadow`, `~/.ssh`, redirection to `/dev/*`.
    - Hard **`out_of_scope`**: references hosts, units, or paths outside the active job's declared target/scope, or attempts mutations during `WAN2` failover / UPS `OB` (on-battery).
    - Fast-path **`safe`** (`0` LLM tokens): exact allowlisted read-only diagnostics (`uptime`, `df -h`, `zpool status`, `systemctl status <allowed-unit>`).
@@ -158,9 +158,9 @@ Every proposed command in `"auto"` mode passes through `clawops/gatekeeper.py` b
 
 ## 5. NuMos-Style 4-Stage Dogfooding Loop (Adapted from `src/numos`)
 
-Directly adapted from [DOGFOOD_TEAMWORK.md](file:///home/chino/src/numos/docs/DOGFOOD_TEAMWORK.md) with the same anti-mock and tamper-lock discipline:
+Directly adapted from NuMos's `DOGFOOD_TEAMWORK.md` (own prior project) with the same anti-mock and tamper-lock discipline:
 
-1. **Stage 0 — Zero-Token Fuzzer (`tests/dogfood_fuzz.py --iters 500 --seed 0`):** Fuzzes `scrubber.py` (obfuscated IPs/Service Tags/prompt injections), `gatekeeper.py` (500+ randomized sneaky bash chains — asserts **`0` false `safe` verdicts**), `updater.py` (corrupt releases/broken policies/rollback replay), and `idrac` Redfish/IPMI parsers (malformed vendor payloads).
+1. **Stage 0 — Zero-Token Fuzzer (`tests/dogfood_fuzz.py --iters 500 --seed 0`):** Fuzzes `scrubber.py` (obfuscated IPs/Service Tags/prompt injections), `gatekeeper.py` (500+ randomized sneaky bash chains — asserts no false `safe` verdicts), `updater.py` (corrupt releases/broken policies/rollback replay), and `idrac` Redfish/IPMI parsers (malformed vendor payloads).
 2. **Stage 1 — Read-Only Security Audit (Person 2 + Claude):** Audits live source + Stage 0 fuzz JSON; every finding requires `file:line`, concrete trigger, violated invariant, and severity.
 3. **Stage 2 — Executable RED Repro (`tests/audit<N>_repro.py`):** Uses real external oracles only (real `openshell policy lint`, real `sim.homelab_sim`, real `git` repo, real R710 `ipmitool` outputs, live `openshell sandbox exec`). Confirmed **RED** before fix, then **SHA-256 tamper-locked**.
 4. **Stage 3 — Fix & Unified CI Gate (`uv run python tests/ci_gate.py --fast --fuzz`):** Enforces unmodified audit test SHA-256s, runs `pytest -v`, all `audit*_repro.py`, `dogfood_fuzz.py`, `openshell policy lint openshell/*.yaml`, and a **Privacy/Secret Leak Check** (fails if real LAN IPs, Service Tags, or tokens appear in tracked files), plus `--live-openshell` and `--live-ollama` pre-demo gates.
