@@ -1,0 +1,332 @@
+"""clawops-probe: the read-only cross-OS agent, and the collector side that reads it (and clawops-node)."""
+
+from __future__ import annotations
+
+import json
+import re
+import socket
+import threading
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+from clawops import fleetview, node_agent
+from clawops.adapters.base import HealthStatus
+from clawops.collector import CollectorEngine
+from clawops.config import ClawOpsConfig, RemoteNodeConfig
+from clawops.osinfo import Host, Plugin, Reading, linux
+from clawops.probe import agent, client
+from clawops.store import StateStore
+
+TOKEN = "t0ken-" + "x" * 20
+PKG = Path(agent.__file__).parent
+
+
+class Canned(Plugin):
+    name = "canned"
+
+    def __init__(self, reading=None, boom=False):
+        self.reading, self.boom, self.calls = reading, boom, 0
+
+    def collect(self, host):
+        self.calls += 1
+        if self.boom:
+            raise RuntimeError("plugin exploded")
+        return self.reading or good_reading()
+
+
+def good_reading(disk=40.0, problems=()):
+    r = Reading()
+    r.fact("os", "Operating system", "text", "Sample OS 1")
+    r.fact("uptime", "Uptime", "duration", 3600)
+    r.fact("mem_total", "Memory installed", "bytes", 8 * 1024**3)
+    r.metrics.update(disk_root_pct=disk, mem_pct=30.0, uptime_s=3600)
+    r.problems.extend(problems)
+    return r
+
+
+@pytest.fixture
+def serve():
+    servers = []
+
+    def start(plugin=None, token=TOKEN, node="winbox"):
+        srv = agent.make_server("127.0.0.1", 0, token, node, plugin=plugin or Canned(), os_host=Host())
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        servers.append(srv)
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    yield start
+    for s in servers:
+        s.shutdown()
+        s.server_close()
+
+
+def raw(port, request: bytes) -> bytes:
+    c = socket.create_connection(("127.0.0.1", port), timeout=3)
+    c.sendall(request)
+    out = b""
+    while chunk := c.recv(65536):
+        out += chunk
+    c.close()
+    return out
+
+
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+def test_health_answers_with_node_agent_fields_and_more(serve):
+    srv, url = serve()
+    doc = httpx.get(url + "/v1/health", headers=AUTH).json()
+    for key in ("node", "status", "disk_root_pct", "pkg_manager", "allowlisted_services"):       # clawops-node's shape
+        assert key in doc
+    assert doc["node"] == "winbox" and doc["status"] == "ok" and doc["agent"] == "clawops-probe"
+    assert {f["key"] for f in doc["facts"]} == {"os", "uptime", "mem_total"} and doc["metrics"]["mem_pct"] == 30.0
+    assert httpx.get(url + "/v1/facts", headers=AUTH).status_code == 200
+
+
+def test_requires_the_token_everywhere(serve):
+    srv, url = serve()
+    port = srv.server_address[1]
+    assert httpx.get(url + "/v1/health").status_code == 401
+    assert httpx.get(url + "/v1/health", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert httpx.get(url + "/nope").status_code == 401                       # strangers learn nothing, not even 404
+    assert b" 401 " in raw(port, b"GET /v1/health HTTP/1.0\r\nAuthorization: Bearer \xc3\xa9\xc3\xa9\r\n\r\n")
+    assert b" 401 " in raw(port, b"GET /v1/health HTTP/1.0\r\n\r\n")
+    assert httpx.get(url + "/other", headers=AUTH).status_code == 404
+
+
+def test_it_is_read_only(serve):
+    srv, url = serve()
+    for method in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS"):
+        assert httpx.request(method, url + "/v1/health", headers=AUTH, content=b"{}").status_code == 405, method
+        assert httpx.request(method, url + "/v1/health").status_code == 401, method
+    assert httpx.head(url + "/v1/health", headers=AUTH).status_code == 405
+    for path in ("/v1/maintenance/restart", "/v1/exec", "/v1/diagnose?unit=x"):
+        assert httpx.post(url + path, headers=AUTH).status_code == 405
+        assert httpx.get(url + path, headers=AUTH).status_code == 404
+
+
+def test_source_has_no_way_to_change_anything():
+    for path in PKG.glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        for bad in ("shell=True", "os.system", "eval(", "exec(", "subprocess", "importlib", "pickle", "os.remove", "unlink("):
+            assert bad not in text, f"{path.name}: {bad}"
+    handlers = re.findall(r"def (do_[A-Z]+)", (PKG / "agent.py").read_text(encoding="utf-8"))
+    assert handlers == ["do_GET", "do_HEAD"]
+
+
+def test_refuses_weak_or_missing_tokens():
+    for bad in ("", "short", " " * 30, None):
+        with pytest.raises(ValueError):
+            agent.make_server("127.0.0.1", 0, bad, "n", plugin=Canned())
+
+
+def test_bind_rules_match_clawops_node_exactly():
+    hosts = ["127.0.0.1", "::1", "0.0.0.0", "::", "100.64.0.1", "100.127.255.254", "100.128.0.1", "10.1.2.3",   # privacy-ok
+             "172.16.0.5", "172.32.0.1", "192.168.1.9", "8.8.8.8", "203.0.113.5", "localhost", "", "not-an-ip", "169.254.1.1"]  # privacy-ok
+    for h in hosts:
+        assert agent.is_safe_bind_address(h) == node_agent.is_safe_bind_address(h), h
+        assert agent.is_lan_or_tailnet_bind_address(h) == node_agent.is_lan_or_tailnet_bind_address(h), h
+
+
+def test_main_refuses_unsafe_start(monkeypatch):
+    monkeypatch.setenv("CLAWOPS_NODE_TOKEN", "short")
+    with pytest.raises(SystemExit):
+        agent.main()
+    monkeypatch.setenv("CLAWOPS_NODE_TOKEN", TOKEN)
+    monkeypatch.setenv("CLAWOPS_NODE_BIND", "0.0.0.0")
+    with pytest.raises(SystemExit) as e:
+        agent.main()
+    assert "Refusing to bind" in str(e.value)
+
+
+def test_one_reading_is_shared_between_many_callers(serve):
+    plugin = Canned()
+    srv, url = serve(plugin)
+    port = srv.server_address[1]
+    req = b"GET /v1/health HTTP/1.0\r\nAuthorization: Bearer " + TOKEN.encode() + b"\r\n\r\n"
+    started = time.perf_counter()
+    for _ in range(100):
+        assert b" 200 " in raw(port, req)
+    elapsed = time.perf_counter() - started
+    assert plugin.calls == 1, "100 callers inside the cache window must cost one collection"
+    assert elapsed / 100 < 0.05, f"{elapsed / 100 * 1000:.1f} ms per request"
+
+
+def test_reading_refreshes_after_the_cache_window():
+    now = [0.0]
+    plugin = Canned()
+    reader = agent.Reader(plugin, Host(), "n", clock=lambda: now[0])
+    reader.body()
+    now[0] = agent.CACHE_S - 0.1
+    reader.body()
+    assert plugin.calls == 1
+    now[0] = agent.CACHE_S + 0.1
+    reader.body()
+    assert plugin.calls == 2
+
+
+def test_idle_agent_does_nothing(serve):
+    plugin = Canned()
+    before = threading.active_count()
+    srv, _ = serve(plugin)
+    time.sleep(0.4)
+    assert plugin.calls == 0, "no reading is taken until somebody asks"
+    assert threading.active_count() <= before + 1             # only the serving thread
+
+
+def test_a_failing_plugin_does_not_kill_the_agent(serve):
+    srv, url = serve(Canned(boom=True))
+    doc = httpx.get(url + "/v1/health", headers=AUTH).json()
+    assert doc["status"] == "degraded" and doc["facts"] == [] and "reading failed" in doc["problems"]
+    assert httpx.get(url + "/v1/health", headers=AUTH).status_code == 200
+
+
+def test_status_follows_disk_and_problems(serve):
+    assert httpx.get(serve(Canned(good_reading(disk=95)))[1] + "/v1/health", headers=AUTH).json()["status"] == "degraded"
+    assert httpx.get(serve(Canned(good_reading(disk=99)))[1] + "/v1/health", headers=AUTH).json()["status"] == "critical"
+    assert httpx.get(serve(Canned(good_reading(problems=["restart needed"])))[1] + "/v1/health", headers=AUTH).json()["status"] == "degraded"
+
+
+def test_slow_or_garbage_clients_do_not_stall_it(serve):
+    srv, url = serve()
+    port = srv.server_address[1]
+    idle = socket.create_connection(("127.0.0.1", port))        # connects and says nothing
+    assert httpx.get(url + "/v1/health", headers=AUTH).status_code == 200
+    raw(port, b"\x00\xff garbage\r\n\r\n")
+    assert httpx.get(url + "/v1/health", headers=AUTH).status_code == 200
+    idle.close()
+
+
+def test_connection_flood_is_capped(serve, monkeypatch):
+    monkeypatch.setattr(agent, "MAX_CONNECTIONS", 4)
+    srv, url = serve()
+    port = srv.server_address[1]
+    held = [socket.create_connection(("127.0.0.1", port)) for _ in range(4)]      # fill every slot with silent clients
+    time.sleep(0.2)
+    extra = socket.create_connection(("127.0.0.1", port), timeout=2)
+    try:
+        extra.sendall(b"GET /v1/health HTTP/1.0\r\nAuthorization: Bearer " + TOKEN.encode() + b"\r\n\r\n")
+        answer = extra.recv(100)
+    except OSError:                                    # some systems reset the connection instead of closing it
+        answer = b""
+    assert answer == b""                               # dropped without an answer
+    for c in held + [extra]:
+        c.close()
+    time.sleep(0.3)
+    assert httpx.get(url + "/v1/health", headers=AUTH).status_code == 200       # recovers once they leave
+
+
+# ------------------------------------------------------------------ collector side
+
+def remote(url, **kw):
+    return RemoteNodeConfig(name="win-box", url=url, token_env="PROBE_TEST_TOKEN", **kw)
+
+
+def test_collector_side_reads_a_probe(serve, monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    srv, url = serve()
+    h = client.RemoteNodeAdapter(remote(url)).poll()
+    assert h.status == HealthStatus.HEALTHY and h.source == "remote_node" and h.summary == "Sample OS 1"
+    assert h.metrics["mem_pct"] == 30.0 and h.metrics["reachable"] is True
+    assert {f["key"] for f in h.details["facts"]} == {"os", "uptime", "mem_total"}
+
+
+def test_collector_side_reads_a_plain_clawops_node_reply():
+    reply = {"node": "vps", "status": "degraded", "disk_root_pct": 93.5, "pkg_manager": "apt",
+             "allowlisted_services": ["nginx"], "allowlisted_upgrades": [], "allowlisted_packages": []}
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=reply))
+    import os
+    os.environ["PROBE_TEST_TOKEN"] = TOKEN
+    h = client.RemoteNodeAdapter(remote("http://192.0.2.9:18445"), httpx.Client(transport=transport)).poll()
+    assert h.status == HealthStatus.DEGRADED and h.metrics["disk_root_pct"] == 93.5 and h.details["facts"] == []
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(401), httpx.Response(500, text="boom"), httpx.Response(200, text="not json"),
+    httpx.Response(200, json=[1, 2]), httpx.Response(200, json={"status": 5, "metrics": "x", "facts": 7, "problems": {}}),
+    httpx.Response(200, content=b"{" + b" " * 200000 + b"}"),
+])
+def test_hostile_or_broken_replies_are_contained(response, monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    h = client.RemoteNodeAdapter(remote("http://192.0.2.9:18445"), httpx.Client(transport=httpx.MockTransport(lambda r: response))).poll()
+    assert h.status == HealthStatus.UNKNOWN and h.target_id == "win-box"
+
+
+def test_hostile_values_are_cleaned(monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    reply = {"status": "degraded", "problems": ["x\x1b[31m" * 50, 5, None] * 10,
+             "metrics": {"cpu_pct": float("nan") if False else -1, "mem_pct": 1e30, "disk_root_pct": 50, "evil": 1, "uptime_s": True},
+             "facts": [{"key": "a\x07", "label": "L" * 500, "kind": "text", "value": "v"}, {"key": 3, "kind": "text"}, "x", {"key": "b", "kind": "weird"}] * 20}
+    h = client.RemoteNodeAdapter(remote("http://192.0.2.9:18445"), httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=reply)))).poll()
+    assert set(h.metrics) <= {"reachable", *client.METRIC_KEYS} and h.metrics["disk_root_pct"] == 50 and "mem_pct" not in h.metrics
+    assert len(h.details["facts"]) <= 24 and all(len(f["label"]) <= 40 and "\x07" not in f["key"] for f in h.details["facts"])
+    assert len(h.summary) <= 700 and "\x1b" not in h.summary
+
+
+def test_unreachable_missing_token_and_no_redirects(monkeypatch):
+    monkeypatch.delenv("PROBE_TEST_TOKEN", raising=False)
+    assert client.RemoteNodeAdapter(remote("http://192.0.2.9:18445")).poll().summary.startswith("no token")
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    h = client.RemoteNodeAdapter(remote(f"http://127.0.0.1:{port}")).poll()
+    assert h.status == HealthStatus.CRITICAL and h.summary == "unreachable"
+    seen = []
+    redirect = httpx.MockTransport(lambda r: seen.append(str(r.url)) or httpx.Response(302, headers={"location": "http://203.0.113.9/"}))
+    h = client.RemoteNodeAdapter(remote("http://192.0.2.9:18445"), httpx.Client(transport=redirect)).poll()
+    assert h.status == HealthStatus.UNKNOWN and len(seen) == 1
+
+
+def test_token_never_appears_in_results(serve, monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    srv, url = serve()
+    h = client.RemoteNodeAdapter(remote(url)).poll()
+    assert TOKEN not in repr(h)
+
+
+def test_end_to_end_through_collector_and_fleetview(serve, tmp_path, monkeypatch):
+    monkeypatch.setenv("PROBE_TEST_TOKEN", TOKEN)
+    srv, url = serve()
+    config = ClawOpsConfig(workstation={"enabled": False}, remote_nodes=[remote(url).model_dump()], storage={"data_dir": tmp_path})
+    store = StateStore(tmp_path)
+    CollectorEngine(config, store).poll_once(enable_llm_triage=False)
+    node = next(n for n in fleetview.read(config, store).nodes if n.id == "win-box")
+    assert node.source == "remote_node" and node.health == "healthy"
+    assert {f["key"] for f in node.facts} >= {"os", "uptime", "mem_total"}
+
+
+def test_probe_runs_the_real_plugin_for_this_machine(serve):
+    from clawops.osinfo import select
+    srv, url = serve(plugin=select())
+    doc = httpx.get(url + "/v1/health", headers=AUTH).json()
+    assert doc["os_plugin"] == select().name and any(f["key"] == "os" for f in doc["facts"])
+    json.dumps(doc, allow_nan=False)
+
+
+def test_agent_runs_from_a_plain_python_install(tmp_path):
+    """Copy only the agent and the OS plugins, block every third-party import, and start it."""
+    import shutil
+    import subprocess
+    import sys
+
+    root = Path(agent.__file__).parent.parent
+    dest = tmp_path / "clawops"
+    dest.mkdir()
+    shutil.copy(root / "__init__.py", dest)
+    shutil.copytree(root / "osinfo", dest / "osinfo", ignore=shutil.ignore_patterns("__pycache__", "adapter.py"))
+    shutil.copytree(root / "probe", dest / "probe", ignore=shutil.ignore_patterns("__pycache__", "client.py"))
+    code = (
+        "import sys\n"
+        "class B:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name.split('.')[0] in ('pydantic','httpx','fastapi','uvicorn','yaml','click','rich','starlette'):\n"
+        "            raise ImportError(name)\n"
+        "sys.meta_path.insert(0, B())\n"
+        "import clawops.probe.agent as a\n"
+        f"s = a.make_server('127.0.0.1', 0, {TOKEN!r}, 'n'); s.server_close(); print('ok')\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert out.stdout.strip() == "ok", out.stderr

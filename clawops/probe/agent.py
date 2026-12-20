@@ -1,0 +1,203 @@
+"""The probe server. Standard library only."""
+
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import json
+import os
+import socket
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Callable
+
+from clawops.osinfo import Host, Plugin, plain, select
+
+MIN_TOKEN_LEN = 16            # same floor as clawops-node
+CACHE_S = 5.0                 # one reading is shared this long
+MAX_CONNECTIONS = 64          # open connections, authenticated or not; more are closed at once
+MAX_CONCURRENT = 8            # requests being served at once; extra callers get 503, not a queue
+REQUEST_TIMEOUT_S = 5.0       # a client that stalls is dropped
+MAX_HEADER_BYTES = 8192
+DEFAULT_PORT = 18445          # same as clawops-node, so discovery already recognises it
+
+_TAILNET = ipaddress.ip_network("100.64.0.0/10")
+_LAN = (ipaddress.ip_network("10.0.0.0/8"), ipaddress.ip_network("172.16.0.0/12"),   # privacy-ok
+        ipaddress.ip_network("192.168.0.0/16"))                                       # privacy-ok
+
+
+def is_safe_bind_address(host: str) -> bool:
+    """Loopback or the Headscale/Tailscale range. Mirrors clawops.node_agent.is_safe_bind_address."""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_loopback or (isinstance(addr, ipaddress.IPv4Address) and addr in _TAILNET)
+
+
+def is_lan_or_tailnet_bind_address(host: str) -> bool:
+    """Also an exact private-LAN address (never 0.0.0.0, public or documentation addresses)."""
+    if is_safe_bind_address(host):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return isinstance(addr, ipaddress.IPv4Address) and any(addr in net for net in _LAN)
+
+
+class Reader:
+    """Takes a reading at most once per CACHE_S, however many callers ask."""
+
+    def __init__(self, plugin: Plugin, host: Host, node: str, clock: Callable[[], float] = time.monotonic) -> None:
+        self.plugin, self.host, self.node, self.clock = plugin, host, node, clock
+        self._lock = threading.Lock()
+        self._at = -1e9
+        self._body: bytes = b"{}"
+        self.collections = 0
+
+    def body(self, disk_warn: float = 90.0, disk_crit: float = 97.0) -> bytes:
+        with self._lock:
+            now = self.clock()
+            if now - self._at < CACHE_S:
+                return self._body
+            self.host.reset()
+            try:
+                reading = self.plugin.collect(self.host)
+                facts, metrics, problems = reading.facts, dict(reading.metrics), list(reading.problems)
+            except Exception:  # noqa: BLE001 - a broken plugin must not take the agent down
+                facts, metrics, problems = [], {}, ["reading failed"]
+            disk = metrics.get("disk_root_pct")
+            status = "ok"
+            if isinstance(disk, (int, float)) and disk >= disk_crit:
+                status, problems = "critical", problems + [f"disk {disk:g}% full"]
+            elif problems or (isinstance(disk, (int, float)) and disk >= disk_warn):
+                status = "degraded"
+                if isinstance(disk, (int, float)) and disk >= disk_warn:
+                    problems.append(f"disk {disk:g}% full")
+            doc = {
+                # the fields clawops-node's /v1/health has, so existing readers keep working
+                "node": self.node, "status": status, "disk_root_pct": metrics.get("disk_root_pct", 0.0),
+                "pkg_manager": None, "allowlisted_services": [], "allowlisted_upgrades": [], "allowlisted_packages": [],
+                # what the probe adds
+                "agent": "clawops-probe", "os_plugin": self.plugin.name, "problems": [plain(p, 80) for p in problems[:8]],
+                "metrics": metrics, "facts": facts,
+            }
+            self._body = json.dumps(doc, separators=(",", ":"), allow_nan=False, default=str).encode("utf-8")
+            self._at = now
+            self.collections += 1
+            return self._body
+
+
+def make_server(host: str, port: int, token: str, node: str, plugin: Plugin | None = None,
+                os_host: Host | None = None) -> ThreadingHTTPServer:
+    token = (token or "").strip()
+    if len(token) < MIN_TOKEN_LEN:
+        raise ValueError(f"the token must be at least {MIN_TOKEN_LEN} characters")
+    expected = f"Bearer {token}".encode("utf-8")
+    reader = Reader(plugin or select(), os_host or Host(), plain(node, 64) or "probe")
+    slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+    open_slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "clawops-probe"
+        sys_version = ""
+        protocol_version = "HTTP/1.0"
+        timeout = REQUEST_TIMEOUT_S
+
+        def log_message(self, *_: object) -> None:           # never log: URLs and headers can carry secrets
+            return
+
+        def _send(self, code: int, body: bytes = b"", allow: bool = False) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if allow:
+                self.send_header("Allow", "GET")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _authorised(self) -> bool:
+            try:
+                got = (self.headers.get("Authorization") or "").encode("utf-8")
+            except UnicodeEncodeError:
+                return False
+            return hmac.compare_digest(got, expected)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._authorised():
+                return self._send(401, b'{"detail":"unauthorized"}')
+            path = self.path.split("?", 1)[0]
+            if path not in ("/v1/health", "/v1/facts"):
+                return self._send(404, b'{"detail":"not found"}')
+            if not slots.acquire(blocking=False):
+                return self._send(503, b'{"detail":"busy"}')
+            try:
+                self._send(200, reader.body())
+            finally:
+                slots.release()
+
+        def _refuse(self) -> None:
+            # Authenticate first so strangers learn nothing, then refuse: this agent never changes anything.
+            if not self._authorised():
+                return self._send(401, b'{"detail":"unauthorized"}')
+            self._send(405, b'{"detail":"read-only"}', allow=True)
+
+        do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _refuse  # noqa: N815
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._refuse()
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+        request_queue_size = 16
+
+        def handle_error(self, *_: object) -> None:       # a broken client is not an event
+            return
+
+        def process_request(self, request, client_address) -> None:      # type: ignore[no-untyped-def]
+            if not open_slots.acquire(blocking=False):
+                self.shutdown_request(request)               # too many connections: drop, spend nothing
+                return
+            super().process_request(request, client_address)
+
+        def process_request_thread(self, request, client_address) -> None:   # type: ignore[no-untyped-def]
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                open_slots.release()
+
+    srv = Server((host, port), Handler)
+    srv.reader = reader                                    # type: ignore[attr-defined]
+    return srv
+
+
+def main() -> None:
+    bind = os.environ.get("CLAWOPS_NODE_BIND", "127.0.0.1")
+    port = int(os.environ.get("CLAWOPS_NODE_PORT", str(DEFAULT_PORT)))
+    allow_lan = os.environ.get("CLAWOPS_NODE_ALLOW_LAN_BIND", "0") == "1"
+    allow_any = os.environ.get("CLAWOPS_NODE_ALLOW_ANY_BIND", "0") == "1"
+    token = os.environ.get("CLAWOPS_NODE_TOKEN", "").strip()
+    if len(token) < MIN_TOKEN_LEN:
+        raise SystemExit(f"Refusing to start clawops-probe without a strong CLAWOPS_NODE_TOKEN (>= {MIN_TOKEN_LEN} characters).")
+    if not (allow_any or (allow_lan and is_lan_or_tailnet_bind_address(bind)) or is_safe_bind_address(bind)):
+        raise SystemExit(f"Refusing to bind clawops-probe on '{bind}': must be loopback or a Headscale/Tailscale "
+                         "100.64.0.0/10 address (or set CLAWOPS_NODE_ALLOW_LAN_BIND=1 for a private LAN address).")
+    node = os.environ.get("CLAWOPS_NODE_NAME") or socket.gethostname()
+    srv = make_server(bind, port, token, node)
+    print(f"clawops-probe on {bind}:{port} ({srv.reader.plugin.name} plugin, read-only)", file=sys.stderr)   # type: ignore[attr-defined]
+    try:
+        srv.serve_forever(poll_interval=1.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

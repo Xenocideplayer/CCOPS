@@ -23,6 +23,7 @@ from clawops.adapters.workstation import WorkstationAdapter
 from clawops.config import ClawOpsConfig
 from clawops.generic import GenericAdapter
 from clawops.osinfo.adapter import OsInfoAdapter
+from clawops.probe.client import RemoteNodeAdapter
 from clawops.scrubber import redact_text, scrub_logs
 from clawops.store import StateStore
 from clawops.triage.worker import Tier1TriageWorker, TriageBrief
@@ -99,6 +100,7 @@ class CollectorEngine:
         | StorageAdapter
         | GenericAdapter
         | OsInfoAdapter
+        | RemoteNodeAdapter
     ]:
         adapters: list[
             ProxmoxAdapter
@@ -110,6 +112,7 @@ class CollectorEngine:
             | StorageAdapter
             | GenericAdapter
             | OsInfoAdapter
+            | RemoteNodeAdapter
         ] = []
         for pve in self.config.proxmox_targets:
             adapters.append(ProxmoxAdapter(pve, self.config))
@@ -123,6 +126,8 @@ class CollectorEngine:
             adapters.append(HeadscaleAdapter(self.config.headscale))
         if self.config.workstation.enabled:
             adapters.append(WorkstationAdapter(self.config.workstation))
+        for remote in self.config.remote_nodes:
+            adapters.append(RemoteNodeAdapter(remote))
         if self.config.os_info.enabled:
             adapters.append(OsInfoAdapter(self.config.os_info, informational=self.config.workstation.enabled))
         if self.config.ups.enabled:

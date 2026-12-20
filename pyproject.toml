@@ -27,6 +27,7 @@ dev = [
 [project.scripts]
 clawops = "clawops.cli:main"
 clawops-node = "clawops.node_agent:main"
+clawops-probe = "clawops.probe.agent:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["clawops"]
