@@ -471,3 +471,26 @@ def test_no_validator_is_hiding_inside_a_function():
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             assert not [n for n in ast.walk(node) if isinstance(n, ast.FunctionDef) and n is not node], node.name
+
+
+def test_setup_turns_workstation_off_on_non_linux(tmp_path, monkeypatch):
+    import sys
+    from click.testing import CliRunner
+    import yaml
+    from clawops import discovery, setup_cli
+    from clawops.cli import main
+
+    dev = discovery.Device(id="d1", ip="192.0.2.9", hostname="", kind="printer", label="Printer", vendor="", confidence="medium",  # privacy-ok
+                           ports=[80], evidence=[], name="printer-9", section="generic_targets",
+                           entry={"name": "printer-9", "host": "192.0.2.9", "kind": "printer", "probes": [{"kind": "http", "url": "http://192.0.2.9/", "required": False}]}, needs=[], notes=[])  # privacy-ok
+    monkeypatch.setattr(setup_cli, "_scan", lambda *a, **k: discovery.ScanResult(
+        network="192.0.2.0/24", hosts_scanned=1, alive=1, seconds=0.0, devices=[dev]))  # privacy-ok
+    out = tmp_path / "c.yaml"
+    for platform, expect_off in (("win32", True), ("linux", False)):
+        if out.exists():
+            out.unlink()
+        monkeypatch.setattr(sys, "platform", platform)
+        res = CliRunner().invoke(main, ["--config", str(out), "setup", "--yes"])
+        assert res.exit_code == 0, res.output
+        data = yaml.safe_load(out.read_text(encoding="utf-8"))
+        assert ("workstation" in data and data["workstation"]["enabled"] is False) == expect_off
