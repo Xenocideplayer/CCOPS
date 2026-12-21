@@ -218,7 +218,7 @@ uv run clawops chat "check node 1"
 
 **Pass:** the server appears with its temperature, fan and power readings and a `healthy` state, and the dashboard header shows `live`.
 
-With only one server configured, the header also shows `Uplink unknown / Power unknown` and `Preview hold`. That is correct: with no network or UPS target there are no readings, and missing readings hold any maintenance preview instead of guessing.
+With only one server configured, the header also shows `unknown  /  Power unknown` and `Preview hold · uplink unknown, power unknown`. That is correct: with no network or UPS target there are no readings, and missing readings hold any maintenance preview instead of guessing.
 
 ## Phase 6: Prove it fails safe
 
