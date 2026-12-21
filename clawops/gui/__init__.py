@@ -39,6 +39,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {
     "app.js": "text/javascript",
     "layout.js": "text/javascript",
+    "settings.js": "text/javascript",
     "app.css": "text/css",
     "favicon.svg": "image/svg+xml",
 }
@@ -179,7 +180,7 @@ def build_overview(state: GuiState) -> dict[str, Any]:
         "nodes": [{
             "n": v.n, "id": v.id, "source": v.source, "health": v.health, "maintenance": v.maintenance,
             "summary": v.summary, "faults": v.faults, "readings": v.readings, "metrics": v.metrics,
-            "age_s": v.age_s, "updates": v.updates, "injection": v.injection, "spark": v.spark,
+            "age_s": v.age_s, "updates": v.updates, "injection": v.injection, "spark": v.spark, "facts": v.facts,
         } for v in view.nodes],
         "incidents": incidents,
         "decisions": fleetview.decisions(store, 20),

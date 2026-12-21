@@ -22,6 +22,7 @@ from clawops.adapters.unifi import UnifiAdapter, WanState
 from clawops.adapters.workstation import WorkstationAdapter
 from clawops.config import ClawOpsConfig
 from clawops.generic import GenericAdapter
+from clawops.osinfo.adapter import OsInfoAdapter
 from clawops.scrubber import redact_text, scrub_logs
 from clawops.store import StateStore
 from clawops.triage.worker import Tier1TriageWorker, TriageBrief
@@ -97,6 +98,7 @@ class CollectorEngine:
         | UpsAdapter
         | StorageAdapter
         | GenericAdapter
+        | OsInfoAdapter
     ]:
         adapters: list[
             ProxmoxAdapter
@@ -107,6 +109,7 @@ class CollectorEngine:
             | UpsAdapter
             | StorageAdapter
             | GenericAdapter
+            | OsInfoAdapter
         ] = []
         for pve in self.config.proxmox_targets:
             adapters.append(ProxmoxAdapter(pve, self.config))
@@ -120,6 +123,8 @@ class CollectorEngine:
             adapters.append(HeadscaleAdapter(self.config.headscale))
         if self.config.workstation.enabled:
             adapters.append(WorkstationAdapter(self.config.workstation))
+        if self.config.os_info.enabled:
+            adapters.append(OsInfoAdapter(self.config.os_info, informational=self.config.workstation.enabled))
         if self.config.ups.enabled:
             adapters.append(UpsAdapter(self.config.ups))
         if self.config.storage_probe.enabled:
@@ -178,6 +183,7 @@ class CollectorEngine:
                 payload={
                     "metrics": health.metrics,
                     "pending_updates": health.pending_updates,
+                    "facts": health.details.get("facts", []) if isinstance(health.details, dict) else [],
                     "log_raw_count": scrubbed.raw_line_count,
                     "log_unique_count": scrubbed.unique_line_count,
                     "injection_detected": scrubbed.injection_detected,

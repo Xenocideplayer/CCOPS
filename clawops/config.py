@@ -134,6 +134,30 @@ class WorkstationTargetConfig(BaseModel):
     check_smart: bool = False
 
 
+class OsInfoConfig(BaseModel):
+    """Opt-in extra facts about the machine ClawOps runs on (any OS). See clawops/osinfo."""
+
+    enabled: bool = False
+    name: str = "this-host"
+    disk_warn_pct: float = Field(default=85.0, ge=1.0, le=100.0)
+    disk_crit_pct: float = Field(default=95.0, ge=1.0, le=100.0)
+    mem_warn_pct: float = Field(default=92.0, ge=1.0, le=100.0)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        clean = value.strip()
+        if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
+            raise ValueError(f"Invalid target name: {value!r}")
+        return clean
+
+    @model_validator(mode="after")
+    def _thresholds_in_order(self) -> OsInfoConfig:
+        if self.disk_warn_pct > self.disk_crit_pct:
+            raise ValueError("disk_warn_pct must not be higher than disk_crit_pct")
+        return self
+
+
 class GenericProbeConfig(BaseModel):
     """One read-only reachability check: a TCP connect or an unauthenticated HTTP(S) GET."""
 
@@ -287,6 +311,7 @@ class ClawOpsConfig(BaseModel):
     remote_nodes: list[RemoteNodeConfig] = Field(default_factory=list)
     generic_targets: list[GenericTargetConfig] = Field(default_factory=list)
     workstation: WorkstationTargetConfig = Field(default_factory=WorkstationTargetConfig)
+    os_info: OsInfoConfig = Field(default_factory=OsInfoConfig)
     ups: UpsTargetConfig = Field(default_factory=UpsTargetConfig)
     storage_probe: StorageProbeConfig = Field(default_factory=StorageProbeConfig)
     ollama: OllamaTierConfig = Field(default_factory=OllamaTierConfig)
@@ -295,6 +320,17 @@ class ClawOpsConfig(BaseModel):
     storage: StorageConfig = Field(default_factory=StorageConfig)
     redaction: RedactionConfig = Field(default_factory=RedactionConfig)
     discord_webhook_env: str = "CLAWOPS_DISCORD_WEBHOOK"
+
+    @model_validator(mode="after")
+    def _os_info_name_is_free(self) -> ClawOpsConfig:
+        # Two sources writing one target id overwrite each other's snapshot row.
+        if self.os_info.enabled:
+            taken = {t.name for t in (*self.proxmox_targets, *self.idrac_targets, *self.generic_targets)}
+            if self.workstation.enabled:
+                taken.add(self.workstation.name)
+            if self.os_info.name in taken:
+                raise ValueError(f"os_info.name {self.os_info.name!r} is already used by another target")
+        return self
 
     @field_validator("mode", mode="before")
     @classmethod

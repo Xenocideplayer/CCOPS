@@ -8,20 +8,27 @@ const TOKEN = document.querySelector('meta[name="clawops-token"]').content;
 const $ = (sel, root = document) => root.querySelector(sel);
 
 /* ---------- tiny DOM helpers ---------- */
+/* Every string shown on the page passes through here, so unit and address preferences cannot be missed. */
+function shown(v) {
+  const text = String(v);
+  const p = S.prefs;
+  if (!p || (p.temp === 'c' && p.powerUnit === 'w' && !p.maskAddresses)) return text;
+  return disp(text);
+}
 function apply(el, attrs) {
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v === null || v === undefined || v === false) continue;
     if (k === 'class') el.setAttribute('class', v);
-    else if (k === 'text') el.textContent = v;
+    else if (k === 'text') el.textContent = shown(v);
     else if (k === 'style') Object.assign(el.style, v);
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else el.setAttribute(k, v === true ? '' : v);
+    else el.setAttribute(k, v === true ? '' : (k === 'title' || k === 'aria-label') ? shown(v) : v);
   }
 }
 function add(el, kids) {
   for (const k of kids.flat(Infinity)) {
     if (k === null || k === undefined || k === false) continue;
-    el.append(k.nodeType ? k : document.createTextNode(String(k)));
+    el.append(k.nodeType ? k : document.createTextNode(shown(k)));
   }
   return el;
 }
@@ -70,6 +77,7 @@ const PAGES = {
   console: { label: 'Console', icon: 'console', sub: 'Ask the fleet. Preview only.' },
   setup: { label: 'Setup', icon: 'setup', sub: 'Find devices on your network and start monitoring them' },
   approvals: { label: 'Approvals', icon: 'gate', sub: 'Blocked commands waiting for a human. Approve here, in Discord or in the terminal.' },
+  settings: { label: 'Settings', icon: 'setup', sub: 'Appearance, accessibility and how the dashboard behaves. Saved in this browser only.' },
 };
 let current = null;   // { id, update(data) }
 
@@ -92,12 +100,39 @@ async function api(path, body) {
   return r.json();
 }
 
+/* ---------- display and accessibility settings (this browser only) ---------- */
+const CS = window.ClawSettings;
+S.prefs = CS.load(localStorage);
+const mq = (q) => window.matchMedia ? window.matchMedia(q).matches : false;
+function applyPrefs() {
+  const p = S.prefs;
+  const r = CS.resolve(p, { prefersLight: mq('(prefers-color-scheme: light)'), prefersMoreContrast: mq('(prefers-contrast: more)'),
+    prefersReducedMotion: mq('(prefers-reduced-motion: reduce)') });
+  const de = document.documentElement;
+  de.dataset.theme = r.theme; de.dataset.contrast = r.contrast; de.dataset.motion = r.motion;
+  de.dataset.density = p.density; de.dataset.cs = p.colourSafe ? '1' : '0'; de.dataset.ring = p.focusRing;
+  document.body.style.zoom = r.zoom === 1 ? '' : String(r.zoom);
+  S.refresh = p.refresh;
+  const sel = $('#refresh'); if (sel) sel.value = String(p.refresh);
+  const b = $('#theme'); if (b) b.replaceChildren(icon(r.theme === 'dark' ? 'sun' : 'moon', 19));
+}
+function setPref(key, value, repaint = true) {
+  S.prefs = CS.sanitize({ ...S.prefs, [key]: value });
+  CS.save(localStorage, S.prefs);
+  applyPrefs();
+  if (repaint) { charts.forEach((o, el) => drawChart(el, o)); if (S.data && current) current.update(S.data); updateLive(); }
+  if (key === 'refresh') refresh();            // restart the poll loop at the new interval (or stop it)
+}
+function disp(text) { let s = CS.convertPowerText(CS.convertTempText(text, S.prefs.temp), S.prefs.powerUnit); if (S.prefs.maskAddresses) s = CS.maskAddress(s); return s; }
+function announce(msg) {
+  if (!S.prefs.announce || !msg) return;
+  const a = $('#announcer'); a.textContent = '';
+  setTimeout(() => { a.textContent = disp(msg); }, 50);
+}
+
 /* ---------- formatting ---------- */
 const pad = (n) => String(n).padStart(2, '0');
-function clock(ts, seconds = true) {
-  const d = new Date(ts * 1000);
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}${seconds ? ':' + pad(d.getSeconds()) : ''}`;
-}
+function clock(ts, seconds = true) { return CS.clockText(ts, S.prefs.time, seconds); }
 function ago(ts) {
   const sec = Math.max(0, Math.round(Date.now() / 1000 - ts));
   if (sec < 5) return 'just now';
@@ -106,8 +141,15 @@ function ago(ts) {
   if (sec < 172800) return `${Math.round(sec / 3600)}h ago`;
   return `${Math.round(sec / 86400)}d ago`;
 }
-const fmt = (v, d = 0) => (v === null || v === undefined || Number.isNaN(v)) ? '—'
-  : Number(v).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: 0 });
+const fmt = (v, d = 0) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : CS.number(v, d, S.prefs.numberFormat);
+/* A reading and its unit, in the units this person chose. `unit` is the spec's own unit string. */
+/* Decimal places: kilowatts need two (0.13 kW), everything else keeps what the caller asked for. */
+const places = (c, base) => (c.u.trim() === 'kW' ? 2 : base);
+function conv(v, unit) {
+  if (unit === '°C') return { v: CS.temp(v, S.prefs.temp), u: CS.tempUnit(S.prefs.temp) };
+  if (unit === 'W' || unit === ' W') { const p = CS.power(v, S.prefs.powerUnit); return p ? { v: p.value, u: (unit[0] === ' ' ? ' ' : '') + p.unit } : { v, u: unit }; }
+  return { v, u: unit || '' };
+}
 const cls = (x) => String(x).replace(/\s+/g, '-');
 const pill = (label, kind, plain) => h('span', { class: `pill ${cls(kind || label)}${plain ? ' plain' : ''}`, text: label });
 const HEALTH_COLOR = { healthy: 'var(--ok)', degraded: 'var(--warn)', critical: 'var(--bad)', unknown: 'var(--unk)' };
@@ -163,7 +205,7 @@ function gauge(spec) {
     el,
     set(v, max) {
       const top = max || spec.max;
-      hi.textContent = fmt(top);
+      hi.textContent = fmt(conv(top, spec.unit).v, places(conv(top, spec.unit), 0));
       if (v === null || v === undefined) {
         el.classList.add('na'); read.textContent = '—'; val.style.strokeDasharray = '0 100';
         needle.style.transform = 'rotate(0deg)'; svg.setAttribute('aria-label', `${spec.label}: no data`); return;
@@ -179,8 +221,10 @@ function gauge(spec) {
         color = bad ? 'var(--bad)' : warn ? 'var(--warn)' : 'var(--ok)';
       }
       val.style.stroke = color;
-      read.textContent = fmt(v, v < 100 && spec.unit !== 'rpm' ? 1 : 0);
-      svg.setAttribute('aria-label', `${spec.label}: ${read.textContent} ${spec.unit}`);
+      const c = conv(v, spec.unit), shown = c.v, u = c.u;
+      read.textContent = fmt(shown, places(c, shown < 100 && spec.unit !== 'rpm' ? 1 : 0));
+      unit.textContent = u;
+      svg.setAttribute('aria-label', `${spec.label}: ${read.textContent} ${u}`);
     },
   };
 }
@@ -202,6 +246,14 @@ const chartObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(
     o.raf = requestAnimationFrame(() => drawChart(e.target, o));
   }
 }) : null;
+function chartSummary(o) {
+  const vals = (o.series || []).flatMap((sr) => (sr.v || []).filter((v) => typeof v === 'number'));
+  const name = o.label || 'Graph';
+  if (!vals.length) return `${name}: no data yet`;
+  const u = conv(0, o.unit).u, d = places(conv(0, o.unit), 1), cv = (v) => conv(v, o.unit).v;
+  const first = o.series[0].v.filter((v) => typeof v === 'number');
+  return `${name}: latest ${fmt(cv(first[first.length - 1]), d)}${u}, lowest ${fmt(cv(Math.min(...vals)), d)}${u}, highest ${fmt(cv(Math.max(...vals)), d)}${u}`;
+}
 function chart(el, opts) {
   charts.set(el, opts);
   if (opts.fit && chartObserver) chartObserver.observe(el);
@@ -227,11 +279,11 @@ function drawChart(el, o) {
   }
   if (o.ymin !== undefined) lo = o.ymin;
   const Y = (v) => T + (1 - (v - lo) / (hi - lo || 1)) * (H - T - B);
-  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', height: H, role: 'img', 'aria-label': o.label || 'chart' });
+  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', height: H, role: 'img', 'aria-label': chartSummary(o) });
   for (let i = 0; i <= 4; i++) {
     const v = lo + ((hi - lo) * i) / 4, y = Y(v);
     svg.append(s('line', { class: 'grid-l', x1: L, x2: W - R, y1: y, y2: y }),
-      s('text', { class: 'axis', x: L - 8, y: y + 3.5, 'text-anchor': 'end', text: `${fmt(v, hi < 10 ? 1 : 0)}${o.unit || ''}` }));
+      s('text', { class: 'axis', x: L - 8, y: y + 3.5, 'text-anchor': 'end', text: `${fmt(conv(v, o.unit).v, places(conv(v, o.unit), o.unit === '°C' || o.unit === ' W' ? 0 : conv(hi, o.unit).v < 10 ? 1 : 0))}${conv(v, o.unit).u}` }));
   }
   const long = span > 3 * 3600;
   for (let i = 0; i <= 4; i++) {
@@ -288,12 +340,12 @@ function drawChart(el, o) {
       }
       const sw = h('i'); sw.style.background = sr.color;
       tip.append(h('div', { class: 'r' }, h('span', {}, sw, sr.name),
-        h('b', { class: 'num', text: v === null || v === undefined ? '—' : `${fmt(v, 1)}${o.unit || ''}` })));
+        h('b', { class: 'num', text: v === null || v === undefined ? '—' : `${fmt(conv(v, o.unit).v, places(conv(v, o.unit), 1))}${conv(v, o.unit).u}` })));
     });
     tip.classList.add('on');
     const w = tip.offsetWidth;
-    const left = (x / W) * box.width;
-    tip.style.left = `${left > box.width - w - 24 ? left - w - 14 : left + 14}px`;
+    const bw = box.width / (S.prefs.textSize / 100), left = (x / W) * bw;     // CSS pixels, not zoomed screen pixels
+    tip.style.left = `${left > bw - w - 24 ? left - w - 14 : left + 14}px`;
     tip.style.top = '8px';
   };
   hit.addEventListener('mousemove', show);
@@ -351,11 +403,7 @@ function donut(counts) {
 }
 
 /* ---------- shell ---------- */
-function setTheme(t) {
-  document.documentElement.dataset.theme = t;
-  try { localStorage.setItem('clawops-theme', t); } catch (_) { /* private mode */ }
-  const b = $('#theme'); b.replaceChildren(icon(t === 'dark' ? 'sun' : 'moon', 19));
-}
+function setTheme(t) { setPref('theme', t, false); }
 function buildNav() {
   const nav = $('#nav'); nav.replaceChildren();
   for (const [id, p] of Object.entries(PAGES)) {
@@ -364,7 +412,7 @@ function buildNav() {
   }
 }
 function go(id) {
-  if (!PAGES[id]) id = 'overview';
+  if (!Object.hasOwn(PAGES, id)) id = 'overview';
   S.page = id;
   if (location.hash !== `#/${id}`) history.replaceState(null, '', `#/${id}`);
   for (const b of $('#nav').children) { if (b.dataset.page === id) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); }
@@ -376,6 +424,7 @@ function go(id) {
   current = MOUNT[id](view);
   if (S.data) current.update(S.data);
   view.focus({ preventScroll: true });
+  announce(`${PAGES[id].label} page`);
 }
 function updateShell(d) {
   const bad = d.nodes.filter((n) => n.health !== 'healthy').length;
@@ -413,7 +462,9 @@ function updateLive() {
 async function refresh() {
   clearTimeout(S.timer);
   try {
+    const prevNodes = S.data && S.data.nodes;
     S.data = await api('/api/overview');
+    if (prevNodes) announce(CS.healthChanges(prevNodes, S.data.nodes).join('. '));
     S.online = true; S.lastOk = Date.now(); setBanner(null);
     updateShell(S.data);
     if (current) current.update(S.data);
@@ -508,7 +559,8 @@ function snapGrid(key, defs) {
     ev.preventDefault(); ev.stopPropagation();
     const d = byId.get(id), el = d.el, origin = items.find((i) => i.id === id);
     const g = grid.getBoundingClientRect();
-    const stepX = (g.width - GRID.gap * (GRID.cols - 1)) / GRID.cols + GRID.gap, stepY = GRID.row + GRID.gap;
+    const z = S.prefs.textSize / 100;           // the page is zoomed; pointer maths is in screen pixels, grid sizes in CSS pixels
+    const stepX = (g.width - GRID.gap * z * (GRID.cols - 1)) / GRID.cols + GRID.gap * z, stepY = (GRID.row + GRID.gap) * z;
     const box = el.getBoundingClientRect(), x0 = ev.clientX, y0 = ev.clientY;
     const ghost = h('div', { class: 'ghost' }); grid.append(ghost);
     el.classList.add('dragging');
@@ -520,12 +572,12 @@ function snapGrid(key, defs) {
       const dx = e.clientX - x0, dy = e.clientY - y0;
       const next = items.map((i) => ({ ...i })), m = next.find((i) => i.id === id);
       if (mode === 'move') {
-        el.style.transform = `translate(${dx}px,${dy}px)`;
+        el.style.transform = `translate(${dx / z}px,${dy / z}px)`;
         m.x = L.clamp(Math.round((box.left + dx - g.left) / stepX), 0, GRID.cols - m.w);
         m.y = Math.max(0, Math.round((box.top + dy - g.top) / stepY));
       } else {
-        m.w = L.clamp(Math.round((box.width + dx + GRID.gap) / stepX), d.minW, GRID.cols - m.x);
-        m.h = L.clamp(Math.round((box.height + dy + GRID.gap) / stepY), d.minH, 40);
+        m.w = L.clamp(Math.round((box.width + dx + GRID.gap * z) / stepX), d.minW, GRID.cols - m.x);
+        m.h = L.clamp(Math.round((box.height + dy + GRID.gap * z) / stepY), d.minH, 40);
       }
       L.settle(next, m);
       preview = next; showGhost(m);
@@ -666,8 +718,8 @@ MOUNT.overview = (root) => {
       const pw = sum('power_watts'); gauges.pwr.set(pw, pw && pw > 600 ? niceMax(pw * 1.2) : 600);
       gauges.fan.set(maxOf('max_fan_rpm')); gauges.bat.set(st.battery_pct);
       const bad = d.nodes.filter((n) => n.health !== 'healthy').sort((a, b) => (RANK[a.health] ?? 4) - (RANK[b.health] ?? 4));
-      attention.replaceChildren(...(bad.length ? bad.map((n) => h('button', { class: 'item', type: 'button', onclick: () => openNode(n.id) },
-        pill(n.health), h('div', { class: 'grow' }, h('div', { class: 't1', text: `${n.n}. ${n.id}` }), h('div', { class: 't2', text: n.summary })),
+      attention.replaceChildren(...(bad.length ? bad.map((n) => h('button', { class: 'item', type: 'button', 'data-node': n.id, onclick: () => openNode(n.id) },
+        pill(n.health), h('div', { class: 'grow' }, h('div', { class: 't1', text: `${n.n}. ${n.id}` }), h('div', { class: 't2', text: disp(n.summary) })),
         h('span', { class: 'when', text: `${n.age_s}s` })))
         : [empty(total ? 'Everything reports healthy' : 'Waiting for the first poll', total ? 'No node needs attention.' : 'Readings appear within a few seconds.', 'check')]));
       incidents.replaceChildren(...(d.incidents.length ? d.incidents.slice(0, 6).map(incidentItem) : [empty('No incidents recorded', 'Quiet is good.', 'check')]));
@@ -729,6 +781,81 @@ MOUNT.approvals = (root) => {
   return { update: () => {}, destroy: () => clearInterval(st.timer) };
 };
 
+/* Settings */
+const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+MOUNT.settings = (root) => {
+  const sections = [
+    ['Appearance', 'How the dashboard looks.', [
+      ['theme', 'Colour theme', 'select', [['system', 'Match my device'], ['dark', 'Dark'], ['light', 'Light']], 'Follows your operating system unless you choose one.'],
+      ['density', 'Spacing', 'select', [['comfortable', 'Comfortable'], ['compact', 'Compact']], 'Compact fits more on screen.'],
+      ['textSize', 'Text and interface size', 'select', [[90, '90%'], [100, '100% (default)'], [115, '115%'], [130, '130%'], [150, '150%'], [175, '175%']], 'Scales everything, like browser zoom, but remembered for this dashboard.'],
+    ]],
+    ['Accessibility', 'Make the dashboard easier to see and use.', [
+      ['contrast', 'Contrast', 'select', [['normal', 'Standard'], ['high', 'High contrast']], 'Stronger text, borders and focus outlines. Also turns on automatically if your device asks for more contrast.'],
+      ['colourSafe', 'Colour-blind safe status', 'switch', null, 'Uses a blue, orange and red-orange palette and gives each status its own shape as well as a colour and a word.'],
+      ['focusRing', 'Keyboard focus outline', 'select', [['normal', 'Standard'], ['strong', 'Thick and high visibility']], 'The outline that shows where the keyboard is.'],
+      ['motion', 'Motion', 'select', [['system', 'Follow my device'], ['reduce', 'Always reduce motion']], 'Stops animation and smooth movement.'],
+      ['announce', 'Screen reader announcements', 'switch', null, 'Reads out page changes and when a node changes health, without moving focus.'],
+      ['shortcuts', 'Single-key shortcuts', 'switch', null, 'Keys 1 to 8, r and /. Turn off if they clash with speech or switch software. Press ? at any time to see them.'],
+    ]],
+    ['Units and time', 'How numbers and times are shown.', [
+      ['temp', 'Temperature', 'select', [['c', 'Celsius (°C)'], ['f', 'Fahrenheit (°F)']], 'Applies to dials, graphs and readings.'],
+      ['sizeUnit', 'Memory and disk sizes', 'select', [['binary', 'KiB, MiB, GiB (1024)'], ['decimal', 'kB, MB, GB (1000)']], 'Binary is what operating systems usually show for memory. Decimal is what disk makers quote.'],
+      ['powerUnit', 'Power', 'select', [['w', 'Watts (W)'], ['kw', 'Kilowatts (kW)'], ['btu', 'BTU per hour']], 'BTU per hour is how cooling and rack heat are quoted.'],
+      ['durationStyle', 'Uptime and durations', 'select', [['short', 'Short (3d 4h)'], ['long', 'Long (3 days 4 hours)'], ['hours', 'Hours only']], ''],
+      ['numberFormat', 'Number format', 'select', [['auto', 'Match my device'], ['dot', '1,234.5'], ['comma', '1.234,5'], ['space', '1 234,5']], 'Thousands and decimal separators.'],
+      ['time', 'Clock', 'select', [['local24', '24-hour, my time zone'], ['local12', '12-hour, my time zone'], ['utc', '24-hour, UTC']], ''],
+    ]],
+    ['Behaviour', 'What the dashboard does.', [
+      ['refresh', 'Refresh interval', 'select', [[2, 'Every 2 seconds'], [5, 'Every 5 seconds'], [15, 'Every 15 seconds'], [60, 'Every minute'], [0, 'Paused']], 'How often the page asks for new readings.'],
+      ['landing', 'Start on', 'select', CS.SCHEMA.landing.choices.map((id) => [id, PAGES[id].label]), 'The page that opens first.'],
+      ['maskAddresses', 'Hide the end of IP addresses', 'switch', null, 'Hides the end of IPv4 addresses and the rest of IPv6 and MAC-style addresses everywhere, for screen sharing. Device names are not hidden.'],
+    ]],
+  ];
+  const controls = new Map();
+  const card = (title, sub, rows) => h('section', { class: 'card', 'aria-labelledby': `set-${slug(title)}` },
+    h('div', { class: 'card-h' }, h('div', {}, h('h2', { id: `set-${slug(title)}`, text: title }), h('p', { class: 'sub', text: sub }))),
+    h('div', { class: 'setrows' }, rows.map(([key, label, kind, opts, help]) => {
+      const id = `pref-${key}`, hid = `${id}-h`;
+      let ctl;
+      if (kind === 'select') {
+        ctl = h('select', { id, 'aria-describedby': help ? hid : null, onchange: (e) => {
+          const raw = e.target.value, num = Number(raw);
+          setPref(key, Number.isNaN(num) || raw === '' ? raw : num);
+        } }, opts.map(([v, l]) => h('option', { value: String(v), text: l })));
+        controls.set(key, (v) => { ctl.value = String(v); });
+        return h('div', { class: 'setrow' }, h('div', { class: 'setlbl' }, h('label', { for: id, text: label }), help ? h('div', { id: hid, class: 'hint', text: help }) : null), ctl);
+      }
+      ctl = h('input', { type: 'checkbox', id, role: 'switch', 'aria-describedby': help ? hid : null, onchange: (e) => setPref(key, e.target.checked) });
+      controls.set(key, (v) => { ctl.checked = !!v; });
+      return h('div', { class: 'setrow' }, h('div', { class: 'setlbl' }, h('label', { for: id, text: label }), help ? h('div', { id: hid, class: 'hint', text: help }) : null),
+        h('span', { class: 'switch' }, ctl, h('span', { class: 'track', 'aria-hidden': 'true' })));
+    })));
+  const io = h('textarea', { id: 'set-io', rows: 8, spellcheck: 'false', 'aria-label': 'Settings as text', maxlength: 4000 });
+  const msg = h('div', { class: 'hint', role: 'status' });
+  const sync = () => { for (const [k, f] of controls) f(S.prefs[k]); io.value = CS.serialise(S.prefs); };
+  const tools = h('section', { class: 'card', 'aria-labelledby': 'set-tools' },
+    h('div', { class: 'card-h' }, h('div', {}, h('h2', { id: 'set-tools', text: 'Back up, restore or reset' }),
+      h('p', { class: 'sub', text: 'Settings never leave this browser. Copy the text below to move them to another one.' }))),
+    h('div', { class: 'form' }, h('div', { class: 'field' }, io),
+      h('div', { class: 'btnrow' },
+        h('button', { class: 'btn', type: 'button', text: 'Copy', onclick: async () => { try { await navigator.clipboard.writeText(io.value); msg.textContent = 'Copied.'; } catch (_) { io.select(); msg.textContent = 'Select the text and copy it.'; } } }),
+        h('button', { class: 'btn primary', type: 'button', text: 'Apply pasted settings', onclick: () => {
+          const r = CS.parse(io.value);
+          if (!r.ok) { msg.textContent = 'That is not valid settings text. Nothing changed.'; return; }
+          S.prefs = r.settings; CS.save(localStorage, S.prefs); applyPrefs(); sync(); refresh(); msg.textContent = 'Applied.';
+          charts.forEach((o, el) => drawChart(el, o)); if (S.data && current) current.update(S.data);
+        } }),
+        h('button', { class: 'btn', type: 'button', text: 'Reset everything to defaults', onclick: () => {
+          S.prefs = CS.defaults(); CS.save(localStorage, S.prefs); applyPrefs(); sync(); refresh(); msg.textContent = 'Back to the defaults.';
+          charts.forEach((o, el) => drawChart(el, o));
+        } })),
+      msg));
+  root.append(...sections.map((s) => card(...s)), tools);
+  sync();
+  return { update: () => {} };
+};
+
 MOUNT.setup = (root) => {
   const st = { data: null, picks: new Map(), mask: false, built: null, timer: 0, gone: false };
   const netInput = h('input', { type: 'text', class: 'input', placeholder: 'Detecting…', 'aria-label': 'Network to scan', spellcheck: 'false', autocomplete: 'off', maxlength: '64' });
@@ -736,20 +863,20 @@ MOUNT.setup = (root) => {
   const stopBtn = h('button', { class: 'btn', type: 'button', hidden: true, onclick: () => api('/api/setup/cancel', {}).then(paint) }, 'Stop');
   const bar = h('div', { class: 'prog', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('i'));
   const phase = h('div', { class: 'sub' });
-  const maskBox = h('input', { type: 'checkbox', onchange: (e) => { st.mask = e.target.checked; paintDevices(); } });
+  const maskBox = h('input', { type: 'checkbox', checked: S.prefs.maskAddresses, onchange: (e) => { setPref('maskAddresses', e.target.checked, false); paintDevices(); } });
   const configured = h('div', { class: 'list' });
   const found = h('div', { class: 'devs' });
   const buildBtn = h('button', { class: 'btn primary', type: 'button', disabled: true, onclick: () => build() }, 'Build my config');
   const out = h('div');
   const stepper = h('ol', { class: 'steps' }, ['Scan', 'Choose', 'Connect', 'Save'].map((x, i) => h('li', { 'data-s': i + 1 }, h('b', { text: String(i + 1) }), x)));
   const setStep = (n) => stepper.querySelectorAll('li').forEach((li) => li.classList.toggle('on', +li.dataset.s <= n));
-  const addr = (ip) => (st.mask ? ip.split('.').map((x, i) => (i < 2 ? 'x' : x)).join('.') : ip);
+  const addr = (ip) => ip;   // the global text filter hides address endings when the Settings option is on
 
   root.append(
     h('div', { class: 'card' }, stepper),
     h('div', { class: 'card', style: { marginTop: '18px' } },
       h('div', { class: 'card-h' }, h('h2', { text: '1. Find your devices' }),
-        h('label', { class: 'chk' }, maskBox, 'Hide the first two address parts (for screenshots)')),
+        h('label', { class: 'chk' }, maskBox, 'Hide the end of addresses (same as the Settings option)')),
       h('p', { class: 'muted', text: 'The scan checks a short list of ports and reads each device’s public front page. It never logs in and never changes anything. Only private network ranges are allowed.' }),
       h('div', { class: 'row-f' }, netInput, scanBtn, stopBtn), bar, phase),
     h('div', { class: 'card', style: { marginTop: '18px' } },
@@ -858,10 +985,10 @@ MOUNT.nodes = (root) => {
     if (S.filter.sort === 'health') list = [...list].sort((a, b) => (RANK[a.health] ?? 4) - (RANK[b.health] ?? 4) || a.n - b.n);
     if (S.filter.sort === 'name') list = [...list].sort((a, b) => a.id.localeCompare(b.id));
     if (!list.length) { grid.replaceChildren(h('div', { class: 'card', style: { gridColumn: '1/-1' } }, empty('No nodes match', 'Clear the search or choose another filter.', 'search'))); return; }
-    grid.replaceChildren(...list.map((n) => h('button', { class: `node ${cls(n.health)}`, type: 'button', onclick: () => openNode(n.id),
-      'aria-label': `${n.id}, ${n.health}` },
+    grid.replaceChildren(...list.map((n) => h('button', { class: `node ${cls(n.health)}`, type: 'button', 'data-node': n.id, onclick: () => openNode(n.id),
+      'aria-label': `${n.id}, ${n.health}. ${n.summary}. ${n.source}, updated ${n.age_s} seconds ago` },
       h('div', { class: 'top' }, h('div', { class: 'name' }, h('span', { class: 'idx', text: n.n }), n.id), pill(n.health)),
-      h('div', { class: 'sum', text: n.summary }),
+      h('div', { class: 'sum', text: disp(n.summary) }),
       sparkline(n.spark, HEALTH_COLOR[label(n)] || 'var(--accent)'),
       h('div', { class: 'foot' }, h('span', { class: 'tag', text: n.source }), h('span', { text: `${n.age_s}s ago` })))));
   }
@@ -1015,7 +1142,38 @@ MOUNT.console = (root) => {
 };
 
 /* ---------- node drawer ---------- */
+const FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+let drawerOpener = null, helpOpener = null;
+function trapFocus(e) {
+  const box = !$('#help').hidden ? $('#help') : S.sel ? $('#drawer') : null;
+  if (!box) return;
+  const items = [...box.querySelectorAll(FOCUSABLE)].filter((x) => x.offsetParent !== null);
+  if (!items.length) { e.preventDefault(); box.focus(); return; }
+  const first = items[0], last = items[items.length - 1];
+  if (!box.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+  else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+}
+const SHORTCUTS = [['1 – 8', 'Go to a page'], ['r', 'Poll now'], ['/', 'Search nodes (Nodes page)'], ['Esc', 'Close the open panel'], ['?', 'Show or hide this list']];
+function toggleHelp(force) {
+  const box = $('#help'), open = force === undefined ? box.hidden : force;
+  if (open === !box.hidden) return;
+  if (open) {
+    helpOpener = document.activeElement;
+    box.replaceChildren(h('div', { class: 'modal-card' },
+      h('h2', { id: 'help-title', text: 'Keyboard shortcuts' }),
+      h('dl', { class: 'keys' }, SHORTCUTS.flatMap(([k, d]) => [h('dt', {}, h('kbd', { text: k })), h('dd', { text: d })])),
+      h('p', { class: 'sub', text: S.prefs.shortcuts ? 'Single-key shortcuts are on. Turn them off in Settings if they clash with assistive software.' : 'Single-key shortcuts are off. Only ? and Esc work. Turn them on in Settings.' }),
+      h('button', { class: 'btn primary', type: 'button', text: 'Close', onclick: () => toggleHelp(false) })));
+    box.hidden = false;
+    box.querySelector('button').focus();
+  } else {
+    box.hidden = true;
+    if (helpOpener && helpOpener.focus) helpOpener.focus();
+  }
+}
 function openNode(id) {
+  drawerOpener = id;                  // remember which node, not the button: lists are rebuilt on every poll
   S.sel = id; S.hist = null; S.histAt = 0; S.inspect = null;
   $('#scrim').hidden = false;
   const dr = $('#drawer'); dr.setAttribute('aria-hidden', 'false'); dr.classList.add('open');
@@ -1025,6 +1183,9 @@ function openNode(id) {
 function closeNode() {
   S.sel = null; $('#scrim').hidden = true;
   const dr = $('#drawer'); dr.classList.remove('open'); dr.setAttribute('aria-hidden', 'true');
+  const back = drawerOpener && document.querySelector(`[data-node="${CSS.escape(drawerOpener)}"]`);
+  (back || $('#view')).focus({ preventScroll: true });
+  drawerOpener = null;
 }
 let drawerBuilt = null;
 async function updateDrawer(force) {
@@ -1038,11 +1199,11 @@ async function updateDrawer(force) {
     const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Graph range' }, [[5, '5m'], [15, '15m'], [60, '1h'], [360, '6h'], [1440, '24h']].map(([m, l]) =>
       h('button', { type: 'button', text: l, 'data-r': m, 'aria-pressed': String(S.histRange === m),
         onclick: () => { S.histRange = m; S.histAt = 0; seg.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(+b.dataset.r === m))); loadHist(); } })));
-    const refs = { head: h('div'), facts: h('div', { class: 'facts' }), faults: h('div'), gauges: g, charts: h('div', { class: 'grid g-2' }), inspect: h('div') };
+    const refs = { head: h('div'), facts: h('div', { class: 'facts' }), sys: h('div', { class: 'card' }), faults: h('div'), gauges: g, charts: h('div', { class: 'grid g-2' }), inspect: h('div') };
     drawerRefs = refs;
     dr.replaceChildren(
       h('div', { class: 'drawer-h' }, refs.head, h('button', { class: 'btn ghost icon-only', type: 'button', 'aria-label': 'Close', onclick: closeNode }, icon('x', 20))),
-      h('div', { class: 'drawer-b' }, refs.facts, refs.faults,
+      h('div', { class: 'drawer-b' }, refs.facts, refs.faults, refs.sys,
         h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Live readings' })), gaugeBox),
         h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'History' }), seg), refs.charts),
         h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Inspection' }),
@@ -1054,6 +1215,9 @@ async function updateDrawer(force) {
   r.head.replaceChildren(h('h2', {}, node.id, pill(node.health)), h('p', { class: 'sub', style: { color: 'var(--muted)', marginTop: '4px' }, text: `${node.source} · node ${node.n} · seen ${node.age_s}s ago` }));
   r.facts.replaceChildren(...[['Maintenance', node.maintenance], ['Pending updates', node.updates === null ? '—' : String(node.updates)], ['Source', node.source]]
     .map(([k, v]) => h('div', { class: 'fact' }, h('span', { text: k }), h('b', { text: v }))));
+  r.sys.hidden = !(node.facts && node.facts.length);
+  r.sys.replaceChildren(...(r.sys.hidden ? [] : [h('div', { class: 'card-h' }, h('div', {}, h('h2', { text: 'System details' }), h('p', { class: 'sub', text: 'From the operating system plugin. Shown in the units chosen in Settings.' }))),
+    h('dl', { class: 'sysfacts' }, node.facts.flatMap((f) => [h('dt', { text: f.label }), h('dd', { text: CS.fact(f, S.prefs) })]))]));
   r.faults.replaceChildren(...(node.faults.length ? node.faults.map((x) => h('div', { class: 'fault' }, icon('alert', 17), x))
     : node.health === 'healthy' ? [] : [h('div', { class: 'callout' }, icon('info', 16), node.summary)]));
   for (const [key, gg] of Object.entries(r.gauges)) gg.set(node.metrics[key] ?? null, key === 'power_watts' && node.metrics[key] > 600 ? niceMax(node.metrics[key] * 1.25) : undefined);
@@ -1094,10 +1258,14 @@ function paintHist() {
 /* ---------- boot ---------- */
 document.addEventListener('keydown', (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+  if (e.key === 'Escape' && !$('#help').hidden) { toggleHelp(false); return; }
   if (e.key === 'Escape' && S.sel) closeNode();
+  if (e.key === 'Tab') trapFocus(e);
   if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
   const pages = Object.keys(PAGES);
-  if (/^[1-7]$/.test(e.key)) go(pages[+e.key - 1]);
+  if (e.key === '?') { e.preventDefault(); toggleHelp(); return; }
+  if (!$('#help').hidden || !S.prefs.shortcuts) return;
+  if (/^[1-8]$/.test(e.key)) go(pages[+e.key - 1]);
   if (e.key === 'r') pollNow();
   if (e.key === '/' && S.page === 'nodes') { e.preventDefault(); $('#view input[type=search]').focus(); }
 });
@@ -1106,17 +1274,19 @@ $('#scrim').addEventListener('click', closeNode);
 $('#poll').addEventListener('click', pollNow);
 $('#poll-ic').append(icon('refresh', 17));
 $('#theme').addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
-$('#refresh').addEventListener('change', (e) => { S.refresh = +e.target.value; refresh(); });
+$('#refresh').addEventListener('change', (e) => { setPref('refresh', +e.target.value, false); });
 window.addEventListener('hashchange', () => go(location.hash.replace('#/', '')));
 setInterval(updateLive, 1000);
+for (const q of ['(prefers-color-scheme: light)', '(prefers-contrast: more)', '(prefers-reduced-motion: reduce)']) {
+  const m = window.matchMedia && window.matchMedia(q);
+  if (m && m.addEventListener) m.addEventListener('change', () => { applyPrefs(); charts.forEach((o, el) => drawChart(el, o)); });
+}
 
 (async () => {
-  let saved = null;
-  try { saved = localStorage.getItem('clawops-theme'); } catch (_) { /* ignore */ }
-  setTheme(saved || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'));
+  applyPrefs();
   buildNav();
   try { S.system = await api('/api/system'); } catch (_) { /* refresh surfaces the banner */ }
-  go(location.hash.replace('#/', '') || 'overview');
+  go(location.hash.replace('#/', '') || S.prefs.landing);
   refresh();
 })();
 })();

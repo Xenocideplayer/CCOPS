@@ -64,7 +64,7 @@ def test_index_serves_token_and_security_headers(demo_env):
 
 def test_static_files_whitelisted(demo_env):
     client, *_ = demo_env
-    for name in ("app.js", "layout.js", "app.css", "favicon.svg"):
+    for name in ("app.js", "layout.js", "settings.js", "app.css", "favicon.svg"):
         assert client.get(f"/static/{name}").status_code == 200
     assert client.get("/static/index.html").status_code == 404
     assert client.get("/static/..%2fgui%2f__init__.py").status_code == 404
@@ -74,7 +74,7 @@ def test_static_files_whitelisted(demo_env):
 
 def test_no_external_resources_or_inline_markup_sinks():
     """The page must stay offline-capable and must never render server text as markup."""
-    for name in ("index.html", "app.js", "layout.js", "app.css"):
+    for name in ("index.html", "app.js", "layout.js", "settings.js", "app.css"):
         text = (STATIC / name).read_text(encoding="utf-8")
         urls = re.findall(r"""(?:src|href|url\()\s*=?\s*["']?(https?:)?//""", text)
         assert not urls, f"{name} loads an external resource"

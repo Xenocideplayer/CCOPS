@@ -24,6 +24,19 @@ def demo_id(n: int) -> str:
     return f"node-{n:02}" + {1: "-R730", 4: "-R710"}.get(n, "")
 
 
+DEMO_FACTS = [
+    {"key": "os", "label": "Operating system", "kind": "text", "value": "Sample Linux 12"},
+    {"key": "uptime", "label": "Uptime", "kind": "duration", "value": 93784},
+    {"key": "mem_total", "label": "Memory installed", "kind": "bytes", "value": 34359738368},
+    {"key": "mem_used", "label": "Memory in use", "kind": "bytes", "value": 12884901888},
+    {"key": "mem_pct", "label": "Memory in use", "kind": "percent", "value": 37.5},
+    {"key": "disk_total", "label": "Main disk size", "kind": "bytes", "value": 2000398934016},
+    {"key": "temp", "label": "Hottest sensor", "kind": "temp", "value": 41},
+    {"key": "cpus", "label": "CPU cores", "kind": "count", "value": 12},
+    {"key": "reboot", "label": "Restart needed", "kind": "flag", "value": False},
+]
+
+
 def sample_rows(backup: bool, battery: bool, disk: bool, missing: bool) -> list[dict]:
     rows = []
 
@@ -45,8 +58,10 @@ def sample_rows(backup: bool, battery: bool, disk: bool, missing: bool) -> list[
         if missing and n in (4, 7):
             metrics = {}
         status = "critical" if n == 7 and not missing else "degraded" if n == 1 and disk else "healthy"
-        add(demo_id(n), source, status, "Sample workload",
-            {"metrics": metrics, "pending_updates": 0 if n in (4, 7) else n})
+        payload = {"metrics": metrics, "pending_updates": 0 if n in (4, 7) else n}
+        if n == 6:
+            payload["facts"] = DEMO_FACTS
+        add(demo_id(n), source, status, "Sample workload", payload)
     add("uplink", "unifi", "degraded" if backup else "healthy", "Sample WAN",
         {"metrics": {} if missing else {
             "wan_state": "backup_failover" if backup else "primary_healthy",
