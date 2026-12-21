@@ -123,10 +123,10 @@ def test_duplicate_requests_share_one_pending_item(env):
 
 def test_stored_command_is_redacted_but_the_fingerprint_uses_the_original(env):
     _, _, q = env
-    a = q.request("curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123' http://x", "s", "n", "dangerous", "fail_closed")
-    assert "abcdefghijklmnopqrstuvwxyz0123" not in a["command"]
-    q.decide(a["id"], True, "cli")
-    assert q.consume("curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123' http://x", "s", "n")
+    # A command with a secret in it is refused outright now: the approver could not see all of what they approve.
+    with pytest.raises(ApprovalError):
+        q.request("curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123' http://x", "s", "n", "dangerous", "fail_closed")
+    assert not q.pending()
 
 
 def test_decision_log_is_single_and_complete(env):
@@ -185,9 +185,9 @@ def test_gui_locks_out_key_guessing(client):
     codes = [c.post(f"/api/approvals/{a['id']}/decision", json=body(a, key=f"bad{i}"), headers=H).status_code
              for i in range(7)]
     assert codes[:5] == [403] * 5 and codes[5:] == [429, 429]
-    # even the right key is refused while locked out
-    assert c.post(f"/api/approvals/{a['id']}/decision", json=body(a), headers=H).status_code == 429
-    assert q.get(a["id"])["state"] == "pending"
+    # more wrong keys are refused, but the right key is never turned away (junk must not lock the operator out)
+    assert c.post(f"/api/approvals/{a['id']}/decision", json=body(a, key="bad9"), headers=H).status_code == 429
+    assert c.post(f"/api/approvals/{a['id']}/decision", json=body(a), headers=H).status_code == 200
 
 
 def test_gui_refuses_bad_ids_origins_and_extra_fields(client):
@@ -214,9 +214,11 @@ def test_gui_approvals_can_be_turned_off(env):
 
 def test_gui_output_is_scrubbed(client):
     c, q = client
-    q.request("echo \x1b[31mhi 'Bearer abcdefghijklmnopqrstuvwxyz0123'", "s\x07", "n", "dangerous", "fail_closed")
+    with pytest.raises(ApprovalError):                       # hidden characters or secrets: never queued
+        q.request("echo \x1b[31mhi 'Bearer abcdefghijklmnopqrstuvwxyz0123'", "s\x07", "n", "dangerous", "fail_closed")
+    q.request("echo hi", "s\x07", "n", "dangerous", "fail_closed")     # a scope with a control character is still cleaned for display
     text = str(c.get("/api/approvals", headers=H).json())
-    assert "\x1b" not in text and "\x07" not in text and "abcdefghijklmnopqrstuvwxyz0123" not in text
+    assert "\x1b" not in text and "\x07" not in text
 
 
 def test_demo_gui_has_pending_approvals_and_key_prefilled():

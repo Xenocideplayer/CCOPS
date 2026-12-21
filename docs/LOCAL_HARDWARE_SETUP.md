@@ -4,6 +4,8 @@ Run **OpenClaw + NVIDIA OpenShell** right on your workstation while connecting *
 
 > **Privacy Rule:** `config/clawops.local.yaml`, `openshell/policy.local*.yaml`, and `~/.config/clawops/secrets.env` are all outside git or gitignored. Never commit real LAN IPs, Service Tags, MACs, or tokens.
 
+> **Status:** these steps have not yet been run end to end against a real R730, iDRAC 8 or UniFi controller; the adapters are tested against synthetic fixtures only. Record real results with [HARDWARE_TESTING.md](HARDWARE_TESTING.md).
+
 ---
 
 ## Step 1 — Install OpenClaw Locally (Provisions Node 24+)
@@ -43,6 +45,8 @@ EOF
 chmod 600 ~/.config/clawops/secrets.env
 ```
 
+These are the built-in default variable names, which one target of each kind can use. For a second Proxmox host or BMC with its own login, use per-target names that start with `CLAWOPS_` (for example `CLAWOPS_R730_2_BMC_PASS`); other names are refused (see "Secret variable names" in [SETUP_AND_USAGE.md](SETUP_AND_USAGE.md)).
+
 ---
 
 ## Step 3 — Create Gitignored `config/clawops.local.yaml` & Render OpenShell Policies
@@ -51,7 +55,7 @@ chmod 600 ~/.config/clawops/secrets.env
    ```bash
    cp config/clawops.example.yaml config/clawops.local.yaml
    ```
-   Set `mode: live`, add your `proxmox_targets`, `idrac_targets` (`transport: redfish`), `unifi`, and any staging `remote_nodes` running `clawops-node`.
+   `mode` is always `live`. Add your `proxmox_targets`, `idrac_targets` (`transport: redfish`), `unifi`, and any staging `remote_nodes` running `clawops-node`.
 2. Render and offline-lint your gitignored local OpenShell policies:
    ```bash
    uv run python scripts/render-local-policy.py --config config/clawops.local.yaml
@@ -80,7 +84,7 @@ for s in rep.snapshots:
 
 ## Step 5 — Run Your First Safe Scoped Install + Rollback on a Staging Target
 
-On a **dedicated staging LXC/VM** (or local test container), run `clawops-node` bound strictly to its Headscale `100.64.x.x` or private LAN IP (`allowlisted_packages` enforces what OpenClaw is allowed to install):
+On a **dedicated staging LXC/VM** (or local test container), run `clawops-node` bound strictly to its Headscale `100.64.x.x` or private LAN IP (`CLAWOPS_NODE_PACKAGES` is the allowlist of what may be installed):
 ```bash
 CLAWOPS_NODE_NAME=r730-staging-lxc \
 CLAWOPS_NODE_BIND=<tailnet-or-lan-ip> \

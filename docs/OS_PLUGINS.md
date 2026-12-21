@@ -15,17 +15,17 @@ Turn this on and the machine ClawOps runs on appears as a node (source `os_info`
 | Linux | `linux` | `/proc`, `/sys`, `/etc/os-release`, the reboot-required flag, `systemctl --failed` |
 | Windows | `windows` | Win32 calls through `ctypes`: memory, uptime, battery and power source; the registry for restart pending |
 | macOS | `macos` | `sysctl`, `vm_stat`, `pmset` |
-| FreeBSD, OpenBSD, NetBSD, DragonFly | `bsd` | `sysctl`, `uname` |
+| FreeBSD, OpenBSD, NetBSD, DragonFly | `bsd` | `sysctl`, and Python's `platform` module for the OS name and release |
 | Anything else | `portable` | What Python itself can say: OS name, load, disk, CPU count |
 
-The right one is chosen from the OS. Health: `degraded` when a restart is needed, a service has failed, memory is over `mem_warn_pct` or the disk is over `disk_warn_pct`; `critical` over `disk_crit_pct`; `unknown` if the plugin returns nothing.
+The right one is chosen from the OS. Health: `degraded` when a restart is needed, a service has failed, memory is at or over `mem_warn_pct` (default 92) or the disk is at or over `disk_warn_pct` (default 85); `critical` at or over `disk_crit_pct` (default 95); `unknown` if the plugin returns nothing. While `workstation` is also enabled, these alarms are switched off (see below).
 
 ## Limits, on purpose
 
-- **It reports on the machine ClawOps runs on only.** There is no remote agent for Windows or macOS. For another Linux server use `clawops-node`; for any other device use `generic_targets` or a BMC.
+- **It reports on the machine ClawOps runs on only.** To watch another Windows, macOS or BSD machine, run `clawops-probe` there (see [PROBE.md](PROBE.md)), which uses these same plugins. For another Linux server use `clawops-node`; for any other device use `generic_targets` or a BMC.
 - **Read-only, no privileges, standard library only.** Fixed argument lists, no shell, short timeouts, nothing raises, and every string is cleaned and length-limited. The dashboard re-checks stored facts before showing them.
 - **Plugins are built in.** ClawOps does not load code from a folder or the network, because that would let a file on disk run as the monitoring user. To add an OS or a fact, add a module under `clawops/osinfo/` with a `Plugin` subclass and open a PR.
-- On Linux, `workstation` already checks CPU, disk, SMART and the journal in more depth. `os_info` adds the typed facts and works the same way on other systems. If both are enabled, `os_info` only supplies facts and never raises a second alarm, so one problem is reported once. `os_info.name` must differ from every other target name.
+- On Linux, `workstation` already checks CPU, disk, SMART and the journal in more depth. `os_info` adds the typed facts and works the same way on other systems. If both are enabled, `os_info` only supplies facts and never raises a second alarm, so one problem is reported once. `workstation` is enabled by default and reads Linux tools only, so **on Windows, macOS or BSD set `workstation.enabled: false`**, or `os_info` will show facts but never warn (`clawops doctor` points this out). `os_info.name` must differ from every other target name, including `remote_nodes`; the config refuses a duplicate.
 
 ## Tested how
 

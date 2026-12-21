@@ -35,6 +35,25 @@ def plain(value: object, limit: int = MAX_TEXT) -> str:
     return "".join(c if c.isprintable() else " " for c in str(value)).strip()[:limit]
 
 
+def check_fact(f: object) -> dict | None:
+    """One fact from an untrusted source: known kind, sane value, cleaned and bounded text. None if unusable."""
+    if not isinstance(f, dict) or f.get("kind") not in FACT_KINDS or not isinstance(f.get("key"), str) or not plain(f["key"], 40):
+        return None
+    kind, value = f["kind"], f.get("value")
+    if kind == "text":
+        value = plain(value) if isinstance(value, str) else ""
+        if not value:
+            return None
+    elif kind == "flag":
+        if not isinstance(value, bool):
+            return None
+    else:
+        floor, ceiling = (-100, 300) if kind == "temp" else (0, 1e18)
+        if type(value) not in (int, float) or value != value or not (floor <= value <= ceiling):
+            return None
+    return {"key": plain(f["key"], 40), "label": plain(f.get("label", ""), 40), "kind": kind, "value": value}
+
+
 @dataclass
 class Reading:
     facts: list[dict] = field(default_factory=list)
@@ -94,7 +113,10 @@ class Host:
 
     def _find(self, name: str) -> str | None:
         if os.name == "nt":
-            return shutil.which(name)
+            # Never PATH and never the current folder: only the system's own programs.
+            root = os.environ.get("SystemRoot") or r"C:\Windows"
+            candidate = os.path.join(root, "System32", name + ".exe")
+            return candidate if os.path.isfile(candidate) else None
         for folder in self.SYSTEM_DIRS:
             candidate = os.path.join(folder, name)
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):

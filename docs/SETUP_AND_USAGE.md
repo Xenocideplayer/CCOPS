@@ -107,18 +107,21 @@ Generate a token with `python -c "import secrets; print(secrets.token_hex(24))"`
 
 | Block | Key fields | Notes |
 | --- | --- | --- |
-| `proxmox_targets[]` | `name`, `url`, `node`, `verify_tls`, `check_zfs`, `check_updates`, `canary_service_url`, `allowed_os_templates`, `clone_vmid_min`, `clone_vmid_max` | Token from `PROXMOX_TOKEN_ID` and `PROXMOX_TOKEN_SECRET`. `clone_vmid_min` must be at least 200 and `clone_vmid_max` below 9000. |
-| `idrac_targets[]` | `name`, `transport` (`redfish` or `ipmi`), `vendor`, `url` (Redfish), `ipmitool_host` (IPMI), `username_env`, `password_env`, `temp_warn_c`, `temp_crit_c` | Redfish for iDRAC 7/8/9, iLO, Supermicro, OpenBMC. IPMI for iDRAC 6 and other legacy BMCs. Defaults: `BMC_USER` and `BMC_PASS`. For several BMCs with different logins, give each target its own `username_env` and `password_env`. |
-| `unifi` | `url`, `api_key_env`, `site`, `wan1_name`, `wan2_name`, `max_latency_ms`, `max_packet_loss_pct` | Drives the Dual-WAN gate. |
-| `headscale` | `url`, `api_key_env`, `key_expiry_warn_days` | Mesh status, read-only. |
-| `remote_nodes[]` | `name`, `url`, `token_env`, `allowlisted_services` | Hosts running `clawops-node`. |
+| top level | `mode`, `poll_interval_seconds`, `discord_webhook_env` | `mode` is always `live`. `poll_interval_seconds` at least 2 (default 15). `discord_webhook_env` names the variable holding the optional alert webhook (default `CLAWOPS_DISCORD_WEBHOOK`). |
+| `proxmox_targets[]` | `name`, `url`, `node`, `token_id_env`, `token_secret_env`, `verify_tls`, `check_zfs`, `check_updates`, `canary_service_url`, `allowed_os_templates`, `clone_vmid_min`, `clone_vmid_max` | Token variables default to `PROXMOX_TOKEN_ID` and `PROXMOX_TOKEN_SECRET`. `clone_vmid_min` must be at least 200 and `clone_vmid_max` below 9000 (defaults 200 and 299). |
+| `idrac_targets[]` | `name`, `transport` (`redfish` or `ipmi`), `vendor`, `url` (Redfish), `ipmitool_host` (IPMI), `username_env`, `password_env`, `verify_tls`, `temp_warn_c`, `temp_crit_c` | Redfish for iDRAC 7/8/9, iLO, Supermicro, OpenBMC. IPMI for iDRAC 6 and other legacy BMCs. Defaults: `BMC_USER` and `BMC_PASS`. For several BMCs with different logins, give each target its own `username_env` and `password_env` (named `CLAWOPS_...`, see [Secret variable names](#secret-variable-names)). |
+| `unifi` | `url`, `api_key_env`, `site`, `verify_tls`, `wan1_name`, `wan2_name`, `max_latency_ms`, `max_packet_loss_pct` | Drives the Dual-WAN gate. |
+| `headscale` | `url`, `api_key_env`, `verify_tls`, `key_expiry_warn_days` | Mesh status, read-only. |
+| `remote_nodes[]` | `name`, `url`, `token_env`, `verify_tls`, `allowlisted_services` | Hosts running `clawops-node` (Linux) or `clawops-probe` (Windows, macOS, BSD; see [PROBE.md](PROBE.md)). Polled every cycle, in parallel, over `GET /v1/health`. `token_env` defaults to `CLAWOPS_NODE_TOKEN`. `url` must be `http://` or `https://` with no `user:password@`. The name must be safe (letters, digits, `.`, `_`, `-`) and not used by another target. |
+| `generic_targets[]` | `name`, `host`, `kind`, `latency_warn_ms`, `probes[]` (1 to 8, each `kind: tcp` with `port` or `kind: http` with `url`, plus `required`, `verify_tls`, `timeout_s`) | Anything else: TCP and HTTP reachability, no credentials. See [DISCOVERY.md](DISCOVERY.md). |
+| `os_info` | `enabled`, `name`, `disk_warn_pct`, `disk_crit_pct`, `mem_warn_pct` | Opt-in extra facts (OS, uptime, memory, disk, battery, restart needed) about the machine ClawOps itself runs on, any OS. See [OS_PLUGINS.md](OS_PLUGINS.md). |
 | `workstation` | `enabled`, `disk_warn_pct`, `disk_crit_pct`, `check_smart` | Local Linux probe. Disable it for hardware-only test runs. |
 | `ups` | `enabled`, `ups_spec`, `lockdown_sandbox` | Opt-in NUT probe. On-battery triggers the lockdown policy. |
 | `storage_probe` | `enabled`, `check_perccli`, `perccli_bin`, `smart_devices` | Opt-in RAID and SMART. |
 | `ollama` | `url`, `tier1_model`, `gatekeeper_model`, `*_num_gpu` | Keep `num_gpu: 0`. |
 | `gating` | `allowlisted_mutable_targets`, `defer_updates_on_backup_wan`, `defer_updates_on_ups_battery`, `auto_rollback_on_verify_failure` | The only targets that may ever be changed. |
 | `self_update` | `repo_url`, `branch`, `install_root`, `keep_releases`, `require_primary_wan` | `repo_url` must be `https://`, `ssh://`, scp-style or a local path. |
-| `storage` | `data_dir`, `retention_days` | SQLite WAL store location. |
+| `storage` | `data_dir`, `retention_days`, `max_jsonl_bytes`, `max_jsonl_backups` | SQLite WAL store location and log rotation. `retention_days` 1 to 3650 (default 14), `max_jsonl_bytes` at least 64 KiB (default 10 MiB), `max_jsonl_backups` 1 to 100 (default 7). |
 | `redaction` | `enabled`, `redact_private_ips`, `redact_tailnet_ips`, `redact_mac_addresses`, `redact_service_tags`, `custom_literals` | Applied before anything is stored or sent to a model. |
 
 ### 5.3 Render the OpenShell policies
@@ -127,7 +130,7 @@ Generate a token with `python -c "import secrets; print(secrets.token_hex(24))"`
 uv run python scripts/render-local-policy.py --config config/clawops.local.yaml
 ```
 
-This writes and lints `openshell/policy.local.yaml` and `openshell/policy.local-wan2-lockdown.yaml` (both gitignored). Hardware gets `GET` only. `POST` mutations are scoped to the `remote_nodes` you listed, and the lockdown policy removes them during WAN2 failover or UPS battery power. Needs the `openshell` CLI for the lint step.
+This writes and lints `openshell/policy.local.yaml` and `openshell/policy.local-wan2-lockdown.yaml` (both gitignored). Hardware gets `GET` only. `POST` mutations are scoped to the `remote_nodes` you listed (a `clawops-probe` host is listed the same way but only ever serves `GET`; it answers the others with 405), and the lockdown policy removes them during WAN2 failover or UPS battery power. Needs the `openshell` CLI for the lint step.
 
 ## 6. Command reference
 
@@ -135,21 +138,22 @@ Global option: `--config PATH` goes **before** the subcommand, for example `uv r
 
 | Command | What it does | Touches hardware? |
 | --- | --- | --- |
-| `collect [--once] [--no-llm] [--interval N]` | Poll all configured targets, store snapshots, create incidents. Prints `polled N targets \| incidents=... \| llm_calls=...`. | Yes, read-only |
+| `collect [--once] [--no-llm] [--interval N]` | Poll all configured targets, store snapshots, create incidents. Prints `polled N targets \| incidents=... \| injections=... \| llm_calls=...`. | Yes, read-only |
 | `status [--json] [--no-poll]` | Show fleet, WAN, incidents and deployments. Polls first unless `--no-poll`. | Yes unless `--no-poll` |
 | `tui [--once] [--refresh S] [--no-llm]` | Live Rich dashboard. Polls the configured targets. | Yes |
-| `gui [--demo] [--no-poll] [--llm] [--no-open] [--no-approvals] [--port N]` | Optional local web dashboard: dials, graphs, node detail, gate tester, setup wizard and approvals. Loopback only. See [GUI.md](GUI.md). | Yes unless `--demo` or `--no-poll` |
-| `setup [--network CIDR] [--yes] [--output FILE]` | Find devices on your network and write a validated config. See [DISCOVERY.md](DISCOVERY.md). | Scans your private range |
+| `gui [--demo] [--no-poll] [--llm] [--no-open] [--no-approvals] [--host H] [--port N]` | Optional local web dashboard: dials, graphs, node detail, gate tester, setup wizard and approvals. Loopback only (default `127.0.0.1:8765`). See [GUI.md](GUI.md). | Yes unless `--demo` or `--no-poll` |
+| `setup [--network CIDR] [--yes] [--output FILE]` | Find devices on your network and write a validated config (default `config/clawops.local.yaml`). See [DISCOVERY.md](DISCOVERY.md). | Scans your private range |
 | `discover [--network CIDR] [--json]` | Same scan, prints what it found and writes nothing. | Scans your private range |
-| `approvals list\|show\|approve\|deny\|consume` | Answer blocked commands from the terminal or Discord. The GUI answers the same queue. | No (records decisions) |
+| `approvals list [--json]\|show ID\|approve ID\|deny ID\|consume` | Answer blocked commands from the terminal; `approve` and `deny` ask you to type the id unless `--yes`. The GUI answers the same queue. `consume --command C --scope S --target T` is for an executor: exit 0 once if that exact command was approved, otherwise exit 3. | No (records decisions) |
 | `chat [--demo] [--json] [--discord-preview] [REQUEST]` | Inspect stored readings and preview node ranges. Never runs maintenance. | No (reads the store) |
-| `gate COMMAND --scope TEXT [--allow-target X] [--wan2] [--ups-battery] [--no-llm] [--request-approval]` | Judge a proposed command. Exit code 2 means not `safe`. With `--request-approval`, a blocked command is also queued for a human. | No |
-| `update-canary --version V [--target T] [--verify-seconds S]` | Dual-WAN-gated canary update with automatic rollback. | Writes to the canary target |
+| `gate COMMAND --scope TEXT [--allow-target X] [--wan2] [--ups-battery] [--no-llm] [--request-approval] [--target T]` | Judge a proposed command. Exit code 2 means not `safe`. With `--request-approval`, a blocked command is also queued for a human, bound to `--target` (default `operator`). | No |
+| `update-canary --version V [--target T] [--verify-seconds S]` | Dual-WAN-gated canary update with automatic rollback. Exit 2 if refused. | Writes to the canary target |
 | `rollback-canary [--target T] [--snapshot-id ID]` | Roll back an allowlisted canary. | Writes to the canary target |
-| `self-update [--repo-url U] [--branch B] [--dry-run]` | Atomic in-place update with policy lint and rollback. | No (changes the install only) |
-| `doctor [--policy PATH] [--offline] [--json]` | Check config, devices, credential variable names (never values), tools and reachability. | Plain TCP connects to your own targets |
+| `self-update [--repo-url U] [--branch B] [--dry-run]` | Atomic in-place update with policy lint and rollback. Exit 1 if it failed or rolled back. | No (changes the install only) |
+| `doctor [--policy PATH] [--offline] [--json]` | Check config, devices, credential variable names (never values), tools and reachability. Exit 1 on any `FAIL`. | Plain TCP connects to your own targets |
 | `sandbox-feed`, `sandbox-query` | Synthetic simulator for the OpenClaw sandbox demo only. Not part of live monitoring. | No |
-| `clawops-node` | The remote node daemon (separate entry point). | Local to that host |
+| `clawops-node` | The remote node daemon for Linux (separate entry point). | Local to that host |
+| `clawops-probe` | Read-only agent for Windows, macOS, BSD and anything else (separate entry point). See [PROBE.md](PROBE.md). | Local to that host |
 
 `status` and `tui` poll real systems and can fire collector webhooks. Use `--no-poll` to read the store only. Keep `status --json` and `gate` output local. Both can include internal names.
 
@@ -177,6 +181,8 @@ A deterministic pre-filter decides first. Plain read-only checks on an allowlist
 Exit code 0 means `safe`; 2 means `dangerous` or `out_of_scope`. The history stores the verdict and stage only, never the command text.
 
 ## 8. The remote node daemon (`clawops-node`)
+
+For Windows, macOS, BSD or other non-Linux machines run `clawops-probe` instead (read-only, same address, token and variables): see [PROBE.md](PROBE.md).
 
 Runs on a VPS, VM or LXC you want to maintain. It has no shell endpoint. Endpoints: `GET /v1/health`, `GET /v1/diagnose?unit=`, `POST /v1/maintenance/restart`, `install` and `upgrade`, all with a Bearer token.
 
@@ -224,14 +230,15 @@ The collector unit is capped at 96 MB of memory and 15% CPU. The update timer ru
 2. Run `uv run python tests/ci_gate.py --fast --fuzz` and `python tests/privacy_scan.py`.
 3. Check the full staged diff for real addresses, serials, MACs or tokens.
 4. Raw captures go in `captures/raw/` only. Commit a sanitized fixture under `tests/fixtures/` or nothing.
-5. Never edit a locked `tests/audit*_repro.py`. A change to `openshell/*`, `gatekeeper.py`, `node_agent.py`, `scrubber.py`, `updater.py` or `adapters/idrac.py` needs review from every code owner listed in `.github/CODEOWNERS`.
+5. Never edit a locked `tests/audit*_repro.py`. A change to `openshell/*`, `gatekeeper.py`, `node_agent.py`, `scrubber.py`, `updater.py` or `adapters/*` needs review from Chino and Xenocideplayer; other files have the owners listed in `.github/CODEOWNERS`.
 
 ## 11. Troubleshooting
 
 | Symptom | Likely cause and fix |
 | --- | --- |
-| Every target `unknown` or unreachable with the default config | The built-in layout polls `127.0.0.1` ports with nothing behind them. Pass `--config` or set `CLAWOPS_CONFIG`. |
+| `No configuration found. Run clawops setup ...` | There is no `--config`, no `CLAWOPS_CONFIG` and no `config/clawops.local.yaml` in the current folder. Run `clawops setup`, or pass `--config`. |
 | `ClawOps config not found` | The path in `--config` or `CLAWOPS_CONFIG` is wrong. |
+| `The config has problems ...` or `not valid YAML near line N` | See [Config mistakes are loud](#config-mistakes-are-loud). |
 | `Refusing to start clawops-node without a strong CLAWOPS_NODE_TOKEN` | Token shorter than 16 characters or unset. |
 | `Refusing to bind clawops-node` | Bind address is not loopback or tailnet. Use `CLAWOPS_NODE_ALLOW_LAN_BIND=1` for a private LAN address. |
 | `ipmitool_host is required for transport='ipmi'` | An IPMI target is missing `ipmitool_host`. |
@@ -239,3 +246,11 @@ The collector unit is capped at 96 MB of memory and 15% CPU. The update timer ru
 | `policy lint` fails or `openshell` missing | Install the OpenShell CLI. The lint step is skipped without it, but live enforcement is then unproven. |
 | Updater tests fail on Windows | Symlink privilege. Run the suite in WSL or Linux. |
 | `privacy scan` fails | A real address or token is in a tracked file. Remove it, or mark a deliberate synthetic value with `# privacy-ok`. |
+
+## Secret variable names
+
+Every variable that holds a credential for a target (`token_env`, `token_id_env`, `token_secret_env`, `username_env`, `password_env`, `api_key_env`) must be named `CLAWOPS_<something>` and made for that one target, for example `CLAWOPS_VPS_1_TOKEN`. The old defaults (`PROXMOX_TOKEN_ID`, `PROXMOX_TOKEN_SECRET`, `BMC_USER`, `BMC_PASS`, `UNIFI_API_KEY`, `HEADSCALE_API_KEY`) still work. Anything else is refused, so a config file (for example one inside a project you cloned) cannot make ClawOps send `ANTHROPIC_API_KEY`, `GITHUB_TOKEN` or the Discord webhook to a machine. `CLAWOPS_DISCORD_WEBHOOK`, `CLAWOPS_CONFIG` and every `CLAWOPS_NODE_*` variable are reserved and refused for any target, with one exception: `CLAWOPS_NODE_TOKEN` is accepted as a `remote_nodes` `token_env` (it is that field's default, for a node you set up by hand; `clawops setup` never writes it). If you already use other names, either rename them or start clawops with `CLAWOPS_ALLOW_ANY_ENV=1` (set in the environment, which a config file cannot do); that allows any plain variable name except the reserved ones. `clawops setup` generates names that include a hash of the device's address, so a new device can never be given the name of an existing target's secret.
+
+## Config mistakes are loud
+
+A config with a repeated key, an unknown top-level section (for example `remote_node:` for `remote_nodes:`), a bad address (including one with `user:password@`), a credential variable that breaks the rules above, or an out-of-range setting (`poll_interval_seconds` below 2, `retention_days` outside 1 to 3650, `max_jsonl_bytes` below 64 KiB, `max_jsonl_backups` outside 1 to 100) is refused with a message that names the field or line. Address and credential-variable errors never repeat the value, so a token pasted into the wrong place is not echoed to the terminal; a few name checks (target names, Proxmox `node`, UniFi `site`, generic `host`, template names) do quote the text they rejected. Unknown keys inside a section are not refused, so check spelling there. `doctor` never creates folders or databases, and on a machine that is not Linux it warns that the workstation check cannot read anything there (use `os_info` for that machine).

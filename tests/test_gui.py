@@ -50,11 +50,11 @@ def live_env(tmp_path):
 
 # ---------------------------------------------------------------- shell and security
 
-def test_index_serves_token_and_security_headers(demo_env):
+def test_index_serves_security_headers_but_not_the_token(demo_env):
     client, *_ = demo_env
     r = client.get("/")
     assert r.status_code == 200
-    assert TOKEN in r.text and "__TOKEN__" not in r.text and "__VERSION__" not in r.text
+    assert TOKEN not in r.text and "__TOKEN__" not in r.text and "__VERSION__" not in r.text   # the page never carries the token
     assert "script-src 'self'" in r.headers["content-security-policy"]
     assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
     assert r.headers["x-frame-options"] == "DENY"

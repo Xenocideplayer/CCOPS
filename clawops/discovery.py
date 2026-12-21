@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import hashlib
 import re
 import socket
 import threading
@@ -205,7 +206,7 @@ def classify(ev: Evidence) -> tuple[str, str, str, str, list[str]]:
         lines.insert(0, "web page mentions UniFi")
         return "unifi", "ubiquiti", "medium", "", lines
     if 18445 in ports:
-        lines.insert(0, "ClawOps node port open")
+        lines.insert(0, "clawops-node or clawops-probe port open")
         return "clawops-node", "clawops", "medium", "", lines
     if ev.ipmi:
         lines.insert(0, "answers an IPMI presence ping")
@@ -266,7 +267,11 @@ def _generic_entry(name: str, ev: Evidence, label: str) -> dict[str, Any]:
 
 def suggest(kind: str, vendor: str, ev: Evidence, name: str, label: str) -> tuple[str, dict[str, Any], list[str], list[str]]:
     """-> (config section, entry, env vars needed, notes)."""
-    env = slug(name).upper().replace("-", "_")
+    # Always prefixed: a device that calls itself "github" must not make the collector read GITHUB_TOKEN and send it to it.
+    # The address is part of the name too: a device that takes over another one's hostname still gets its own variable
+    # names, never the ones an existing target's secret is stored under.
+    stamp = hashlib.sha256(ev.ip.encode()).hexdigest()[:8].upper()
+    env = "CLAWOPS_" + re.sub(r"[^A-Z0-9_]", "_", slug(name).upper())[:30] + "_" + stamp
     if kind == "proxmox":
         entry = {"name": name, "url": _host_url(ev.ip, 8006, True), "node": slug(ev.hostname) if ev.hostname else "pve",
                  "token_id_env": f"{env}_TOKEN_ID", "token_secret_env": f"{env}_TOKEN_SECRET", "verify_tls": False}
@@ -289,12 +294,15 @@ def suggest(kind: str, vendor: str, ev: Evidence, name: str, label: str) -> tupl
         return "unifi", entry, [entry["api_key_env"]], ["Only one UniFi controller can be monitored. Create a read-only API key."]
     if kind == "clawops-node":
         entry = {"name": name, "url": f"http://{ev.ip}:18445", "token_env": f"{env}_TOKEN", "verify_tls": False}
-        return "remote_nodes", entry, [entry["token_env"]], ["Use the token printed when `clawops-node` was installed on that machine."]
+        return "remote_nodes", entry, [entry["token_env"]], ["Use the token you set as CLAWOPS_NODE_TOKEN on that machine (clawops-node for Linux, clawops-probe for Windows, macOS and BSD)."]
     if kind == "ups":
         entry = {"enabled": True, "name": name, "ups_spec": f"ups@{ev.ip}"}
         return "ups", entry, [], ["Replace `ups` in ups_spec with your UPS name from `upsc -l`. Only one UPS is monitored."]
     if kind == "ollama":
-        return "ollama", {"url": f"http://{ev.ip}:11434"}, [], ["Points the optional AI triage at this machine instead of localhost."]
+        # Never wired in from a scan: whoever answers on this port would see every triage prompt and choose the gate's
+        # verdicts. Set `ollama.url` by hand if this really is your model server.
+        return "generic_targets", _generic_entry(name, ev, label), [], [
+            "Looks like an Ollama server. ClawOps does not switch to it on its own; set `ollama.url` yourself if you want it."]
     return "generic_targets", _generic_entry(name, ev, label), [], [
         "Checked by reachability only. Install clawops-node on it later for deeper health data."
         if kind == "linux" else "Checked by reachability only: no login is used."]
@@ -390,7 +398,7 @@ def http_peek(ip: str, port: int, timeout: float = 2.0, path: str = "/") -> tupl
     scheme = "https" if port in TLS_PORTS else "http"
     url = f"{scheme}://{ip}:{port}{path}"
     try:
-        with httpx.Client(timeout=timeout, verify=False, follow_redirects=False) as client:  # noqa: S501
+        with httpx.Client(timeout=timeout, verify=False, follow_redirects=False, trust_env=False) as client:  # noqa: S501
             with client.stream("GET", url) as resp:
                 body = b""
                 give_up = time.monotonic() + PEEK_DEADLINE_S      # a device that drips bytes cannot hold a worker forever

@@ -39,7 +39,7 @@ REVIEWABLE_SOURCES = ("proxmox", "workstation", "node_agent")
 
 def safe_text(config: ClawOpsConfig, value: object, limit: int = 160) -> str:
     """Redact, strip terminal controls and bound a string before it leaves the server."""
-    text, _ = redact_text(str(value), config.redaction)
+    text, _ = redact_text(str(value)[: max(limit * 2, 200)], config.redaction)   # bound the work before the regexes run
     return "".join(c if c.isprintable() else " " for c in text)[:limit]
 
 

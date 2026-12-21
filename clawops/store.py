@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -22,6 +23,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_snapshots_target_ts ON snapshots(target_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_snapshots_ts ON snapshots(ts);
 
 CREATE TABLE IF NOT EXISTS incidents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -71,7 +73,12 @@ class StateStore:
         max_jsonl_backups: int = 7,
     ) -> None:
         self.data_dir = Path(data_dir).expanduser()
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name != "nt":
+            try:
+                os.chmod(self.data_dir, 0o700)             # approvals and summaries are for this user only
+            except OSError:
+                pass
         self.db_path = self.data_dir / "clawops.db"
         self.events_path = self.data_dir / "events.jsonl"
         self.retention_days = retention_days
@@ -109,9 +116,42 @@ class StateStore:
                 src.replace(dst)
         self.events_path.replace(self.data_dir / "events.jsonl.1")
 
+    @staticmethod
+    def _clean(payload: Any) -> Any:
+        """Redact and bound everything before it is written down (logs, events, action details)."""
+        from clawops.scrubber import redact_text            # local import: scrubber must not depend on the store
+
+        from urllib.parse import unquote
+
+        budget = [100]                                        # strings per event: the work stays bounded however it is shaped
+
+        def clean(value: Any) -> Any:
+            if isinstance(value, str):
+                budget[0] -= 1
+                if budget[0] < 0:
+                    return ""
+                value = value[:500]                          # bound the work before the regexes run
+                decoded = value
+                for _ in range(3):                            # password%3Dx, pass%77ord=x and doubly encoded forms
+                    again = unquote(decoded)
+                    if again == decoded:
+                        break
+                    decoded = again
+                if decoded != value and redact_text(decoded)[1]:
+                    value = decoded
+                return redact_text(value)[0]
+            if isinstance(value, dict):
+                return {clean(str(k))[:200]: clean(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [clean(v) for v in value]
+            return value
+
+        return clean(payload)
+
     def append_event(self, kind: str, payload: dict[str, Any]) -> None:
         """Append a structured event line to events.jsonl with size-based rotation."""
         self._rotate_jsonl_if_needed()
+        payload = self._clean(payload)
         record = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "kind": kind,
@@ -261,7 +301,7 @@ class StateStore:
                 INSERT INTO actions (ts, target_id, action_type, outcome, details_json)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (ts, target_id, action_type, outcome, json.dumps(details, sort_keys=True)),
+                (ts, target_id, action_type, outcome, json.dumps(self._clean(details), sort_keys=True)),
             )
             row_id = int(cur.lastrowid or 0)
         self.append_event(

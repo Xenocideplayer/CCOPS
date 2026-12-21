@@ -3,6 +3,9 @@
 # That writes config/clawops.local.yaml (gitignored). This file shows what it can contain.
 # Addresses below are documentation placeholders. Never commit real LAN or tailnet IPs, MACs,
 # service tags or credentials. *_env values are the NAMES of environment variables, not secrets.
+# Each must be CLAWOPS_<something> made for that one target, or one of the old defaults (PROXMOX_TOKEN_ID,
+# PROXMOX_TOKEN_SECRET, BMC_USER, BMC_PASS, UNIFI_API_KEY, HEADSCALE_API_KEY); see docs/SETUP_AND_USAGE.md.
+# Unknown top-level sections and repeated keys are refused.
 
 mode: live
 poll_interval_seconds: 15
@@ -12,8 +15,8 @@ proxmox_targets: []
 #  - name: hv1
 #    url: https://192.0.2.11:8006
 #    node: hv1
-#    token_id_env: HV1_TOKEN_ID
-#    token_secret_env: HV1_TOKEN_SECRET
+#    token_id_env: CLAWOPS_HV1_TOKEN_ID
+#    token_secret_env: CLAWOPS_HV1_TOKEN_SECRET
 #    verify_tls: false
 
 # Server management controllers, any vendor: Redfish (iDRAC 7+, iLO 4+, Supermicro X11+, OpenBMC, Lenovo XCC)
@@ -23,13 +26,13 @@ idrac_targets: []
 #    transport: redfish
 #    vendor: auto
 #    url: https://192.0.2.10
-#    username_env: RACK1_BMC_USER
-#    password_env: RACK1_BMC_PASS
+#    username_env: CLAWOPS_RACK1_BMC_USER
+#    password_env: CLAWOPS_RACK1_BMC_PASS
 #  - name: old-server-bmc
 #    transport: ipmi
 #    ipmitool_host: 192.0.2.12
-#    username_env: OLD_BMC_USER
-#    password_env: OLD_BMC_PASS
+#    username_env: CLAWOPS_OLD_BMC_USER
+#    password_env: CLAWOPS_OLD_BMC_PASS
 
 # Anything else on your network (NAS, Raspberry Pi, router, mini PC, printer, ...): checked by
 # read-only reachability probes. No login, no credentials.
@@ -47,7 +50,7 @@ generic_targets: []
 #   url: https://192.0.2.30:8443
 #   api_key_env: UNIFI_API_KEY
 
-# Headscale control plane and remote clawops-node agents (optional).
+# Headscale control plane, and remote machines running clawops-node (Linux) or clawops-probe (other OSes) (optional).
 # headscale:
 #   name: headscale-mesh
 #   url: https://headscale.example.invalid
@@ -55,7 +58,7 @@ generic_targets: []
 # remote_nodes:
 #   - name: vps-1
 #     url: http://192.0.2.40:18445
-#     token_env: VPS_1_TOKEN
+#     token_env: CLAWOPS_VPS_1_TOKEN
 #     allowlisted_services: [nginx]
 
 # One NUT-managed UPS (optional). Used to hold updates while on battery.
@@ -70,6 +73,7 @@ os_info:
   enabled: false
   name: this-host
 
+# Local Linux health checks. Set enabled: false on Windows, macOS or BSD (use os_info there).
 workstation:
   enabled: true
   name: local-workstation

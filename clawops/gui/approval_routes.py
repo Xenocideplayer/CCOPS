@@ -24,7 +24,9 @@ from clawops.config import ClawOpsConfig
 from clawops.fleetview import safe_text
 
 ID_RE = re.compile(r"^[0-9a-f]{12}$")
-MAX_BAD_KEYS = 5
+MAX_BAD_KEYS = 5            # wrong keys per request
+MAX_ROTATIONS = 3          # after this many key changes in one session GUI approvals switch off until restart
+MAX_BAD_KEYS_ALL = 30       # wrong keys across every request and every made-up id, per LOCKOUT_S
 LOCKOUT_S = 60.0
 
 
@@ -45,8 +47,11 @@ def _view(config: ClawOpsConfig, a: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key: str, enabled: bool) -> None:
-    fails: dict[str, list[float]] = {}
+def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key, enabled: bool, rotate=None) -> None:
+    current = key if callable(key) else (lambda: key)
+    fails: list[float] = []          # session-wide: a new made-up id gives a guesser nothing, and nothing resets it
+    per_request: dict[str, list[float]] = {}
+    rotations: list[float] = []      # when the key was replaced; bounded so the terminal cannot be flooded
     lock = threading.Lock()
 
     @app.get("/api/approvals")
@@ -56,20 +61,35 @@ def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key: str
 
     @app.post("/api/approvals/{approval_id}/decision")
     def decide(approval_id: str, body: DecisionRequest) -> dict[str, Any]:
-        if not enabled:
+        if not enabled or len(rotations) >= MAX_ROTATIONS:
             raise HTTPException(403, "Approvals from the GUI are turned off for this session.")
         if not ID_RE.match(approval_id):
             raise HTTPException(404, "No such approval request.")
         with lock:
             now = time.monotonic()
-            # Lock per request, so guessing at one request never blocks the operator answering another.
-            mine = fails[approval_id] = [t for t in fails.get(approval_id, []) if now - t < LOCKOUT_S]
-            if len(mine) >= MAX_BAD_KEYS:
-                raise HTTPException(429, "Too many wrong keys for this request. Wait a minute.")
-            if not hmac.compare_digest(body.key.encode(), key.encode()):
-                mine.append(now)
-                if len(fails) > 500:
-                    fails.clear()
+            if not hmac.compare_digest(body.key.encode(), current().encode()):
+                # Only wrong keys count, and the right key is never turned away: someone spraying junk must not be
+                # able to lock the operator out. With a 64-bit key the cap exists to make guessing pointless.
+                fails[:] = [t for t in fails if now - t < LOCKOUT_S]
+                real = {a["id"] for a in queue.pending()}
+                for gone in [i for i in per_request if i not in real]:
+                    del per_request[gone]                       # bounded by the number of pending requests
+                mine = [t for t in (per_request.get(approval_id, []) if approval_id in real else []) if now - t < LOCKOUT_S]
+                if len(fails) >= MAX_BAD_KEYS_ALL and rotate is not None:
+                    if not rotations or now - rotations[-1] > LOCKOUT_S:      # at most once a window, and only so often
+                        rotate()                # guessing stops paying off: the key being guessed no longer exists
+                        rotations.append(now)
+                        fails.clear()
+                        per_request.clear()
+                        if len(rotations) >= MAX_ROTATIONS:
+                            raise HTTPException(403, "Approvals from the GUI are now turned off for this session (repeated guessing).")
+                        raise HTTPException(429, "Too many wrong keys. A new key was printed in the terminal.")
+                    raise HTTPException(429, "Too many wrong keys. Wait a minute.")
+                if len(mine) >= MAX_BAD_KEYS or len(fails) >= MAX_BAD_KEYS_ALL:
+                    raise HTTPException(429, "Too many wrong keys. Wait a minute.")
+                fails.append(now)
+                if approval_id in real:
+                    per_request[approval_id] = mine + [now]
                 raise HTTPException(403, "That approval key is wrong. It is printed in the terminal running the GUI.")
         try:
             done = queue.decide(approval_id, body.decision == "approve", "gui", fingerprint_prefix=body.fingerprint)

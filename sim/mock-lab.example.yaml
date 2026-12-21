@@ -40,8 +40,8 @@ idrac_targets:
   #   transport: ipmi
   #   vendor: dell
   #   ipmitool_host: r710-idrac.lab.internal
-  #   username_env: R710_IPMI_USER
-  #   password_env: R710_IPMI_PASS
+  #   username_env: CLAWOPS_R710_IPMI_USER
+  #   password_env: CLAWOPS_R710_IPMI_PASS
 
 unifi:
   name: unifi-udm
@@ -63,7 +63,7 @@ unifi:
 # remote_nodes:
 #   - name: vps-eu-1
 #     url: http://vps-eu-1.tailnet.internal:18445
-#     token_env: VPS_EU_1_TOKEN
+#     token_env: CLAWOPS_VPS_EU_1_TOKEN
 #     allowlisted_services:
 #       - nginx
 #       - caddy
