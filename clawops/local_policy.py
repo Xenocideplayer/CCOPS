@@ -147,6 +147,7 @@ def build_openshell_policy(
             {"allow": {"method": "GET", "path": "/api2/json/nodes/*/syslog"}},
             {"allow": {"method": "GET", "path": "/api2/json/nodes/*/lxc/*/interfaces"}},
             {"allow": {"method": "GET", "path": "/api2/json/nodes/*/qemu/*/config"}},
+            {"allow": {"method": "GET", "path": "/api2/json/nodes/*/hardware/usb"}},
         ]
         if pve.canary_service_url:
             rules.append({"allow": {"method": "GET", "path": "/canary/**"}})
@@ -242,6 +243,7 @@ def build_openshell_policy(
                     {"allow": {"method": "POST", "path": "/v1/maintenance/install"}},
                     {"allow": {"method": "POST", "path": "/v1/maintenance/upgrade"}},
                     {"allow": {"method": "POST", "path": "/v1/maintenance/restart"}},
+                    {"allow": {"method": "POST", "path": "/v1/maintenance/cleanup"}},
                 ]
             )
         key = f"node_{idx}_{_slug(node.name)}"

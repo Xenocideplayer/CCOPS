@@ -25,7 +25,13 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from clawops.cleanup import (
+    ALLOWED_CLEANUP_ACTIONS,
+    execute_local_cleanup_action,
+    validate_cleanup_actions,
+)
 from clawops.scrubber import redact_text
+from clawops.usb_ups import scan_sysfs_usb_ups
 
 logger = logging.getLogger("clawops.node_agent")
 
@@ -97,6 +103,12 @@ class InstallRequest(BaseModel):
     dry_run: bool = False
 
 
+class CleanupRequest(BaseModel):
+    actions: list[str] = ["journal_vacuum", "pkg_cache", "tmp_prune"]
+    dry_run: bool = True
+    max_age_days: int = 7
+
+
 @dataclass
 class NodeAgentPolicy:
     """Target-local allowlist enforced independently on the remote VPS/host."""
@@ -105,6 +117,7 @@ class NodeAgentPolicy:
     allowlisted_services: set[str] = field(default_factory=lambda: {"nginx", "caddy"})
     allowlisted_upgrades: set[str] = field(default_factory=lambda: {"canary-app"})
     allowlisted_packages: set[str] = field(default_factory=lambda: {"htop", "jq", "btop", "ripgrep"})
+    allowlisted_cleanups: set[str] = field(default_factory=lambda: {"journal_vacuum", "pkg_cache", "tmp_prune"})
     bearer_token: str | None = None
     # Optional separate token for /v1/maintenance/* so read-only monitoring cannot trigger mutations
     maintenance_token: str | None = None
@@ -590,6 +603,8 @@ def create_node_agent_app(
             "allowlisted_services": sorted(cfg.allowlisted_services),
             "allowlisted_upgrades": sorted(cfg.allowlisted_upgrades),
             "allowlisted_packages": sorted(cfg.allowlisted_packages),
+            "allowlisted_cleanups": sorted(cfg.allowlisted_cleanups),
+            "usb_ups_devices": [u.to_public_dict() for u in scan_sysfs_usb_ups(host=cfg.node_name)],
         }
 
     @app.get("/v1/diagnose")
@@ -721,6 +736,67 @@ def create_node_agent_app(
             "committed": False,
             "rolled_back": False,
             "reason": "no host upgrade runner configured on this node",
+        }
+
+    @app.post("/v1/maintenance/cleanup")
+    def maintenance_cleanup(
+        req: CleanupRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(authorization, require_maintenance=True)
+        try:
+            clean_actions = validate_cleanup_actions(req.actions)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        disallowed = [a for a in clean_actions if a not in cfg.allowlisted_cleanups or a not in ALLOWED_CLEANUP_ACTIONS]
+        if disallowed:
+            raise HTTPException(
+                status_code=403,
+                detail=f"cleanup action(s) not in this node's allowlisted_cleanups: {', '.join(disallowed)}",
+            )
+        if not 1 <= req.max_age_days <= 90:
+            raise HTTPException(status_code=400, detail="max_age_days must be between 1 and 90")
+
+        dry_run = req.dry_run or cfg.dry_run_default
+        usage_before = shutil.disk_usage("/")
+        pct_before = round((usage_before.used / usage_before.total) * 100.0, 1) if usage_before.total else 0.0
+        results: list[dict[str, Any]] = []
+        with pkg_runner._lock:
+            for act in clean_actions:
+                ok, nbytes, preview, detail = execute_local_cleanup_action(
+                    act,
+                    dry_run=dry_run,
+                    max_age_days=req.max_age_days,
+                    run_fn=pkg_runner._run,
+                )
+                status = ("planned" if dry_run else "applied") if ok else "failed"
+                logger.info(
+                    "node=%s action=cleanup kind=%s dry_run=%s status=%s bytes=%s",
+                    cfg.node_name,
+                    act,
+                    dry_run,
+                    status,
+                    nbytes,
+                )
+                results.append(
+                    {
+                        "action": act,
+                        "dry_run": dry_run,
+                        "status": status,
+                        "command_preview": preview,
+                        "reclaimable_bytes": nbytes if dry_run else 0,
+                        "reclaimed_bytes": 0 if dry_run else nbytes,
+                        "detail": redact_text(detail)[0],
+                    }
+                )
+        usage_after = shutil.disk_usage("/")
+        pct_after = round((usage_after.used / usage_after.total) * 100.0, 1) if usage_after.total else 0.0
+        return {
+            "node": cfg.node_name,
+            "dry_run": dry_run,
+            "disk_root_pct_before": pct_before,
+            "disk_root_pct_after": pct_after,
+            "results": results,
         }
 
     return app
