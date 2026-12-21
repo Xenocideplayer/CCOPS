@@ -85,7 +85,7 @@ class SetupState:
 def register(app: FastAPI, config: ClawOpsConfig, *, demo: bool, scanner: Scanner | None = None) -> SetupState:
     if scanner is None:
         if demo:
-            from clawops.gui.demo import demo_scan
+            from clawops.demo.gui_feed import demo_scan
             scanner = demo_scan
         else:
             scanner = discovery.scan

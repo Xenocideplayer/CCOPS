@@ -21,7 +21,7 @@ from clawops import __version__
 from clawops.adapters.proxmox import ProxmoxAdapter
 from clawops.adapters.unifi import UnifiAdapter
 from clawops.collector import CollectorEngine
-from clawops.config import ClawOpsConfig, load_config
+from clawops.config import ClawOpsConfig, ConfigMissingError, load_config
 from clawops.gatekeeper import CommandSafetyGate
 from clawops.state_machine import UpdateStateMachine
 from clawops.store import StateStore
@@ -29,6 +29,13 @@ from clawops.tui import (
     HELP, Fleet, answer, discord_preview, recent_decisions, render_dashboard, run_tui,
 )
 from clawops.updater import AtomicSelfUpdater
+
+
+def _load_or_explain(path: Path | None) -> ClawOpsConfig:
+    try:
+        return load_config(path)
+    except ConfigMissingError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 def _build_store(config: ClawOpsConfig) -> StateStore:
@@ -57,7 +64,10 @@ def main(ctx: click.Context, config_path: Path | None) -> None:
         # The offline demo must not even read a host config or its credentials.
         ctx.obj["config_path"] = config_path
     else:
-        ctx.obj["config"] = load_config(config_path)
+        try:
+            ctx.obj["config"] = load_config(config_path)
+        except ConfigMissingError as exc:
+            raise click.ClickException(str(exc)) from exc
 
 
 @main.command()
@@ -129,153 +139,54 @@ def tui(ctx: click.Context, once: bool, refresh: float, no_llm: bool) -> None:
     )
 
 
+
+# Demo and simulation helpers live in clawops.demo. Live code never imports that package at module level;
+# these thin wrappers import it only when a demo or sandbox command actually runs.
 def _demo_id(n: int) -> str:
-    return f"node-{n:02}" + {1: "-R730", 4: "-R710"}.get(n, "")
+    from clawops.demo.data import demo_id
+    return demo_id(n)
 
 
 def _sample_rows(backup: bool, battery: bool, disk: bool, missing: bool) -> list[dict]:
-    rows = []
-
-    def add(target_id, source, status, summary, payload):
-        rows.append(dict(target_id=target_id, source=source, status=status, summary=summary, payload=payload))
-
-    for n in range(1, 9):
-        source = {4: "idrac", 6: "workstation", 7: "headscale"}.get(n, "proxmox")
-        metrics = {"cpu_pct": 10 + 8 * n, "mem_pct": 28 + 5 * n}
-        if n == 1:
-            metrics.update(degraded_vds=int(disk), failed_pds=int(disk), bbu_issues=0)
-        elif n == 4:
-            metrics = {"transport": "ipmi", "max_temp_c": 42, "power_watts": 127, "max_fan_rpm": 3200}
-        elif n == 6:
-            metrics = {"disk_root_pct": 63, "percentage_used": 21, "temp_c": 39,
-                       "passed": True, "media_errors": 0, "reallocated_sectors": 0}
-        elif n == 7:
-            metrics = {"online_nodes": 5, "total_nodes": 6, "offline_count": 1, "expired_key_count": 1}
-        if missing and n in (4, 7):
-            metrics = {}
-        status = "critical" if n == 7 and not missing else "degraded" if n == 1 and disk else "healthy"
-        add(_demo_id(n), source, status, "Sample workload",
-            {"metrics": metrics, "pending_updates": 0 if n in (4, 7) else n})
-    add("uplink", "unifi", "degraded" if backup else "healthy", "Sample WAN",
-        {"metrics": {} if missing else {
-            "wan_state": "backup_failover" if backup else "primary_healthy",
-            "active_wan": "WAN2" if backup else "WAN1", "wan1_up": not backup,
-        }})
-    add("power", "ups", "degraded" if battery else "healthy", "Sample UPS",
-        {"metrics": {"ups_status": "OB DISCHRG" if battery else "OL CHRG",
-                     "on_battery": battery, "low_battery": False,
-                     "battery_charge_pct": 72 if battery else 100,
-                     "battery_runtime_s": 1080 if battery else 3600}})
-    return rows
+    from clawops.demo.data import sample_rows
+    return sample_rows(backup, battery, disk, missing)
 
 
 def _demo_readings(store: StateStore, backup: bool, battery: bool, disk: bool, missing: bool = False) -> None:
-    for row in _sample_rows(backup, battery, disk, missing):
-        store.record_snapshot(**row)
+    from clawops.demo.data import demo_readings
+    demo_readings(store, backup, battery, disk, missing)
 
 
 def _sample_config(directory: Path) -> ClawOpsConfig:
-    return ClawOpsConfig(
-        mode="mock", workstation={"enabled": False}, storage={"data_dir": directory},
-        gating={"allowlisted_mutable_targets": [_demo_id(n) for n in range(1, 9) if n not in (4, 7)]},
-    )
-
-
-_SCENARIOS = ("normal", "battery", "wan2", "disk", "missing", "outage")
-_REFRESH_SECONDS = 15
+    from clawops.demo.data import sample_config
+    return sample_config(directory)
 
 
 def _feed_file() -> Path:
-    return Path(os.environ.get("CLAWOPS_SIM_DIR", "/sandbox")) / ".ccops-simulation"
-
-
-@main.command("sandbox-feed")
-@click.option("--scenario", type=click.Choice(_SCENARIOS), default="normal", show_default=True)
-@click.option("--once", is_flag=True, help="Publish one frame and exit.")
-def sandbox_feed(scenario: str, once: bool) -> None:
-    """Operator only. Publish synthetic readings every 15 seconds until stopped."""
-    path = _feed_file()
-    while True:
-        # Only a scenario and its original sample time cross the process boundary.
-        # Replace atomically so readers see consecutive complete frames.
-        try:
-            with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
-                frame = Path(scratch) / "frame"
-                frame.write_text(f"ccops-v1 {time.time_ns()} {scenario}", encoding="ascii")
-                frame.replace(path)
-        except OSError as exc:
-            raise click.ClickException("Simulation directory missing or unwritable.") from exc
-        click.echo(f"Synthetic fleet · {scenario}")
-        if once:
-            return
-        time.sleep(_REFRESH_SECONDS)
-
-
-@dataclass(frozen=True)
-class _Simulation:
-    ts: float
-    scenario: str
-
-    def latest_snapshots(self) -> list[dict]:
-        rows = _sample_rows(self.scenario in ("wan2", "outage"), self.scenario in ("battery", "outage"),
-                            self.scenario == "disk", self.scenario == "missing")
-        return [dict(row, ts=self.ts) for row in rows]
-
-    def recent_actions(self, limit: int = 20) -> list[dict]:
-        return [
-            {"ts": self.ts, "action_type": "canary_rollback", "outcome": "restored", "details": {}},
-            {"ts": self.ts, "action_type": "canary_update", "outcome": "deferred", "details": {}},
-            {"ts": self.ts, "action_type": "gate", "outcome": "dangerous", "details": {"stage": "fail_closed"}},
-        ][:limit]
-
-
-def _read_simulation(path: Path) -> _Simulation:
-    try:
-        if path.is_symlink() or not path.is_file():
-            raise ValueError
-        with path.open("rb") as stream:
-            data = stream.read(81)
-        version, stamp, scenario = data.decode("ascii").split(" ")
-        if (len(data) > 80 or version != "ccops-v1" or scenario not in _SCENARIOS
-                or not stamp.isdecimal() or len(stamp) != 19):
-            raise ValueError
-        return _Simulation(int(stamp) / 1_000_000_000, scenario)
-    except (OSError, ValueError) as exc:
-        raise click.ClickException("Simulation unavailable. Hold for a valid operator feed.") from exc
-
-
-@main.command("sandbox-query")
-@click.argument("request")
-def sandbox_query(request: str) -> None:
-    """Return a single synthetic OpenClaw preview without opening a host store."""
-    path = _feed_file()
-    sample = _read_simulation(path)
-    config = _sample_config(path.parent)
-    fleet = Fleet.read(config, sample)
-    if not 0 <= fleet.now - sample.ts <= 3 * config.poll_interval_seconds:
-        raise click.ClickException("Simulation stale or clock invalid. Hold for fresh readings.")
-    try:
-        result = answer(config, sample, fleet, request)
-    except ValueError as exc:
-        raise click.ClickException("Unsupported simulation request.") from exc
-    result.pop("details", None)
-    result["title"] = "SIMULATION · " + result["title"]
-    if request == "review":
-        result = discord_preview(result)
-    click.echo(json.dumps(result))
+    from clawops.demo.sandbox import feed_file
+    return feed_file()
 
 
 def _simulate_card(config: ClawOpsConfig, store: StateStore, fleet: Fleet, line: str) -> dict:
-    """Rehearse a response only against the seeded, temporary demo store."""
-    result = answer(config, store, fleet, "review")
-    if line == "card approve":
-        feedback = "Approval unavailable. The block stands."
-    elif line == "card deny":
-        feedback = "Denial preview. The block stands."
-    else:
-        feedback = "Try card deny or card approve. No response will be sent."
-    result["lines"].append(feedback)
-    return result
+    from clawops.demo.data import simulate_card
+    return simulate_card(config, store, fleet, line)
+
+
+def _lazy_sandbox(name: str, help_text: str) -> None:
+    """Register a sandbox command that imports the demo package only when it runs."""
+    @main.command(name, help=help_text, add_help_option=False,
+                  context_settings={"ignore_unknown_options": True, "allow_extra_args": True})
+    @click.pass_context
+    def _run(ctx: click.Context) -> None:
+        from clawops.demo import sandbox
+        getattr(sandbox, name.replace("-", "_")).main(
+            args=list(ctx.args), prog_name=f"clawops {name}", standalone_mode=False)
+
+
+_lazy_sandbox("sandbox-feed", "Operator only. Publish synthetic readings every 15 seconds until stopped. (demo only)")
+_lazy_sandbox("sandbox-query", "Return a single synthetic OpenClaw preview without opening a host store. (demo only)")
+
+
 
 
 def _chat_session(
@@ -389,7 +300,7 @@ def chat(ctx: click.Context, words: tuple[str, ...], demo: bool, as_json: bool, 
             config = _sample_config(Path(scratch))
             _chat_session(config, request, as_json, card, demo=True)
     else:
-        _chat_session(load_config(ctx.obj["config_path"]), request, as_json, card)
+        _chat_session(_load_or_explain(ctx.obj["config_path"]), request, as_json, card)
 
 
 @main.command("update-canary")
@@ -494,7 +405,7 @@ def gui(ctx: click.Context, host: str, port: int, demo: bool, no_poll: bool, llm
     import uvicorn
 
     from clawops.gui import ALLOWED_HOSTS, create_app
-    from clawops.gui.demo import DemoFeed
+    from clawops.demo.gui_feed import DemoFeed
 
     if host.lower() not in {h.strip("[]") for h in ALLOWED_HOSTS}:
         raise click.ClickException("The GUI has no login. Use 127.0.0.1, localhost or ::1 only.")
@@ -502,7 +413,7 @@ def gui(ctx: click.Context, host: str, port: int, demo: bool, no_poll: bool, llm
         config, store, feed, directory = DemoFeed.create()
         atexit.register(shutil.rmtree, directory, True)
     else:
-        config = load_config(ctx.obj["config_path"])
+        config = _load_or_explain(ctx.obj["config_path"])
         store, feed = _build_store(config), None
     app = create_app(config, store, demo=feed, poll=not no_poll, llm=llm)
     port = _free_port(host, port)

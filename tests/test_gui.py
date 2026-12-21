@@ -17,7 +17,7 @@ import clawops.gui as gui
 from clawops.cli import main as cli_main
 from clawops.config import ClawOpsConfig, ProxmoxTargetConfig
 from clawops.gui import create_app
-from clawops.gui.demo import SCENARIOS, DemoFeed
+from clawops.demo.gui_feed import SCENARIOS, DemoFeed
 from clawops.store import StateStore
 
 TOKEN = "t" * 32
@@ -39,7 +39,7 @@ def demo_env():
 def live_env(tmp_path):
     """A non-demo app pointed at a closed local port. No real host is touched."""
     config = ClawOpsConfig(
-        mode="mock", workstation={"enabled": False}, storage={"data_dir": tmp_path},
+        workstation={"enabled": False}, storage={"data_dir": tmp_path},
         proxmox_targets=[ProxmoxTargetConfig(name="pve-a", url="http://127.0.0.1:9", node="pve-a")],
     )
     store = StateStore(tmp_path)
@@ -333,7 +333,7 @@ def test_poll_skips_when_one_is_running(demo_env):
 
 
 def test_background_poller_runs_and_stops(monkeypatch):
-    monkeypatch.setattr(gui, "TICK_SECONDS", 0.05)
+    monkeypatch.setattr(DemoFeed, "tick_seconds", 0.05)
     config, store, feed, directory = DemoFeed.create()
     try:
         app = create_app(config, store, demo=feed, poll=True, token=TOKEN)
@@ -354,7 +354,7 @@ def test_live_poll_without_reachable_targets_is_unknown_not_healthy(live_env):
     r = client.post("/api/poll", json={}, headers=JSON).json()
     assert r["skipped"] is False and r["llm_calls"] == 0
     d = client.get("/api/overview", headers=H).json()
-    assert d["mode"] == "mock" and not d["demo"]
+    assert d["mode"] == "live" and not d["demo"]
     assert d["counts"]["healthy"] == 0
     assert [n["id"] for n in d["nodes"]] == ["pve-a"]
     assert client.get("/api/system", headers=H).json()["llm"] is False

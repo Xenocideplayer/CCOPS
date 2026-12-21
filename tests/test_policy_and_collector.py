@@ -11,7 +11,7 @@ import yaml
 
 from clawops.adapters.base import HealthStatus, TargetHealth
 from clawops.collector import CollectorEngine
-from clawops.config import default_mock_config
+from sim.mock_config import default_mock_config
 from clawops.store import StateStore
 from clawops.triage.worker import Tier1TriageWorker
 

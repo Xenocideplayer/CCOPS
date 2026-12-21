@@ -40,6 +40,12 @@ def _generic_id(target_id: str) -> str:
 class DemoFeed:
     """Writes drifting synthetic snapshots into a throwaway store."""
 
+    tick_seconds = TICK_SECONDS
+
+    @staticmethod
+    def scenario_options() -> list[dict[str, str]]:
+        return [{"id": s, "label": SCENARIO_LABELS[s]} for s in SCENARIOS]
+
     def __init__(self, store: StateStore, seed: int = 7) -> None:
         self.store = store
         self.rng = random.Random(seed)
@@ -54,7 +60,6 @@ class DemoFeed:
         directory = Path(tempfile.mkdtemp(prefix="clawops-gui-demo-"))
         ids = [f"node-{n:02}" for n in range(1, 9)]
         config = ClawOpsConfig(
-            mode="mock",
             workstation={"enabled": False},
             storage={"data_dir": directory},
             gating={"allowlisted_mutable_targets": [i for i in ids if i not in ("node-04", "node-07")]},
@@ -67,7 +72,7 @@ class DemoFeed:
 
     # -- sample generation -------------------------------------------------
     def _rows(self, scenario: str, t: float) -> list[dict]:
-        from clawops.cli import _sample_rows  # lazy: cli imports this package lazily too
+        from clawops.demo.data import sample_rows as _sample_rows
 
         rows = _sample_rows(
             scenario in ("wan2", "outage"),

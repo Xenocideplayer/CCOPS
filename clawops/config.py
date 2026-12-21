@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from pathlib import Path
@@ -277,7 +278,7 @@ class RedactionConfig(BaseModel):
 class ClawOpsConfig(BaseModel):
     """Root ClawOps configuration."""
 
-    mode: Literal["mock", "hybrid", "live"] = "mock"
+    mode: Literal["live"] = "live"
     poll_interval_seconds: int = 15
     proxmox_targets: list[ProxmoxTargetConfig] = Field(default_factory=list)
     idrac_targets: list[IdracTargetConfig] = Field(default_factory=list)
@@ -295,6 +296,15 @@ class ClawOpsConfig(BaseModel):
     redaction: RedactionConfig = Field(default_factory=RedactionConfig)
     discord_webhook_env: str = "CLAWOPS_DISCORD_WEBHOOK"
 
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _legacy_mode(cls, value: object) -> object:
+        # "mock" and "hybrid" never changed behaviour; accept old files but there is no simulated mode any more.
+        if value in ("mock", "hybrid"):
+            logging.getLogger("clawops.config").warning("config mode %r is obsolete; treating it as 'live'", value)
+            return "live"
+        return value
+
     @field_validator("poll_interval_seconds")
     @classmethod
     def _validate_poll_interval(cls, value: int) -> int:
@@ -307,50 +317,26 @@ class ClawOpsConfig(BaseModel):
         return target_id in set(self.gating.allowlisted_mutable_targets)
 
 
-def default_mock_config(data_dir: Path | None = None) -> ClawOpsConfig:
-    """Return a ready-to-run config targeting local mock services + real workstation probe."""
-    storage = StorageConfig(data_dir=data_dir) if data_dir else StorageConfig()
-    return ClawOpsConfig(
-        mode="hybrid",
-        poll_interval_seconds=15,
-        proxmox_targets=[
-            ProxmoxTargetConfig(
-                name="r730-node1",
-                url="http://127.0.0.1:18006",
-                node="r730-node1",
-                canary_service_url="http://127.0.0.1:18006/canary",
-            ),
-            ProxmoxTargetConfig(
-                name="r730-node2",
-                url="http://127.0.0.1:18006",
-                node="r730-node2",
-            ),
-        ],
-        idrac_targets=[
-            IdracTargetConfig(
-                name="r730-node1-idrac",
-                transport="redfish",
-                vendor="dell",
-                url="http://127.0.0.1:18443/r730-1",
-            ),
-            IdracTargetConfig(
-                name="r730-node2-idrac",
-                transport="redfish",
-                vendor="dell",
-                url="http://127.0.0.1:18443/r730-2",
-            ),
-        ],
-        unifi=UnifiTargetConfig(name="unifi-udm", url="http://127.0.0.1:18444"),
-        workstation=WorkstationTargetConfig(enabled=True, name="local-workstation"),
-        storage=storage,
-    )
+class ConfigMissingError(FileNotFoundError):
+    """No configuration was found. The live software never falls back to made-up targets."""
+
+
+DEFAULT_CONFIG_PATH = Path("config/clawops.local.yaml")
 
 
 def load_config(path: str | Path | None = None) -> ClawOpsConfig:
-    """Load ClawOpsConfig from YAML file, CLAWOPS_CONFIG env var, or default mock config."""
+    """Load ClawOpsConfig from --config, CLAWOPS_CONFIG, or config/clawops.local.yaml.
+
+    There is no built-in sample fleet: with no config the caller is told to run `clawops setup`.
+    """
     resolved = path or os.environ.get("CLAWOPS_CONFIG")
+    if not resolved and DEFAULT_CONFIG_PATH.exists():
+        resolved = DEFAULT_CONFIG_PATH
     if not resolved:
-        return default_mock_config()
+        raise ConfigMissingError(
+            "No configuration found. Run `clawops setup` to detect your devices and create "
+            f"{DEFAULT_CONFIG_PATH}, or pass --config FILE. (`clawops gui --demo` shows a fake fleet.)"
+        )
 
     cfg_path = Path(resolved).expanduser()
     if not cfg_path.exists():

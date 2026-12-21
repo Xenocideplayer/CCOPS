@@ -15,7 +15,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
@@ -25,13 +25,14 @@ from clawops import __version__
 from clawops.collector import CollectorEngine
 from clawops.config import ClawOpsConfig
 from clawops.gatekeeper import CommandSafetyGate
-from clawops.gui.demo import SCENARIO_LABELS, SCENARIOS, TICK_SECONDS, DemoFeed
 from clawops.scrubber import redact_text
 from clawops.store import StateStore
-from clawops.tui import (
-    HELP, Fleet, _count, _faults, _health, _metrics, _missing_evidence, _node_reason, _number,
-    _readings, answer, recent_decisions,
-)
+from clawops import fleetview
+from clawops.fleetview import CHART_METRICS, HEALTH_ORDER, safe_text as clean
+from clawops.tui import HELP, Fleet, _number, answer
+
+if TYPE_CHECKING:  # demo code is never imported by the live GUI at module level
+    from clawops.demo.gui_feed import DemoFeed
 
 STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {
@@ -41,21 +42,7 @@ STATIC_FILES = {
     "favicon.svg": "image/svg+xml",
 }
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
-HEALTH_ORDER = ("healthy", "degraded", "critical", "unknown")
-# Numeric readings the browser may chart, with their sane upper bounds.
-CHART_METRICS: dict[str, float] = {
-    "cpu_pct": 100, "mem_pct": 100, "disk_root_pct": 100, "max_temp_c": 250,
-    "power_watts": 100000, "max_fan_rpm": 100000, "temp_c": 250, "percentage_used": 255,
-    "battery_charge_pct": 100, "battery_runtime_s": 10**7, "online_nodes": 10**6,
-    "total_nodes": 10**6, "expired_key_count": 10**6,
-}
 RANGES_MINUTES = {5, 15, 60, 360, 1440}
-
-
-def clean(config: ClawOpsConfig, value: object, limit: int = 160) -> str:
-    """Redact, strip terminal controls and bound a string before it leaves the server."""
-    text, _ = redact_text(str(value), config.redaction)
-    return "".join(c if c.isprintable() else " " for c in text)[:limit]
 
 
 def _host_name(host: str) -> str:
@@ -106,7 +93,7 @@ class GuiState:
 
     @property
     def interval(self) -> float:
-        return TICK_SECONDS if self.demo else float(self.config.poll_interval_seconds)
+        return self.demo.tick_seconds if self.demo else float(self.config.poll_interval_seconds)
 
     def poll_once(self) -> dict[str, Any]:
         """One poll cycle. Skips (never queues) if another is already running."""
@@ -153,76 +140,12 @@ class GuiState:
 # payload builders
 # ---------------------------------------------------------------------------
 
-def _node_summary(config: ClawOpsConfig, row: dict, health: str, faults: list[str]) -> str:
-    if health == "stale":
-        return "Refresh readings"
-    if row["payload"].get("injection_detected"):
-        return "Security alert · inspect locally"
-    if health == "unknown":
-        return _missing_evidence(row) or "No verified reading"
-    if faults:
-        return " · ".join(faults)
-    shown = _readings(row)[:2]
-    return " · ".join(shown) if shown else clean(config, row["summary"], 100)
-
-
-def _chart_metrics(row_metrics: dict) -> dict[str, float]:
-    return {k: v for k, v in row_metrics.items()
-            if k in CHART_METRICS and _number(v, CHART_METRICS[k])}
-
-
 def build_overview(state: GuiState) -> dict[str, Any]:
     config, store = state.config, state.store
-    fleet = Fleet.read(config, store)
-    rows = store.latest_snapshots()
-    recent = store.snapshot_history(since=fleet.now - 900, limit=6000)
-    sparks: dict[str, list[float]] = {}
-    for item in recent:
-        m = item["metrics"]
-        for key in ("cpu_pct", "max_temp_c", "disk_root_pct", "battery_charge_pct"):
-            if _number(m.get(key), CHART_METRICS[key]):
-                sparks.setdefault(item["target_id"], []).append(float(m[key]))
-                break
-    nodes = []
-    counts = {k: 0 for k in HEALTH_ORDER}
-    counts.update(stale=0, security=0)
-    for n, row in enumerate(fleet.rows, 1):
-        health = _health(config, fleet, row)
-        faults = _faults(row)
-        metrics = _metrics(row)
-        source = metrics.get("transport") if row["source"] == "idrac" and metrics.get("transport") in (
-            "redfish", "ipmi") else row["source"]
-        updates = _count(row["payload"].get("pending_updates"))
-        reviewable = row["source"] in ("proxmox", "workstation", "node_agent")
-        key = {"stale": "unknown", "security alert": "critical", "offline": "critical"}.get(health, health)
-        counts[key if key in counts else "unknown"] += 1
-        if health == "stale":
-            counts["stale"] += 1
-        if health == "security alert":
-            counts["security"] += 1
-        nodes.append({
-            "n": n,
-            "id": clean(config, row["target_id"], 80),
-            "source": clean(config, source, 24),
-            "health": health,
-            "maintenance": _node_reason(config, fleet, row),
-            "summary": clean(config, _node_summary(config, row, health, faults), 140),
-            "faults": [clean(config, f, 80) for f in faults],
-            "readings": [clean(config, r, 60) for r in _readings(row)],
-            "metrics": _chart_metrics(metrics),
-            "age_s": max(0, int(fleet.now - row["ts"])),
-            "updates": updates if reviewable and health in ("healthy", "degraded", "critical") else None,
-            "injection": bool(row["payload"].get("injection_detected")),
-            "spark": sparks.get(row["target_id"], [])[-40:],
-        })
-    ups = next((r for r in rows if r["source"] == "ups"), None)
-    ups_metrics = _metrics(ups) if ups else {}
+    view = fleetview.read(config, store)
     site = {
-        "wan": fleet.wan, "power": fleet.power, "battery": fleet.battery, "holds": fleet.holds(),
-        "battery_pct": ups_metrics.get("battery_charge_pct")
-        if _number(ups_metrics.get("battery_charge_pct"), 100) else None,
-        "runtime_min": int(ups_metrics["battery_runtime_s"] // 60)
-        if _number(ups_metrics.get("battery_runtime_s"), 10**7) else None,
+        "wan": view.wan, "power": view.power, "battery": view.battery, "holds": view.holds,
+        "battery_pct": view.battery_pct, "runtime_min": view.runtime_min,
     }
     incidents = []
     for inc in store.recent_incidents(limit=30):
@@ -240,7 +163,7 @@ def build_overview(state: GuiState) -> dict[str, Any]:
         "state": clean(config, d["state"], 20), "reason": clean(config, d["reason"], 160),
     } for d in store.recent_deployments(limit=20)]
     return {
-        "now": fleet.now,
+        "now": view.now,
         "mode": "demo" if state.demo else config.mode,
         "demo": state.demo is not None,
         "scenario": state.demo.scenario if state.demo else None,
@@ -249,10 +172,14 @@ def build_overview(state: GuiState) -> dict[str, Any]:
         "llm_calls": state.llm_calls,
         "last_poll": state.last_poll,
         "site": site,
-        "counts": counts,
-        "nodes": nodes,
+        "counts": view.counts,
+        "nodes": [{
+            "n": v.n, "id": v.id, "source": v.source, "health": v.health, "maintenance": v.maintenance,
+            "summary": v.summary, "faults": v.faults, "readings": v.readings, "metrics": v.metrics,
+            "age_s": v.age_s, "updates": v.updates, "injection": v.injection, "spark": v.spark,
+        } for v in view.nodes],
         "incidents": incidents,
-        "decisions": recent_decisions(store, 20),
+        "decisions": fleetview.decisions(store, 20),
         "deployments": deployments,
     }
 
@@ -410,7 +337,7 @@ def create_app(
             "uptime_s": int(time.time() - state.started), "poll_interval": state.interval,
             "polling": state.poll_enabled, "llm": state.llm, "help": HELP,
             "tools": {name: shutil.which(name) is not None for name in ("podman", "openshell", "ollama")},
-            "scenarios": [{"id": s, "label": SCENARIO_LABELS[s]} for s in SCENARIOS] if state.demo else [],
+            "scenarios": state.demo.scenario_options() if state.demo else [],
         }
 
     @app.post("/api/poll")
