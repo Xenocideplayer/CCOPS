@@ -158,6 +158,13 @@ class DemoFeed:
         s.record_deployment("node-02", "v3", "v4", "committed", "Verified healthy on v4")
         self.tick()
 
+    def seed_approvals(self, queue) -> None:
+        """Two invented blocked commands so the approval screen has something to show."""
+        queue.request("systemctl restart nginx", "Restart nginx", "web-01", "out_of_scope", "deterministic_prefilter",
+                      "Restart is outside the declared read-only scope", ttl=86400)
+        queue.request("rm -rf /var/log/old", "Free disk space", "node-02", "dangerous", "fail_closed",
+                      "Recursive delete is never allowed without a human", ttl=86400)
+
     def _announce(self, rows: list[dict]) -> None:
         """Record one incident per distinct fault, never one per tick."""
         for row in rows:

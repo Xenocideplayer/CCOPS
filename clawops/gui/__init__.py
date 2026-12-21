@@ -28,6 +28,7 @@ from clawops.gatekeeper import CommandSafetyGate
 from clawops.scrubber import redact_text
 from clawops.store import StateStore
 from clawops import fleetview
+from clawops.approvals import ApprovalQueue
 from clawops.fleetview import CHART_METRICS, HEALTH_ORDER, safe_text as clean
 from clawops.tui import HELP, Fleet, _number, answer
 
@@ -83,6 +84,8 @@ class GuiState:
         self.poll_enabled = poll
         self.llm = llm and demo is None
         self.token = token
+        self.approval_key = secrets.token_hex(4)
+        self.approvals = ApprovalQueue(store, config)
         self.engine = None if demo else CollectorEngine(config, store)
         self.started = time.time()
         self.poll_lock = threading.Lock()
@@ -180,6 +183,7 @@ def build_overview(state: GuiState) -> dict[str, Any]:
         } for v in view.nodes],
         "incidents": incidents,
         "decisions": fleetview.decisions(store, 20),
+        "approvals_pending": len(state.approvals.pending()),
         "deployments": deployments,
     }
 
@@ -253,8 +257,15 @@ def create_app(
     llm: bool = False,
     token: str | None = None,
     scanner: Any = None,
+    approvals: bool = True,
+    approval_key: str | None = None,
 ) -> FastAPI:
     state = GuiState(config, store, demo=demo, poll=poll, llm=llm, token=token or secrets.token_urlsafe(24))
+    if approval_key:
+        state.approval_key = approval_key
+    state.approvals_enabled = approvals
+    if demo is not None:
+        demo.seed_approvals(state.approvals)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -338,6 +349,7 @@ def create_app(
             "polling": state.poll_enabled, "llm": state.llm, "help": HELP,
             "tools": {name: shutil.which(name) is not None for name in ("podman", "openshell", "ollama")},
             "scenarios": state.demo.scenario_options() if state.demo else [],
+            "approvals": {"enabled": state.approvals_enabled, "key": state.approval_key if state.demo else None},
         }
 
     @app.post("/api/poll")
@@ -389,6 +401,8 @@ def create_app(
             raise HTTPException(400, str(exc)) from exc
         return {"scenario": state.demo.scenario}
 
+    from clawops.gui import approval_routes
     from clawops.gui.setup_routes import register as register_setup
+    approval_routes.register(app, config, state.approvals, state.approval_key, approvals)
     register_setup(app, config, demo=state.demo is not None, scanner=scanner)
     return app

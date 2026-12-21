@@ -21,7 +21,7 @@ from clawops import __version__
 from clawops.adapters.proxmox import ProxmoxAdapter
 from clawops.adapters.unifi import UnifiAdapter
 from clawops.collector import CollectorEngine
-from clawops.config import ClawOpsConfig, ConfigMissingError, load_config
+from clawops.config import DEFAULT_CONFIG_PATH, ClawOpsConfig, ConfigMissingError, load_config
 from clawops.gatekeeper import CommandSafetyGate
 from clawops.state_machine import UpdateStateMachine
 from clawops.store import StateStore
@@ -47,6 +47,15 @@ def _build_store(config: ClawOpsConfig) -> StateStore:
     )
 
 
+class _Obj(dict):
+    """Command context. Asking for a config that could not be loaded stops with the explanation."""
+
+    def __missing__(self, key):
+        if key == "config" and "config_error" in self:
+            raise click.ClickException(self["config_error"])
+        raise KeyError(key)
+
+
 @click.group()
 @click.version_option(version=__version__)
 @click.option(
@@ -54,20 +63,22 @@ def _build_store(config: ClawOpsConfig) -> StateStore:
     "config_path",
     type=click.Path(exists=False, path_type=Path),
     default=None,
-    help="Path to clawops YAML config (defaults to mock/hybrid Mini-Homelab config).",
+    help="Path to clawops YAML config. Default: $CLAWOPS_CONFIG, then config/clawops.local.yaml (create it with `clawops setup`).",
 )
 @click.pass_context
 def main(ctx: click.Context, config_path: Path | None) -> None:
     """ClawOps — Autonomous Homelab & Workstation Supervisor."""
-    ctx.ensure_object(dict)
+    ctx.obj = _Obj()
+    ctx.obj["config_path"] = config_path
     if ctx.invoked_subcommand in ("chat", "sandbox-feed", "sandbox-query", "gui", "discover", "setup"):
         # The offline demo must not even read a host config or its credentials.
-        ctx.obj["config_path"] = config_path
-    else:
-        try:
-            ctx.obj["config"] = load_config(config_path)
-        except ConfigMissingError as exc:
-            raise click.ClickException(str(exc)) from exc
+        return
+    try:
+        ctx.obj["config"] = load_config(config_path)
+    except ConfigMissingError as exc:
+        # Do not fail yet: `clawops doctor --help` must work before any config exists, and doctor reports this as a
+        # failed check. Any command that actually needs the config raises this when it asks for it (see _Obj).
+        ctx.obj["config_error"] = str(exc)
 
 
 @main.command()
@@ -396,9 +407,11 @@ def _free_port(host: str, start: int) -> int:
 @click.option("--no-poll", is_flag=True, help="Only read the store. Let `clawops collect` do the polling.")
 @click.option("--llm", is_flag=True, help="Allow Tier-1 Ollama triage and the CPU gate judge.")
 @click.option("--no-open", is_flag=True, help="Do not open a browser tab.")
+@click.option("--no-approvals", is_flag=True, help="Do not let this page approve blocked commands (Discord and the CLI still can).")
 @click.pass_context
-def gui(ctx: click.Context, host: str, port: int, demo: bool, no_poll: bool, llm: bool, no_open: bool) -> None:
-    """Open the optional local web dashboard (read-only, loopback only)."""
+def gui(ctx: click.Context, host: str, port: int, demo: bool, no_poll: bool, llm: bool, no_open: bool,
+        no_approvals: bool) -> None:
+    """Open the optional local web dashboard (loopback only; the only change it can make is recording an approval)."""
     import atexit
     import webbrowser
 
@@ -415,11 +428,15 @@ def gui(ctx: click.Context, host: str, port: int, demo: bool, no_poll: bool, llm
     else:
         config = _load_or_explain(ctx.obj["config_path"])
         store, feed = _build_store(config), None
-    app = create_app(config, store, demo=feed, poll=not no_poll, llm=llm)
+    app = create_app(config, store, demo=feed, poll=not no_poll, llm=llm, approvals=not no_approvals)
     port = _free_port(host, port)
     shown = f"[{host}]" if ":" in host else host
     url = f"http://{shown}:{port}/"
     click.echo(f"ClawCenterOPS GUI{' (offline demo)' if demo else ''} at {url}  (Ctrl+C to stop)")
+    if demo:
+        click.echo("Demo approval key is filled in for you. Nothing here can run a command.")
+    elif not no_approvals:
+        click.echo(f"Approval key (type it in the page to approve or deny a blocked command): {app.state.gui.approval_key}")
     if not no_open:
         webbrowser.open(url)
     uvicorn.run(app, host=host, port=port, log_level="warning")
@@ -432,6 +449,8 @@ def gui(ctx: click.Context, host: str, port: int, demo: bool, no_poll: bool, llm
 @click.option("--wan2", is_flag=True, help="Simulate backup WAN2 failover active.")
 @click.option("--ups-battery", is_flag=True, help="Simulate UPS on-battery state.")
 @click.option("--no-llm", is_flag=True, help="Deterministic pre-filter + fail-closed only.")
+@click.option("--request-approval", is_flag=True, help="If blocked, queue it for a human to approve (GUI, Discord or `clawops approvals`).")
+@click.option("--target", "target_id", default="operator", show_default=True, help="Target the command is for (used with --request-approval).")
 @click.pass_context
 def gate(
     ctx: click.Context,
@@ -441,6 +460,8 @@ def gate(
     wan2: bool,
     ups_battery: bool,
     no_llm: bool,
+    request_approval: bool,
+    target_id: str,
 ) -> None:
     """Evaluate a proposed command with the 3-way Auto-Mode Gatekeeper (safe/dangerous/out_of_scope)."""
     config: ClawOpsConfig = ctx.obj["config"]
@@ -456,66 +477,58 @@ def gate(
     _build_store(config).record_action("operator", "gate", verdict.verdict, {"stage": verdict.stage})
     click.echo(verdict.model_dump_json(indent=2))
     if verdict.verdict != "safe":
+        if request_approval:
+            from clawops.approvals import ApprovalError, ApprovalQueue
+            try:
+                queued = ApprovalQueue(_build_store(config), config).request(
+                    command_text, scope, target_id, verdict.verdict, verdict.stage, verdict.reason)
+            except ApprovalError as exc:
+                raise click.ClickException(f"Could not queue the approval: {exc}") from exc
+            click.echo(f"Approval requested: {queued['id']} (expires {int(queued['expires'] - time.time())}s)", err=True)
         sys.exit(2)
 
 
 @main.command()
-@click.option("--policy", type=click.Path(path_type=Path), default=Path("openshell/policy.yaml"))
+@click.option("--policy", type=click.Path(path_type=Path), default=Path("openshell/policy-wan2-lockdown.yaml"),
+              show_default=True)
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable report.")
+@click.option("--offline", is_flag=True, help="Skip the network reachability test.")
 @click.pass_context
-def doctor(ctx: click.Context, policy: Path) -> None:
-    """Verify local runtime prerequisites, OpenShell policy lint, and SQLite WAL store."""
-    config: ClawOpsConfig = ctx.obj["config"]
-    checks: list[tuple[str, bool, str]] = []
+def doctor(ctx: click.Context, policy: Path, as_json: bool, offline: bool) -> None:
+    """Check that this install is ready: config, devices, credentials (names only), tools and reachability."""
+    from clawops.doctor import run_checks, summarize
 
-    # 1. SQLite WAL store
-    try:
-        store = _build_store(config)
-        checks.append(("sqlite_wal_store", True, str(store.db_path)))
-    except Exception as exc:
-        checks.append(("sqlite_wal_store", False, str(exc)))
+    from clawops.doctor import Check
 
-    # 2. Podman
-    podman_bin = shutil.which("podman")
-    checks.append(("podman", bool(podman_bin), podman_bin or "not found"))
-
-    # 3. OpenShell CLI + policy lint
-    os_bin = shutil.which("openshell")
-    if os_bin and policy.exists():
-        proc = subprocess.run(
-            [os_bin, "policy", "lint", str(policy)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        ok = proc.returncode == 0
-        msg = (proc.stdout or proc.stderr).strip().splitlines()[0] if (proc.stdout or proc.stderr) else ""
-        checks.append(("openshell_policy_lint", ok, msg))
+    source = (str(ctx.obj["config_path"]) if ctx.obj.get("config_path")
+              else os.environ.get("CLAWOPS_CONFIG") or str(DEFAULT_CONFIG_PATH))
+    source = str(Path(source).expanduser().resolve())      # show exactly which file was read
+    config = ctx.obj.get("config")
+    if config is None:
+        checks = [Check("config", "fail", ctx.obj.get("config_error", "no configuration"),
+                        "Run `clawops setup` to detect your devices and create one.")]
     else:
-        checks.append(
-            (
-                "openshell_policy_lint",
-                False,
-                f"openshell={os_bin or 'missing'} policy_exists={policy.exists()}",
-            )
-        )
-
-    # 4. Ollama binary
-    ollama_bin = shutil.which("ollama")
-    checks.append(("ollama", bool(ollama_bin), ollama_bin or "not found"))
-
-    all_ok = True
-    for name, ok, detail in checks:
-        mark = "OK" if ok else "FAIL"
-        click.echo(f"[{mark}] {name}: {detail}")
-        if not ok:
-            all_ok = False
-    if not all_ok:
+        checks = run_checks(config, config_source=source, policy=policy, reach=not offline)
+    if as_json:
+        click.echo(json.dumps([c.as_dict() for c in checks]))
+    else:
+        marks = {"ok": "OK  ", "info": "INFO", "warn": "WARN", "fail": "FAIL"}
+        for c in checks:
+            click.echo(f"[{marks[c.level]}] {c.name}: {c.detail}")
+            if c.fix and c.level in ("warn", "fail"):
+                click.echo(f"       fix: {c.fix}")
+        click.echo(summarize(checks))
+    if any(c.level == "fail" for c in checks):
         sys.exit(1)
 
 
 from clawops.setup_cli import register as _register_setup  # noqa: E402
 
 _register_setup(main)
+
+from clawops.approvals_cli import register as _register_approvals  # noqa: E402
+
+_register_approvals(main)
 
 
 if __name__ == "__main__":
