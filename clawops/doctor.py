@@ -13,6 +13,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -115,6 +116,10 @@ def _check_reach(config: ClawOpsConfig, timeout: float) -> list[Check]:
                   "Check the address, the device's power and any firewall between this machine and it.")]
 
 
+class _NoStoreYet(Exception):
+    pass
+
+
 def run_checks(config: ClawOpsConfig, *, config_source: str, policy: Path, reach: bool = True,
                timeout: float = 1.5, env: dict[str, str] | None = None) -> list[Check]:
     env = os.environ if env is None else env
@@ -123,6 +128,15 @@ def run_checks(config: ClawOpsConfig, *, config_source: str, policy: Path, reach
     # store
     try:
         from clawops.store import StateStore
+        db_file = Path(config.storage.data_dir).expanduser() / "clawops.db"
+        if not db_file.exists():                # doctor never creates folders or databases: that happens on the first poll
+            anchor = db_file.parent
+            while not anchor.exists() and anchor != anchor.parent:
+                anchor = anchor.parent
+            if not anchor.is_dir() or not os.access(anchor, os.W_OK):
+                raise OSError(f"{db_file.parent} cannot be created")
+            checks.append(Check("sqlite_wal_store", "info", f"not created yet ({db_file}); it is made the first time clawops polls"))
+            raise _NoStoreYet
         store = StateStore(config.storage.data_dir, config.storage.retention_days)
         checks.append(Check("sqlite_wal_store", "ok", str(store.db_path)))
         try:
@@ -136,6 +150,8 @@ def run_checks(config: ClawOpsConfig, *, config_source: str, policy: Path, reach
                                 "Run `clawops approvals list`, or open the GUI Approvals page." if waiting else ""))
         except Exception as exc:  # noqa: BLE001 - doctor must keep going
             checks.append(Check("approvals", "warn", f"queue unavailable: {type(exc).__name__}"))
+    except _NoStoreYet:
+        pass
     except Exception as exc:  # noqa: BLE001
         checks.append(Check("sqlite_wal_store", "fail", f"{type(exc).__name__}: {exc}",
                             "Make storage.data_dir a folder this user can write to."))
@@ -145,9 +161,12 @@ def run_checks(config: ClawOpsConfig, *, config_source: str, policy: Path, reach
         "Proxmox": len(config.proxmox_targets), "BMC": len(config.idrac_targets),
         "other devices": len(config.generic_targets), "UniFi": 1 if config.unifi else 0,
         "Headscale": 1 if config.headscale else 0, "remote nodes": len(config.remote_nodes),
-        "UPS": 1 if config.ups.enabled else 0, "this workstation": 1 if config.workstation.enabled else 0,
+        "UPS": 1 if config.ups.enabled else 0, "this workstation": 1 if config.workstation.enabled and sys.platform.startswith("linux") else 0,
         "OS info": 1 if config.os_info.enabled else 0,
     }
+    if config.workstation.enabled and not sys.platform.startswith("linux"):
+        checks.append(Check("workstation", "warn", "the workstation check reads Linux tools and cannot work on this computer",
+                            "Turn it off (workstation.enabled: false) and use os_info for this machine's details."))
     shown = ", ".join(f"{n} {k}" for k, n in counts.items() if n) or "nothing"
     if sum(counts.values()) == 0:
         checks.append(Check("targets", "fail", "no devices are configured",

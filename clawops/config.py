@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import ConfigDict, ValidationError, BaseModel, Field, field_validator, model_validator
 
 _SAFE_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ROOT = Path(__file__).resolve().parent.parent      # the install folder: default policy files are found here, never in the working directory
@@ -69,6 +69,10 @@ class ProxmoxTargetConfig(BaseModel):
     def _credential_variable_names(cls, value: str) -> str:
         return _credential_variable(value)
 
+    @field_validator("url")
+    @classmethod
+    def _checked_address(cls, value: str) -> str:
+        return _checked_url(value)
 
 class IdracTargetConfig(BaseModel):
     """Configuration for a read-only multi-vendor BMC target (Redfish or IPMI v2.0)."""
@@ -89,6 +93,10 @@ class IdracTargetConfig(BaseModel):
     def _credential_variable_names(cls, value: str) -> str:
         return _credential_variable(value)
 
+    @field_validator("url")
+    @classmethod
+    def _checked_address(cls, value: str) -> str:
+        return _checked_url(value, allow_empty=True)
 
 class UnifiTargetConfig(BaseModel):
     """Configuration for a UniFi Controller with Dual-WAN telemetry."""
@@ -116,6 +124,10 @@ class UnifiTargetConfig(BaseModel):
     def _credential_variable_names(cls, value: str) -> str:
         return _credential_variable(value)
 
+    @field_validator("url")
+    @classmethod
+    def _checked_address(cls, value: str) -> str:
+        return _checked_url(value)
 
 class HeadscaleTargetConfig(BaseModel):
     """Configuration for read-only Headscale control-plane monitoring."""
@@ -125,6 +137,34 @@ class HeadscaleTargetConfig(BaseModel):
     api_key_env: str = "HEADSCALE_API_KEY"
     verify_tls: bool = False
     key_expiry_warn_days: int = 7
+
+    @field_validator("api_key_env")
+    @classmethod
+    def _credential_variable_names(cls, value: str) -> str:
+        return _credential_variable(value)
+
+    @field_validator("url")
+    @classmethod
+    def _checked_address(cls, value: str) -> str:
+        return _checked_url(value)
+
+
+def _checked_url(value: str, *, allow_empty: bool = False) -> str:
+    """http(s) with a host and no user:password@ (credentials belong in the *_env variables, never in the address)."""
+    from urllib.parse import urlsplit
+    clean = (value or "").strip()
+    if allow_empty and not clean:
+        return clean
+    try:
+        parts = urlsplit(clean)
+        ok = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.username is None and parts.password is None
+        if parts.port == 0 or any(c.isspace() for c in (parts.hostname or "")):
+            ok = False
+    except ValueError:
+        ok = False
+    if not ok:
+        raise ValueError("url must be http:// or https:// with a host, and no user:password@")
+    return clean
 
 
 _RESERVED_ENV = {"CLAWOPS_NODE_TOKEN", "CLAWOPS_DISCORD_WEBHOOK", "CLAWOPS_CONFIG"}
@@ -137,7 +177,7 @@ def _credential_variable(value: str, *, allow_shared: bool = False) -> str:
     clean = value.strip()
     if clean in _LEGACY_ENV or (allow_shared and clean == "CLAWOPS_NODE_TOKEN"):
         return clean
-    if clean in _RESERVED_ENV or clean.startswith("CLAWOPS_NODE_"):
+    if clean.upper() in _RESERVED_ENV or clean.upper().startswith("CLAWOPS_NODE_"):      # Windows ignores case
         raise ValueError("that variable is shared or reserved; use one made for this one target, named CLAWOPS_<something>")
     if os.environ.get("CLAWOPS_ALLOW_ANY_ENV") == "1" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", clean):
         return clean       # the operator's own choice, made in the environment, which a config file cannot set
@@ -145,11 +185,6 @@ def _credential_variable(value: str, *, allow_shared: bool = False) -> str:
         raise ValueError("this must be a variable named CLAWOPS_<something> made for this one target "
                          "(to keep older names, start clawops with CLAWOPS_ALLOW_ANY_ENV=1)")
     return clean
-
-    @field_validator("api_key_env")
-    @classmethod
-    def _credential_variable_names(cls, value: str) -> str:
-        return _credential_variable(value)
 
 
 class RemoteNodeConfig(BaseModel):
@@ -179,18 +214,7 @@ class RemoteNodeConfig(BaseModel):
     @field_validator("url")
     @classmethod
     def _plain_http_url(cls, value: str) -> str:
-        # No user:password@ in the address: it would replace the bearer token with Basic auth and travel in clear.
-        from urllib.parse import urlsplit
-        try:
-            parts = urlsplit(value.strip())
-            ok = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.username is None and parts.password is None
-            if parts.port == 0 or any(c.isspace() for c in (parts.hostname or "")):
-                ok = False
-        except ValueError:
-            ok = False
-        if not ok:
-            raise ValueError("url must be http:// or https:// with a host, and no user:password@")
-        return value.strip()
+        return _checked_url(value)
 
 
 class WorkstationTargetConfig(BaseModel):
@@ -355,9 +379,9 @@ class StorageConfig(BaseModel):
     """Local-only SQLite WAL + rotating JSONL settings."""
 
     data_dir: Path = Field(default_factory=lambda: Path.home() / ".local" / "state" / "clawops")
-    retention_days: int = 14
-    max_jsonl_bytes: int = 10 * 1024 * 1024
-    max_jsonl_backups: int = 7
+    retention_days: int = Field(default=14, ge=1, le=3650)          # 0 or negative would delete the audit trail
+    max_jsonl_bytes: int = Field(default=10 * 1024 * 1024, ge=64 * 1024)
+    max_jsonl_backups: int = Field(default=7, ge=1, le=100)
 
 
 class RedactionConfig(BaseModel):
@@ -373,6 +397,9 @@ class RedactionConfig(BaseModel):
 
 class ClawOpsConfig(BaseModel):
     """Root ClawOps configuration."""
+
+    # A misspelt section name (`remote_node:`) would otherwise be dropped without a word, and that machine never watched.
+    model_config = ConfigDict(extra="forbid")
 
     mode: Literal["live"] = "live"
     poll_interval_seconds: int = 15
@@ -433,6 +460,28 @@ class ConfigMissingError(FileNotFoundError):
     """No configuration was found. The live software never falls back to made-up targets."""
 
 
+class ConfigInvalidError(ConfigMissingError):
+    """The configuration could not be read or is wrong. The message names fields and line numbers, never values,
+    because the value may be a secret someone pasted into the wrong place."""
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a repeated key: the later one would silently win (a second `redaction:` block could
+    turn redaction off without anyone noticing)."""
+
+    def construct_mapping(self, node, deep=False):  # type: ignore[no-untyped-def]
+        seen = set()
+        for key_node, _ in node.value:
+            try:
+                key = self.construct_object(key_node, deep=True)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(key, (str, int)) and key in seen:
+                raise yaml.constructor.ConstructorError(None, None, f"duplicate key at line {key_node.start_mark.line + 1}", key_node.start_mark)
+            seen.add(key)
+        return super().construct_mapping(node, deep)
+
+
 DEFAULT_CONFIG_PATH = Path("config/clawops.local.yaml")
 
 
@@ -452,7 +501,21 @@ def load_config(path: str | Path | None = None) -> ClawOpsConfig:
 
     cfg_path = Path(resolved).expanduser()
     if not cfg_path.exists():
-        raise FileNotFoundError(f"ClawOps config not found: {cfg_path}")
+        raise ConfigMissingError(f"ClawOps config not found: {cfg_path}")
 
-    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-    return ClawOpsConfig.model_validate(raw)
+    try:
+        raw = yaml.load(cfg_path.read_text(encoding="utf-8"), Loader=_StrictLoader) or {}   # noqa: S506 - SafeLoader subclass
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+        where = f" near line {mark.line + 1}" if mark is not None else ""
+        extra = f" ({exc.problem})" if getattr(exc, "problem", None) and "duplicate key" in str(exc.problem) else ""
+        raise ConfigInvalidError(f"The config file is not valid YAML{where}{extra}: {cfg_path}") from None
+    except (UnicodeDecodeError, OSError):
+        raise ConfigInvalidError(f"The config file could not be read as UTF-8 text: {cfg_path}") from None
+    if not isinstance(raw, dict):
+        raise ConfigInvalidError(f"The config file must be a mapping of settings: {cfg_path}")
+    try:
+        return ClawOpsConfig.model_validate(raw)
+    except ValidationError as exc:
+        problems = "; ".join(f"{'.'.join(str(x) for x in e['loc'])}: {e['msg']}" for e in exc.errors(include_input=False, include_url=False))
+        raise ConfigInvalidError(f"The config has problems ({cfg_path}): {problems[:1500]}") from None

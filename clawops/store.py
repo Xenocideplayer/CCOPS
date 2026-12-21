@@ -116,9 +116,9 @@ class StateStore:
                 src.replace(dst)
         self.events_path.replace(self.data_dir / "events.jsonl.1")
 
-    def append_event(self, kind: str, payload: dict[str, Any]) -> None:
-        """Append a structured event line to events.jsonl with size-based rotation."""
-        self._rotate_jsonl_if_needed()
+    @staticmethod
+    def _clean(payload: Any) -> Any:
+        """Redact and bound everything before it is written down (logs, events, action details)."""
         from clawops.scrubber import redact_text            # local import: scrubber must not depend on the store
 
         from urllib.parse import unquote
@@ -131,7 +131,12 @@ class StateStore:
                 if budget[0] < 0:
                     return ""
                 value = value[:500]                          # bound the work before the regexes run
-                decoded = unquote(value)                      # password%3Dx and pass%77ord=x must not slip through
+                decoded = value
+                for _ in range(3):                            # password%3Dx, pass%77ord=x and doubly encoded forms
+                    again = unquote(decoded)
+                    if again == decoded:
+                        break
+                    decoded = again
                 if decoded != value and redact_text(decoded)[1]:
                     value = decoded
                 return redact_text(value)[0]
@@ -141,7 +146,12 @@ class StateStore:
                 return [clean(v) for v in value]
             return value
 
-        payload = clean(payload)
+        return clean(payload)
+
+    def append_event(self, kind: str, payload: dict[str, Any]) -> None:
+        """Append a structured event line to events.jsonl with size-based rotation."""
+        self._rotate_jsonl_if_needed()
+        payload = self._clean(payload)
         record = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "kind": kind,
@@ -291,7 +301,7 @@ class StateStore:
                 INSERT INTO actions (ts, target_id, action_type, outcome, details_json)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (ts, target_id, action_type, outcome, json.dumps(details, sort_keys=True)),
+                (ts, target_id, action_type, outcome, json.dumps(self._clean(details), sort_keys=True)),
             )
             row_id = int(cur.lastrowid or 0)
         self.append_event(

@@ -50,7 +50,13 @@ class PollCycleReport:
 
 
 def _plain_markdown(text: str) -> str:
-    """Backslash-escape what Discord would treat as formatting or a link."""
+    """Show text from a device or a model as inert plain text in Discord: inside a code span there is no formatting,
+    no mention and no link (a bare address is not turned into a clickable link either)."""
+    return "`" + str(text).replace("`", "'").replace("\n", " ")[:400] + "`"
+
+
+def _unused_escape(text: str) -> str:
+    """Kept for reference: backslash-escape what Discord would treat as formatting or a link."""
     return re.sub(r"([\\`*_~|>\[\]()<@])", r"\\\1", text)
 
 
@@ -170,7 +176,7 @@ class CollectorEngine:
             f"- Action: {safe_action}"
         )
         try:
-            with httpx.Client(timeout=5.0) as client:
+            with httpx.Client(timeout=5.0, trust_env=False) as client:
                 client.post(webhook, json={"content": content, "allowed_mentions": {"parse": []}})
         except Exception:
             pass
@@ -258,6 +264,7 @@ class CollectorEngine:
 
             # ZERO-LLM IDLE PATH: skip Tier-1 completely when target is healthy and clean
             if health.status == HealthStatus.HEALTHY and not scrubbed.injection_detected:
+                self._last_alert.pop(health.target_id, None)        # recovered: the next failure alerts again at once
                 continue
 
             # Only escalate/triage on degraded/critical status or detected injection
@@ -284,9 +291,13 @@ class CollectorEngine:
                 report.injections_detected += 1
             report.triage_briefs[health.target_id] = brief
             now = time.monotonic()
-            if self._last_alert.get(health.target_id, ("", -1e9))[0] != dedup_key or \
-                    now - self._last_alert[health.target_id][1] > ALERT_COOLDOWN_S:
-                self._last_alert[health.target_id] = (dedup_key, now)
+            # The state includes how serious it is and whether it escalates, so a worse brief is never swallowed by an
+            # earlier milder one; a prompt-injection alert is never held back at all.
+            state = f"{dedup_key}|{brief.severity}|{brief.escalate_to_tier2}"
+            last = self._last_alert.get(health.target_id)
+            if brief.injection_detected or last is None or last[0] != state or now - last[1] > ALERT_COOLDOWN_S:
+                if brief.escalate_to_tier2 or brief.injection_detected:       # only a post that was attempted starts a cooldown
+                    self._last_alert[health.target_id] = (state, now)
                 self._notify_discord_if_configured(health.target_id, brief)
 
         if report.lockdown_reasons:

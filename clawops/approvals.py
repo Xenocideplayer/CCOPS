@@ -23,7 +23,7 @@ import secrets
 import time
 from typing import Any
 
-from clawops.config import ClawOpsConfig
+from clawops.config import ClawOpsConfig, RedactionConfig
 from clawops.scrubber import redact_text
 from clawops.store import StateStore
 
@@ -65,6 +65,12 @@ def fingerprint(command: str, scope: str, target: str) -> str:
         h.update(len(data).to_bytes(4, "big"))
         h.update(data)
     return h.hexdigest()
+
+
+# Only secret-like values count as "hidden from the approver". Addresses and MACs are ordinary parts of ops commands
+# (`ssh <address> ...`): they are masked in the display but do not stop the request.
+_SECRETS_ONLY = RedactionConfig(redact_private_ips=False, redact_tailnet_ips=False, redact_mac_addresses=False,
+                                redact_service_tags=False)
 
 
 def _plain(config: ClawOpsConfig | None, text: object, limit: int) -> str:
@@ -113,7 +119,7 @@ class ApprovalQueue:
             raise ApprovalError("Command, scope or target is empty or too long.")
         # The person approving sees a cleaned, redacted copy. If cleaning changes anything, part of what would run is
         # hidden from them (`token=$(curl ... | sh)` shows as `token=[REDACTED]`), so such a command is never queued.
-        if redact_text(command, self.config.redaction)[0] != command or any(
+        if redact_text(command, _SECRETS_ONLY)[0] != command or any(
                 not ch.isprintable() and ch not in "\t" for ch in command):
             raise ApprovalError("This command contains a secret-like value or hidden characters that would not be shown "
                                 "to the person approving it. Remove them and ask again.")
@@ -209,8 +215,8 @@ class ApprovalQueue:
         now = time.time()
         with self.store._connect() as conn:
             row = conn.execute(
-                "SELECT id FROM approvals WHERE fingerprint=? AND state='approved' AND decided_ts>? "
-                "ORDER BY decided_ts DESC LIMIT 1", (fp, now - VALID_AFTER_APPROVAL_S)).fetchone()
+                "SELECT id FROM approvals WHERE fingerprint=? AND state='approved' AND decided_ts>? AND decided_ts<=? "
+                "ORDER BY decided_ts DESC LIMIT 1", (fp, now - VALID_AFTER_APPROVAL_S, now + 60)).fetchone()
             if row is None:
                 return False
             cur = conn.execute("UPDATE approvals SET state='used', used_ts=? WHERE id=? AND state='approved'",

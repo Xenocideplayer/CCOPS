@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import socket
 from pathlib import Path
 
@@ -89,5 +90,8 @@ def test_cli_json_and_exit_codes(tmp_path):
     assert any(i["name"] == "targets" and i["level"] == "fail" for i in json.loads(r.output))
     path.write_text(yaml.safe_dump({"workstation": {"enabled": True}, "storage": {"data_dir": str(tmp_path / "d")}}), encoding="utf-8")
     r = CliRunner().invoke(cli_main, ["--config", str(path), "doctor", "--offline"])
-    assert r.exit_code == 0, r.output
-    assert "Ready" in r.output and "[OK  ] config" in r.output
+    if sys.platform.startswith("linux"):
+        assert r.exit_code == 0, r.output
+        assert "Ready" in r.output and "[OK  ] config" in r.output
+    else:                                                    # the workstation check reads Linux tools: not a target here
+        assert r.exit_code == 1 and "workstation" in r.output and "cannot work on this computer" in r.output

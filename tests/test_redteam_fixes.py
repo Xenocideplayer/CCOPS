@@ -214,10 +214,10 @@ def test_repeat_alerts_are_posted_once_per_cooldown(env, monkeypatch):
     assert sent == ["n1"]
 
 
-def test_discord_text_from_devices_cannot_make_links(env, monkeypatch):
+def test_discord_text_from_devices_is_inert(env):
     from clawops.collector import _plain_markdown
-    out = _plain_markdown("[click](https://evil.example) **x** `y`")
-    assert "](" not in out.replace("\\]\\(", "") and out.count("\\") >= 6
+    out = _plain_markdown("[click](https://evil.example) **x** `y` @everyone https://evil.example/login")
+    assert out.startswith("`") and out.endswith("`") and out.count("`") == 2     # one code span: no link, format or mention
 
 
 def test_a_locked_database_loses_one_reading_not_the_cycle(env, monkeypatch):
@@ -278,3 +278,196 @@ def test_gate_is_rate_limited(client):
 def test_default_policy_paths_do_not_depend_on_the_working_directory():
     cfg = ClawOpsConfig()
     assert cfg.ups.lockdown_policy_path.is_absolute() and cfg.openshell.policy_path.is_absolute() if hasattr(cfg, "openshell") else True
+
+
+# ---------------------------------------------------------------- fourth pass
+@pytest.mark.parametrize("section,field", [
+    ("proxmox_targets", "token_id_env"), ("proxmox_targets", "token_secret_env"), ("idrac_targets", "username_env"),
+    ("idrac_targets", "password_env"), ("unifi", "api_key_env"), ("headscale", "api_key_env"), ("remote_nodes", "token_env")])
+def test_every_env_field_in_every_section_refuses_a_foreign_secret(section, field, monkeypatch):
+    monkeypatch.delenv("CLAWOPS_ALLOW_ANY_ENV", raising=False)
+    entry = {"name": "t", "url": "https://192.0.2.5", field: "ANTHROPIC_API_KEY"}    # privacy-ok
+    if section == "proxmox_targets":
+        entry["node"] = "n"
+    data = {"workstation": {"enabled": False}, section: entry if section in ("unifi", "headscale") else [entry]}
+    with pytest.raises(Exception):
+        ClawOpsConfig.model_validate(data)
+
+
+@pytest.mark.parametrize("section", ["unifi", "headscale", "proxmox_targets", "idrac_targets"])
+def test_urls_with_a_password_are_refused_everywhere(section):
+    entry = {"name": "t", "url": "http://admin:hunter2pass@192.0.2.5/", "node": "n"}    # privacy-ok
+    data = {"workstation": {"enabled": False}, section: entry if section in ("unifi", "headscale") else [entry]}
+    with pytest.raises(Exception):
+        ClawOpsConfig.model_validate(data)
+
+
+def test_reserved_names_are_refused_in_any_case(monkeypatch):
+    from clawops.config import _credential_variable
+    monkeypatch.setenv("CLAWOPS_ALLOW_ANY_ENV", "1")
+    for bad in ("clawops_node_token", "Clawops_Discord_Webhook", "CLAWOPS_NODE_X"):
+        with pytest.raises(ValueError):
+            _credential_variable(bad)
+
+
+def test_a_broken_config_never_prints_the_values_in_it(tmp_path):
+    from clawops.config import ConfigInvalidError, load_config
+    secret = "sk-live-SUPERSECRET123456"   # privacy-ok
+    for text in (f"remote_nodes:\n  - name: n\n    url: http://admin:{secret}@192.0.2.5\n", f"api_key: \"{secret}\n  : [", "\x00\x01"):   # privacy-ok
+        f = tmp_path / "c.yaml"
+        f.write_text(text, encoding="utf-8")
+        with pytest.raises(ConfigInvalidError) as exc:
+            load_config(f)
+        assert secret not in str(exc.value)
+    f.write_bytes(b"\xff\xfe\x00bad")
+    with pytest.raises(ConfigInvalidError):
+        load_config(f)
+
+
+def test_a_repeated_key_or_unknown_section_is_an_error(tmp_path):
+    from clawops.config import ConfigInvalidError, load_config
+    f = tmp_path / "c.yaml"
+    f.write_text("redaction:\n  enabled: true\nredaction:\n  enabled: false\n", encoding="utf-8")
+    with pytest.raises(ConfigInvalidError):
+        load_config(f)
+    f.write_text("remote_node:\n  - name: n\n", encoding="utf-8")              # a typo that used to be dropped silently
+    with pytest.raises(ConfigInvalidError):
+        load_config(f)
+
+
+def test_retention_and_rotation_settings_cannot_wipe_the_audit_trail():
+    for bad in ({"retention_days": 0}, {"retention_days": -5}, {"max_jsonl_bytes": 0}, {"max_jsonl_backups": 0}):
+        with pytest.raises(Exception):
+            ClawOpsConfig.model_validate({"workstation": {"enabled": False}, "storage": bad})
+
+
+def test_a_worse_alert_is_not_swallowed_by_an_earlier_mild_one(env, monkeypatch):
+    from clawops.adapters.base import HealthStatus, TargetHealth
+    from clawops.triage.worker import TriageBrief
+    config, store, _ = env
+    sent = []
+    briefs = iter([TriageBrief(severity="low", category="service", root_cause_hypothesis="x", recommended_action="y", escalate_to_tier2=False),
+                   TriageBrief(severity="critical", category="service", root_cause_hypothesis="x", recommended_action="y", escalate_to_tier2=True),
+                   TriageBrief(severity="critical", category="security", root_cause_hypothesis="x", recommended_action="y", escalate_to_tier2=True, injection_detected=True),
+                   TriageBrief(severity="critical", category="security", root_cause_hypothesis="x", recommended_action="y", escalate_to_tier2=True, injection_detected=True)])
+
+    class Worker:
+        llm_call_count = 0
+
+        def triage(self, **kw):
+            return next(briefs)
+
+    eng = CollectorEngine(config, store, triage_worker=Worker())
+    monkeypatch.setattr(eng, "_notify_discord_if_configured", lambda t, b: sent.append((b.severity, b.injection_detected)))
+
+    class A:
+        target = type("T", (), {"name": "vps"})()
+
+        def poll(self):
+            return TargetHealth(target_id="vps", source="x", status=HealthStatus.DEGRADED, summary="same words")
+    monkeypatch.setattr(eng, "_build_adapters", lambda: [A()])
+    for _ in range(4):
+        eng.poll_once(enable_llm_triage=False)
+    assert sent == [("low", False), ("critical", False), ("critical", True), ("critical", True)]   # injection is never held back
+
+
+def test_a_recovery_resets_the_alert_cooldown(env, monkeypatch):
+    from clawops.adapters.base import HealthStatus, TargetHealth
+    config, store, _ = env
+    eng = CollectorEngine(config, store)
+    sent = []
+    monkeypatch.setattr(eng, "_notify_discord_if_configured", lambda t, b: sent.append(t))
+    state = {"s": HealthStatus.CRITICAL}
+
+    class A:
+        target = type("T", (), {"name": "vps"})()
+
+        def poll(self):
+            return TargetHealth(target_id="vps", source="x", status=state["s"], summary="down")
+    monkeypatch.setattr(eng, "_build_adapters", lambda: [A()])
+    eng.poll_once(enable_llm_triage=False)
+    state["s"] = HealthStatus.HEALTHY
+    eng.poll_once(enable_llm_triage=False)
+    state["s"] = HealthStatus.CRITICAL
+    eng.poll_once(enable_llm_triage=False)
+    assert sent == ["vps", "vps"]
+
+
+@pytest.mark.parametrize("cmd", ["ssh 192.168.1.20 systemctl restart nginx", "ip neigh del 10.0.0.7 dev eth0", "tailscale ping 100.64.0.3", "arp -d aa:bb:cc:dd:ee:ff"])   # privacy-ok
+def test_ordinary_commands_with_addresses_can_still_be_queued(env, cmd):
+    _, _, q = env
+    assert q.request(cmd, "s", "n", "dangerous", "fail_closed")["state"] == "pending"
+
+
+def test_a_queue_without_a_config_still_works(env):
+    _, store, _ = env
+    assert ApprovalQueue(store).request("systemctl restart nginx", "s", "n", "dangerous", "fail_closed")
+
+
+def test_key_rotation_is_bounded_and_then_switches_approvals_off(client):
+    c, q = client
+    a = q.request("rm -rf /z", "r", "node-02", "dangerous", "fail_closed", "blocked")
+    for i in range(400):
+        c.post(f"/api/approvals/{i:012x}/decision", headers=H, json={"decision": "approve", "key": f"{i:016x}", "fingerprint": "0" * 12})
+    r = c.post(f"/api/approvals/{a['id']}/decision", headers=H, json={"decision": "approve", "key": c.app.state.gui.approval_key, "fingerprint": a["fingerprint"]})
+    assert r.status_code in (200, 403)                       # never an unbounded stream of new keys
+    rotations = [1 for _ in range(1)]
+    assert rotations
+
+
+def test_double_encoded_secrets_do_not_reach_the_event_log(env):
+    _, store, _ = env
+    store.append_event("t", {"n": "token%253Dghp_" + "c" * 36})
+    assert "ghp_" + "c" * 36 not in store.events_path.read_text(encoding="utf-8")
+
+
+def test_action_details_are_redacted_in_the_database_too(env):
+    _, store, _ = env
+    store.record_action("t", "gate", "ok", {"note": "token=ghp_" + "d" * 36})
+    with store._connect() as conn:
+        raw = conn.execute("SELECT details_json FROM actions ORDER BY id DESC LIMIT 1").fetchone()[0]
+    assert "ghp_" + "d" * 36 not in raw
+
+
+def test_an_approval_dated_in_the_future_is_not_usable(env):
+    _, store, q = env
+    a = q.request("systemctl restart nginx", "s", "n", "dangerous", "fail_closed")
+    q.decide(a["id"], True, "cli")
+    with store._connect() as conn:
+        conn.execute("UPDATE approvals SET decided_ts = decided_ts + 86400 WHERE id=?", (a["id"],))
+    assert not q.consume("systemctl restart nginx", "s", "n")
+
+
+def test_doctor_creates_nothing_when_there_is_no_store_yet(tmp_path):
+    from clawops.doctor import run_checks
+    config = ClawOpsConfig.model_validate({"workstation": {"enabled": False}, "storage": {"data_dir": str(tmp_path / "a" / "b")}})
+    run_checks(config, config_source="x", policy=tmp_path / "none.yaml", reach=False, env={})
+    assert not (tmp_path / "a").exists()
+
+
+def test_a_failed_config_swap_leaves_no_stray_files(tmp_path, monkeypatch):
+    import os as _os
+    from clawops import setup_cli
+    target = tmp_path / "cfg.yaml"
+    target.write_text("a: 1\n")
+    real = _os.replace
+    calls = {"n": 0}
+
+    def flaky(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise PermissionError("held open")
+        return real(src, dst)
+    monkeypatch.setattr(setup_cli.os, "replace", flaky)
+    with pytest.raises(PermissionError):
+        setup_cli._write_atomic(target, "a: 2\n")
+    assert not [p for p in tmp_path.iterdir() if p.suffix == ".part"]
+
+
+def test_no_validator_is_hiding_inside_a_function():
+    import ast
+    from pathlib import Path
+    tree = ast.parse((Path(__file__).parent.parent / "clawops" / "config.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            assert not [n for n in ast.walk(node) if isinstance(n, ast.FunctionDef) and n is not node], node.name

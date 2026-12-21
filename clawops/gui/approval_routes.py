@@ -25,6 +25,7 @@ from clawops.fleetview import safe_text
 
 ID_RE = re.compile(r"^[0-9a-f]{12}$")
 MAX_BAD_KEYS = 5            # wrong keys per request
+MAX_ROTATIONS = 3          # after this many key changes in one session GUI approvals switch off until restart
 MAX_BAD_KEYS_ALL = 30       # wrong keys across every request and every made-up id, per LOCKOUT_S
 LOCKOUT_S = 60.0
 
@@ -50,6 +51,7 @@ def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key, ena
     current = key if callable(key) else (lambda: key)
     fails: list[float] = []          # session-wide: a new made-up id gives a guesser nothing, and nothing resets it
     per_request: dict[str, list[float]] = {}
+    rotations: list[float] = []      # when the key was replaced; bounded so the terminal cannot be flooded
     lock = threading.Lock()
 
     @app.get("/api/approvals")
@@ -59,7 +61,7 @@ def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key, ena
 
     @app.post("/api/approvals/{approval_id}/decision")
     def decide(approval_id: str, body: DecisionRequest) -> dict[str, Any]:
-        if not enabled:
+        if not enabled or len(rotations) >= MAX_ROTATIONS:
             raise HTTPException(403, "Approvals from the GUI are turned off for this session.")
         if not ID_RE.match(approval_id):
             raise HTTPException(404, "No such approval request.")
@@ -74,10 +76,15 @@ def register(app: FastAPI, config: ClawOpsConfig, queue: ApprovalQueue, key, ena
                     del per_request[gone]                       # bounded by the number of pending requests
                 mine = [t for t in (per_request.get(approval_id, []) if approval_id in real else []) if now - t < LOCKOUT_S]
                 if len(fails) >= MAX_BAD_KEYS_ALL and rotate is not None:
-                    rotate()                    # guessing stops paying off: the key being guessed no longer exists
-                    fails.clear()
-                    per_request.clear()
-                    raise HTTPException(429, "Too many wrong keys. A new key was printed in the terminal.")
+                    if not rotations or now - rotations[-1] > LOCKOUT_S:      # at most once a window, and only so often
+                        rotate()                # guessing stops paying off: the key being guessed no longer exists
+                        rotations.append(now)
+                        fails.clear()
+                        per_request.clear()
+                        if len(rotations) >= MAX_ROTATIONS:
+                            raise HTTPException(403, "Approvals from the GUI are now turned off for this session (repeated guessing).")
+                        raise HTTPException(429, "Too many wrong keys. A new key was printed in the terminal.")
+                    raise HTTPException(429, "Too many wrong keys. Wait a minute.")
                 if len(mine) >= MAX_BAD_KEYS or len(fails) >= MAX_BAD_KEYS_ALL:
                     raise HTTPException(429, "Too many wrong keys. Wait a minute.")
                 fails.append(now)

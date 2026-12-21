@@ -79,10 +79,23 @@ def _write_atomic(path: Path, text: str) -> None:
         return name
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _new_file(text.encode("utf-8"))
-    if path.exists():
-        os.replace(_new_file(path.read_bytes()), path.with_suffix(path.suffix + ".bak"))
-    os.replace(tmp, path)
+    leftovers: list[str] = []
+    try:
+        tmp = _new_file(text.encode("utf-8"))
+        leftovers.append(tmp)
+        if path.exists():
+            bak_tmp = _new_file(path.read_bytes())
+            leftovers.append(bak_tmp)
+            os.replace(bak_tmp, path.with_suffix(path.suffix + ".bak"))
+            leftovers.remove(bak_tmp)
+        os.replace(tmp, path)
+        leftovers.remove(tmp)
+    finally:
+        for name in leftovers:                      # a failed swap must not leave stray files next to the config
+            try:
+                os.unlink(name)
+            except OSError:
+                pass
 
 
 def register(main: click.Group) -> None:
@@ -111,7 +124,12 @@ def register(main: click.Group) -> None:
         out = output or ctx.obj.get("config_path") or DEFAULT_CONFIG
         existing: dict = {}
         if out.exists():
-            existing = yaml.safe_load(out.read_text(encoding="utf-8")) or {}
+            try:
+                existing = yaml.safe_load(out.read_text(encoding="utf-8")) or {}
+                if not isinstance(existing, dict):
+                    raise ValueError("not a mapping")
+            except (yaml.YAMLError, UnicodeDecodeError, OSError, ValueError) as exc:
+                raise click.ClickException(f"{out} exists but cannot be read as a config ({type(exc).__name__}). Fix or move it first.") from None
             try:
                 known = discovery.monitored_hosts(ClawOpsConfig.model_validate(existing))
             except Exception as exc:

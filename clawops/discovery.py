@@ -398,7 +398,7 @@ def http_peek(ip: str, port: int, timeout: float = 2.0, path: str = "/") -> tupl
     scheme = "https" if port in TLS_PORTS else "http"
     url = f"{scheme}://{ip}:{port}{path}"
     try:
-        with httpx.Client(timeout=timeout, verify=False, follow_redirects=False) as client:  # noqa: S501
+        with httpx.Client(timeout=timeout, verify=False, follow_redirects=False, trust_env=False) as client:  # noqa: S501
             with client.stream("GET", url) as resp:
                 body = b""
                 give_up = time.monotonic() + PEEK_DEADLINE_S      # a device that drips bytes cannot hold a worker forever
