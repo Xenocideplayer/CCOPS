@@ -133,6 +133,66 @@ class WorkstationTargetConfig(BaseModel):
     check_smart: bool = False
 
 
+class GenericProbeConfig(BaseModel):
+    """One read-only reachability check: a TCP connect or an unauthenticated HTTP(S) GET."""
+
+    kind: Literal["tcp", "http"]
+    port: int | None = Field(default=None, ge=1, le=65535)
+    url: str | None = None
+    required: bool = True
+    verify_tls: bool = False
+    timeout_s: float = Field(default=3.0, ge=0.2, le=10.0)
+
+    @model_validator(mode="after")
+    def _validate_shape(self) -> GenericProbeConfig:
+        if self.kind == "tcp":
+            if self.port is None:
+                raise ValueError("a tcp probe needs a port")
+            if self.url is not None:
+                raise ValueError("a tcp probe takes a port, not a url")
+        else:
+            if not self.url or not self.url.lower().startswith(("http://", "https://")):
+                raise ValueError("an http probe needs an http:// or https:// url")
+            if self.port is not None:
+                raise ValueError("an http probe takes a url, not a port")
+        return self
+
+
+class GenericTargetConfig(BaseModel):
+    """Any device on the network that has no dedicated adapter (NAS, Raspberry Pi, router, mini PC, ...).
+
+    Health comes only from read-only reachability probes. No credentials are used or stored.
+    """
+
+    name: str
+    host: str
+    kind: str = "device"
+    probes: list[GenericProbeConfig] = Field(min_length=1, max_length=8)
+    latency_warn_ms: float = Field(default=800.0, ge=1.0, le=60000.0)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        clean = value.strip()
+        if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
+            raise ValueError(f"Invalid target name: {value!r}")
+        return clean
+
+    @field_validator("host")
+    @classmethod
+    def _validate_host(cls, value: str) -> str:
+        clean = value.strip()
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$", clean):
+            raise ValueError(f"Invalid host: {value!r}")
+        return clean
+
+    @field_validator("kind")
+    @classmethod
+    def _validate_kind(cls, value: str) -> str:
+        clean = " ".join(value.split())[:40]
+        return clean or "device"
+
+
 class UpsTargetConfig(BaseModel):
     """Opt-in NUT (`upsc`) UPS power monitoring & OpenShell lockdown trigger (P1-1)."""
 
@@ -224,6 +284,7 @@ class ClawOpsConfig(BaseModel):
     unifi: UnifiTargetConfig | None = None
     headscale: HeadscaleTargetConfig | None = None
     remote_nodes: list[RemoteNodeConfig] = Field(default_factory=list)
+    generic_targets: list[GenericTargetConfig] = Field(default_factory=list)
     workstation: WorkstationTargetConfig = Field(default_factory=WorkstationTargetConfig)
     ups: UpsTargetConfig = Field(default_factory=UpsTargetConfig)
     storage_probe: StorageProbeConfig = Field(default_factory=StorageProbeConfig)

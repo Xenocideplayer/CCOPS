@@ -21,6 +21,7 @@ from clawops.adapters.storage_power import StorageAdapter, UpsAdapter
 from clawops.adapters.unifi import UnifiAdapter, WanState
 from clawops.adapters.workstation import WorkstationAdapter
 from clawops.config import ClawOpsConfig
+from clawops.generic import GenericAdapter
 from clawops.scrubber import redact_text, scrub_logs
 from clawops.store import StateStore
 from clawops.triage.worker import Tier1TriageWorker, TriageBrief
@@ -95,6 +96,7 @@ class CollectorEngine:
         | WorkstationAdapter
         | UpsAdapter
         | StorageAdapter
+        | GenericAdapter
     ]:
         adapters: list[
             ProxmoxAdapter
@@ -104,11 +106,14 @@ class CollectorEngine:
             | WorkstationAdapter
             | UpsAdapter
             | StorageAdapter
+            | GenericAdapter
         ] = []
         for pve in self.config.proxmox_targets:
             adapters.append(ProxmoxAdapter(pve, self.config))
         for idrac in self.config.idrac_targets:
             adapters.append(IdracAdapter(idrac))
+        for generic in self.config.generic_targets:
+            adapters.append(GenericAdapter(generic))
         if self.config.unifi is not None:
             adapters.append(UnifiAdapter(self.config.unifi))
         if self.config.headscale is not None:
