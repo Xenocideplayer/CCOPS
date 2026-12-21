@@ -117,3 +117,30 @@ def test_redteam_w2_strips_ansi_osc_and_redacts_pypi_npm_stripe_tokens() -> None
     assert ("npm_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789") not in cleaned
     assert ("sk_live_" + "51AbCdEfGhIjKlMnOpQrStUvWxYz012345") not in cleaned
     assert count >= 5
+
+
+def test_redteam_r2_scrubber_linear_on_long_alphanumeric_and_extra_shapes() -> None:
+    """Round-2 regression: redact_text('a'*16000) must stay linear (<0.25s) and redact pass=,
+    DB_PASS=, scheme-less Authorization:, short quoted client_secret, URL-encoded %3D, and Cyrillic lookalikes."""
+    import time
+
+    t0 = time.monotonic()
+    redact_text("a" * 16000)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.25, f"Quadratic ReDoS regression: 16KB took {elapsed:.3f}s"
+
+    samples = [
+        ("pass=MySecretVal99", "MySecretVal99"),  # privacy-ok
+        ("DB_PASS=MySecretVal99", "MySecretVal99"),  # privacy-ok
+        ("authorization: RawHeaderToken123", "RawHeaderToken123"),
+        ('client_secret: "abc"', "abc"),
+        ("password%3DMySecretVal99", "MySecretVal99"),
+        ("\u0440assword=MySecretVal99", "MySecretVal99"),  # Cyrillic 'р' lookalike
+    ]
+    for raw, secret in samples:
+        out, count = redact_text(raw)
+        assert secret not in out, f"Leaked {secret!r} from {raw!r}: {out!r}"
+        assert count >= 1
+
+    # Ordinary controls remain untouched
+    assert redact_text("bypass=12345678 ok")[0] == "bypass=12345678 ok"

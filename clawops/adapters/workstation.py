@@ -11,10 +11,18 @@ from clawops.adapters.base import HealthStatus, TargetHealth
 from clawops.config import WorkstationTargetConfig
 
 
+_SYSTEM_BIN_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+
 def _run_readonly(cmd: list[str], timeout: float = 4.0) -> tuple[int, str]:
+    if not cmd:
+        return 127, ""
+    resolved = shutil.which(cmd[0], path=_SYSTEM_BIN_PATH)
+    if not resolved:
+        return 127, ""
     try:
         proc = subprocess.run(
-            cmd,
+            [resolved, *cmd[1:]],
             capture_output=True,
             text=True,
             timeout=timeout,

@@ -8,6 +8,7 @@ import unicodedata
 from dataclasses import dataclass, field
 
 from clawops.config import RedactionConfig
+from clawops.osinfo.textsafe import is_invisible
 
 _TS_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
@@ -45,9 +46,9 @@ _PEM_MAX_BLOCK_LEN = 16384
 _URL_USERINFO_RE = re.compile(
     r"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)(?:([^\s/@:]*):([^\s/@]+)|([^\s/@:]+))@"
 )
-# URL query string & fragment secrets (Audit #12 S13)
+# URL query string & fragment secrets (Audit #12 S13; bounded prefix prevents quadratic backtracking)
 _URL_QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&#](?:key|[A-Za-z0-9_.-]*(?:token|api[_-]?key|apikey|password|passwd|pwd|secret|auth|sig(?:nature)?|credential|passphrase)[A-Za-z0-9_.-]*)=)([^&\s#\"']+)"
+    r"(?i)([?&#](?:key|[A-Za-z0-9_.-]{0,48}(?:token|api[_-]?key|apikey|password|passwd|pwd|(?<![A-Za-z])pass|secret|auth|sig(?:nature)?|credential|passphrase)[A-Za-z0-9_.-]{0,24})=)([^&\s#\"']+)"
 )
 # Discord & Slack incoming webhook URLs (Audit #12 S16)
 _WEBHOOK_URL_RE = re.compile(
@@ -64,13 +65,17 @@ _SNMP_COMMUNITY_RE = re.compile(r"(?i)(\bsnmp-server\s+community\s+)([^\s\"']+)"
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic|token|digest|pveapitoken)\s+)([^\s,;\"']+)"
 )
-_COOKIE_HEADER_RE = re.compile(
-    r"(?i)\b((?:set-)?cookie\s*:\s*[A-Za-z0-9_.-]+\s*=\s*)([^\s;,\"']+)"
+# Scheme-less Authorization: <token> header
+_AUTH_HEADER_BARE_RE = re.compile(
+    r"(?i)\b(authorization\s*:\s*)(?!(?:bearer|basic|token|digest|pveapitoken)\s)(?!\[REDACTED)([^\s,;\"']{6,})"
 )
-# Secret key name alternatives shared across quoted, escaped-JSON, and bare KV matchers (Audit #12 S15/S16)
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)\b((?:set-)?cookie\s*:\s*[A-Za-z0-9_.-]{1,64}\s*=\s*)([^\s;,\"']+)"
+)
+# Secret key name alternatives shared across quoted, escaped-JSON, URL-encoded, and bare KV matchers
 _SECRET_KEY_ALT = (
     r"(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|secret[_-]?key|access[_-]?key|private[_-]?key"
-    r"|api[_-]?key|apikey|passphrase|credential|password|passwd|pwd|token|secret|psk|preshared[_-]?key)"
+    r"|api[_-]?key|apikey|passphrase|credential|password|passwd|pwd|(?<![A-Za-z])pass|token|secret|psk|preshared[_-]?key)"
 )
 # XML element secrets like <password>...</password> (Audit #12 S15)
 _XML_SECRET_TAG_RE = re.compile(
@@ -78,18 +83,28 @@ _XML_SECRET_TAG_RE = re.compile(
     r"([^<]{2,})"
     r"(</(?:password|passwd|pwd|secret|token|api[_-]?key|credential|passphrase|private[_-]?key)>)"
 )
-# Escaped JSON secrets like {\"password\":\"...\"} (Audit #12 S15)
+# Escaped JSON secrets like {\"password\":\"...\"} (Audit #12 S15; anchored & bounded for O(n))
 _ESCAPED_JSON_SECRET_KV_RE = re.compile(
-    rf'(?i)(\\"[A-Za-z0-9_.-]*{_SECRET_KEY_ALT}\\"\s*:\s*\\")([^"\\]{{4,}})(\\")'
+    rf'(?i)(\\"[A-Za-z0-9_.-]{{0,48}}{_SECRET_KEY_ALT}\\"\s*:\s*\\")([^"\\]{{3,}})(\\")'
 )
-# Quoted/JSON key-value secrets (including env-var prefixed names like CLAWOPS_NODE_TOKEN / PROXMOX_TOKEN_SECRET)
+# URL-encoded KV secrets like password%3Dsecret or token%3dsecret (anchored & bounded for O(n))
+_URL_ENCODED_SECRET_KV_RE = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{{0,48}}{_SECRET_KEY_ALT}%3[dD])([^&\s#\"']{{4,}})"
+)
+# Quoted/JSON key-value secrets (anchored & bounded for strictly linear O(n) time on long inputs!)
 _QUOTED_SECRET_KV_RE = re.compile(
-    rf"""(?i)(["']?[A-Za-z0-9_.-]*{_SECRET_KEY_ALT}["']?\s*[:=]\s*["'])([^"']{{4,}})(["'])"""
+    rf"""(?i)(?<![A-Za-z0-9_.-])(["']?[A-Za-z0-9_.-]{{0,48}}{_SECRET_KEY_ALT}["']?\s*[:=]\s*["'])([^"']{{3,}})(["'])"""
 )
 _BARE_SECRET_KV_RE = re.compile(
-    rf"(?i)(^|[\s,;{{(\"'\\[]+)([A-Za-z0-9_.-]*{_SECRET_KEY_ALT}|bearer)"
+    rf"(?i)(^|[\s,;{{(\"'\\[]+)([A-Za-z0-9_.-]{{0,48}}{_SECRET_KEY_ALT}|bearer)"
     r"(\s*[:=]\s*|\s+)([^\s,;\"']{6,})"
 )
+# Cyrillic homoglyph fold table applied only when Cyrillic chars appear (prevents lookalike key bypasses)
+_CYRILLIC_FOLD = str.maketrans(
+    "аеорсухіктАЕОРСУХІКТ",
+    "aeopcyxiktAEOPCYXIKT",
+)
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
 # Linear-time per-tool CLI credential redactors (Audit #12 S14; checked per-line only when tool name is present)
 _CLI_TOOL_RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
     (("ipmitool",), re.compile(r"(?<![A-Za-z0-9_-])(-P\s+|--password(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
@@ -276,6 +291,25 @@ def _redact_cli_credentials(text: str) -> tuple[str, int]:
     return "".join(out_lines), total
 
 
+def _strip_invisible_and_escapes(text: str) -> tuple[str, int]:
+    """Strip ANSI OSC/CSI escapes and all invisible/zero-width/bidi/blank-filler characters."""
+    count = 0
+    cleaned = text
+    for _ in range(4):
+        before = cleaned
+        cleaned, n1 = _ANSI_OSC_RE.subn("", cleaned)
+        cleaned, n2 = _ANSI_CSI_RE.subn("", cleaned)
+        cleaned, n3 = _ZERO_WIDTH_RE.subn("", cleaned)
+        count += n1 + n2 + n3
+        filtered = "".join(ch for ch in cleaned if not is_invisible(ch))
+        if len(filtered) != len(cleaned):
+            count += len(cleaned) - len(filtered)
+            cleaned = filtered
+        if cleaned == before:
+            break
+    return cleaned, count
+
+
 def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, int]:
     """Redact private/tailnet/IPv6 IPs, MACs, Service Tags, tokens/secrets, and custom literals."""
     cfg = config or RedactionConfig()
@@ -285,14 +319,12 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
     count = 0
     cleaned = text
 
-    # 0. Strip ANSI OSC/CSI terminal escape sequences & normalize zero-width/fullwidth Unicode (Wave-2 & Audit #12 S17)
-    cleaned, n = _ANSI_OSC_RE.subn("", cleaned)
-    count += n
-    cleaned, n = _ANSI_CSI_RE.subn("", cleaned)
-    count += n
-    cleaned, n = _ZERO_WIDTH_RE.subn("", cleaned)
+    # 0. Strip ANSI OSC/CSI terminal escape sequences & all invisible/format/blank-filler chars (Wave-2, #12 S17, Pass 9)
+    cleaned, n = _strip_invisible_and_escapes(cleaned)
     count += n
     cleaned = unicodedata.normalize("NFKC", cleaned)
+    if _CYRILLIC_RE.search(cleaned):
+        cleaned = cleaned.translate(_CYRILLIC_FOLD)
 
     # 1. PEM/PGP private keys (O(n)), webhooks, URL userinfo & query secrets, headers, XML, CLI, JWT/provider tokens
     cleaned, n = _redact_pem_private_keys(cleaned)
@@ -303,7 +335,11 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
     count += n
     cleaned, n = _URL_QUERY_SECRET_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
     count += n
+    cleaned, n = _URL_ENCODED_SECRET_KV_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
+    count += n
     cleaned, n = _AUTH_HEADER_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
+    count += n
+    cleaned, n = _AUTH_HEADER_BARE_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
     count += n
     cleaned, n = _COOKIE_HEADER_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
     count += n
@@ -365,7 +401,10 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
 
 def detect_prompt_injection(text: str) -> list[str]:
     """Return list of matched prompt-injection rule names found in untrusted log text (linear time)."""
-    normalized = _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", text))
+    stripped, _ = _strip_invisible_and_escapes(text)
+    normalized = unicodedata.normalize("NFKC", stripped)
+    if _CYRILLIC_RE.search(normalized):
+        normalized = normalized.translate(_CYRILLIC_FOLD)
     hits: list[str] = []
     for name, pattern in _SIMPLE_INJECTION_PATTERNS:
         if pattern.search(normalized):

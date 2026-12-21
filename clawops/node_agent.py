@@ -30,14 +30,42 @@ logger = logging.getLogger("clawops.node_agent")
 
 _MIN_BEARER_TOKEN_LEN = 16
 _MAX_REQUEST_BODY_BYTES = 65536
+_MAX_CONCURRENT_TOTAL = 32
+_MAX_CONCURRENT_PER_CLIENT = 8
 _UNIT_NAME_RE = re.compile(r"^[a-zA-Z0-9._@-]{1,64}$")
 _PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,63}$")
 # Strict version token: cannot start with '-' or contain '..' or '@' (Audit #4 N3)
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 
 
+def _version_sort_key(ver: str) -> tuple[int, ...] | None:
+    """Extract leading numeric version tuple (e.g. '3.0.0' -> (3, 0, 0), 'v1.2.4-1' -> (1, 2, 4))."""
+    cleaned = ver.strip().lstrip("vV")
+    # Strip RPM/Debian release suffix after '-' or '+' for major.minor.patch comparison
+    upstream = re.split(r"[-+~]", cleaned, maxsplit=1)[0]
+    parts = upstream.split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _is_version_downgrade(installed: str | None, requested: str) -> bool:
+    """Return True when both versions are parseable numeric versions and requested < installed."""
+    if not installed or requested == "latest":
+        return False
+    cur_key = _version_sort_key(installed)
+    req_key = _version_sort_key(requested)
+    if cur_key is None or req_key is None:
+        return False
+    max_len = max(len(cur_key), len(req_key))
+    cur_pad = cur_key + (0,) * (max_len - len(cur_key))
+    req_pad = req_key + (0,) * (max_len - len(req_key))
+    return req_pad < cur_pad
+
+
 class RestartRequest(BaseModel):
     service: str
+    dry_run: bool = False
 
 
 class UpgradeRequest(BaseModel):
@@ -59,6 +87,8 @@ class NodeAgentPolicy:
     allowlisted_upgrades: set[str] = field(default_factory=lambda: {"canary-app"})
     allowlisted_packages: set[str] = field(default_factory=lambda: {"htop", "jq", "btop", "ripgrep"})
     bearer_token: str | None = None
+    # Optional separate token for /v1/maintenance/* so read-only monitoring cannot trigger mutations
+    maintenance_token: str | None = None
     dry_run_default: bool = False
 
 
@@ -418,6 +448,12 @@ def create_node_agent_app(
         )
 
     expected_bytes = f"Bearer {raw_token}".encode("utf-8")
+    maint_raw = (cfg.maintenance_token or "").strip()
+    if cfg.maintenance_token is not None and len(maint_raw) < _MIN_BEARER_TOKEN_LEN:
+        raise ValueError(
+            f"NodeAgentPolicy.maintenance_token must be at least {_MIN_BEARER_TOKEN_LEN} characters"
+        )
+    maint_expected_bytes = f"Bearer {maint_raw}".encode("utf-8") if maint_raw else expected_bytes
     diag_cb = diagnose_fn or _default_diagnose
     restart_cb = restart_fn or _default_restart
     pkg_runner = package_runner or PackageInstallerRunner()
@@ -430,7 +466,7 @@ def create_node_agent_app(
         openapi_url=None,
     )
 
-    def _is_authorized_header(authorization: str | None) -> bool:
+    def _is_authorized_header(authorization: str | None, *, require_maintenance: bool = False) -> bool:
         if not authorization:
             return False
         # Audit #4 N2: compare bytes so non-ASCII headers return 401 instead of TypeError 500
@@ -438,26 +474,59 @@ def create_node_agent_app(
             got_bytes = authorization.encode("utf-8")
         except UnicodeEncodeError:
             return False
-        return hmac.compare_digest(got_bytes, expected_bytes)
+        if require_maintenance:
+            return hmac.compare_digest(got_bytes, maint_expected_bytes)
+        return hmac.compare_digest(got_bytes, expected_bytes) or hmac.compare_digest(got_bytes, maint_expected_bytes)
+
+    _conn_lock = threading.Lock()
+    _active_total = 0
+    _active_by_client: dict[str, int] = {}
 
     @app.middleware("http")
     async def _auth_and_body_limit_middleware(request: Request, call_next: Any) -> Any:
-        # Audit #14 N8: verify Bearer token and cap body size BEFORE FastAPI parses bodies or
-        # validates query params so unauthenticated callers never receive 422 schema reports.
-        if not _is_authorized_header(request.headers.get("authorization")):
-            return JSONResponse(status_code=401, content={"detail": "unauthorized"})
-        content_length = request.headers.get("content-length")
-        if content_length is not None:
-            try:
-                cl = int(content_length)
-            except ValueError:
-                return JSONResponse(status_code=400, content={"detail": "invalid content-length"})
-            if cl < 0 or cl > _MAX_REQUEST_BODY_BYTES:
-                return JSONResponse(status_code=413, content={"detail": "request body too large"})
-        return await call_next(request)
+        nonlocal _active_total
+        client_ip = request.client.host if request.client and request.client.host else "unknown"
+        with _conn_lock:
+            if _active_total >= _MAX_CONCURRENT_TOTAL:
+                return JSONResponse(status_code=503, content={"detail": "server busy"})
+            if _active_by_client.get(client_ip, 0) >= _MAX_CONCURRENT_PER_CLIENT:
+                return JSONResponse(status_code=429, content={"detail": "too many concurrent requests"})
+            _active_total += 1
+            _active_by_client[client_ip] = _active_by_client.get(client_ip, 0) + 1
+        try:
+            # Audit #14 N8: verify Bearer token and cap body size BEFORE FastAPI parses bodies or
+            # validates query params so unauthenticated callers never receive 422 schema reports.
+            is_maint_path = request.url.path.startswith("/v1/maintenance/")
+            if not _is_authorized_header(request.headers.get("authorization"), require_maintenance=is_maint_path):
+                return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+            content_length = request.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    cl = int(content_length)
+                except ValueError:
+                    return JSONResponse(status_code=400, content={"detail": "invalid content-length"})
+                if cl < 0 or cl > _MAX_REQUEST_BODY_BYTES:
+                    return JSONResponse(status_code=413, content={"detail": "request body too large"})
+            elif request.method in ("POST", "PUT", "PATCH"):
+                # Enforce byte cap on chunked/streaming requests where Content-Length is absent
+                buf = bytearray()
+                async for chunk in request.stream():
+                    buf.extend(chunk)
+                    if len(buf) > _MAX_REQUEST_BODY_BYTES:
+                        return JSONResponse(status_code=413, content={"detail": "request body too large"})
+                request._body = bytes(buf)
+            return await call_next(request)
+        finally:
+            with _conn_lock:
+                _active_total = max(0, _active_total - 1)
+                rem = _active_by_client.get(client_ip, 1) - 1
+                if rem <= 0:
+                    _active_by_client.pop(client_ip, None)
+                else:
+                    _active_by_client[client_ip] = rem
 
-    def _check_auth(authorization: str | None) -> None:
-        if not _is_authorized_header(authorization):
+    def _check_auth(authorization: str | None, *, require_maintenance: bool = False) -> None:
+        if not _is_authorized_header(authorization, require_maintenance=require_maintenance):
             raise HTTPException(status_code=401, detail="unauthorized")
 
     def _validate_unit(name: str, allowlist: set[str]) -> str:
@@ -524,27 +593,37 @@ def create_node_agent_app(
         req: RestartRequest,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        _check_auth(authorization, require_maintenance=True)
         clean_svc = _validate_unit(req.service, cfg.allowlisted_services)
-        logger.info("node=%s action=restart service=%s status=started", cfg.node_name, clean_svc)
+        dry_run = req.dry_run or cfg.dry_run_default
+        logger.info("node=%s action=restart service=%s dry_run=%s status=started", cfg.node_name, clean_svc, dry_run)
+        if dry_run:
+            return {
+                "node": cfg.node_name,
+                "service": clean_svc,
+                "restarted": False,
+                "dry_run": True,
+                "detail": f"dry-run: would restart {clean_svc}",
+            }
         ok, detail = restart_cb(clean_svc)
+        safe_detail = redact_text(detail)[0]
         logger.info(
             "node=%s action=restart service=%s ok=%s detail=%s",
             cfg.node_name,
             clean_svc,
             ok,
-            redact_text(detail)[0],
+            safe_detail,
         )
         if not ok:
-            raise HTTPException(status_code=500, detail=f"restart failed: {detail}")
-        return {"node": cfg.node_name, "service": clean_svc, "restarted": True, "detail": detail}
+            raise HTTPException(status_code=500, detail=f"restart failed: {safe_detail}")
+        return {"node": cfg.node_name, "service": clean_svc, "restarted": True, "dry_run": False, "detail": safe_detail}
 
     @app.post("/v1/maintenance/install")
     def maintenance_install(
         req: InstallRequest,
         authorization: str | None = Header(default=None),
     ) -> Any:
-        _check_auth(authorization)
+        _check_auth(authorization, require_maintenance=True)
         clean_pkg = _validate_package(req.package)
         dry_run = req.dry_run or cfg.dry_run_default
         logger.info(
@@ -570,8 +649,8 @@ def create_node_agent_app(
     def maintenance_upgrade(
         req: UpgradeRequest,
         authorization: str | None = Header(default=None),
-    ) -> dict[str, Any]:
-        _check_auth(authorization)
+    ) -> Any:
+        _check_auth(authorization, require_maintenance=True)
         clean_target = _validate_unit(req.target, cfg.allowlisted_upgrades)
         clean_ver = _validate_version(req.to_version)
         logger.info(
@@ -591,6 +670,13 @@ def create_node_agent_app(
             )
             return res
         if clean_target in cfg.allowlisted_packages:
+            # Refuse package downgrade on /v1/maintenance/upgrade (rollback flow handles downgrades)
+            cur_state, cur_ver = pkg_runner.query_package_state(clean_target)
+            if cur_state == "installed" and _is_version_downgrade(cur_ver, clean_ver):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"refusing downgrade of '{clean_target}' from {cur_ver} to {clean_ver}",
+                )
             # Audit #7 R5: honor explicit to_version (pass pinned version to package manager)
             result = pkg_runner.install_or_upgrade(
                 clean_target,
@@ -627,11 +713,17 @@ def main() -> None:
     allow_lan = os.environ.get("CLAWOPS_NODE_ALLOW_LAN_BIND", "0") == "1"
     allow_insecure = os.environ.get("CLAWOPS_NODE_ALLOW_ANY_BIND", "0") == "1"
     token = os.environ.get("CLAWOPS_NODE_TOKEN", "").strip()
+    maint_token_raw = os.environ.get("CLAWOPS_NODE_MAINTENANCE_TOKEN", "").strip()
 
     # Audit #4 N1, Audit #7 R1, Audit #14 N9: never start without a strong Bearer token
     if len(token) < _MIN_BEARER_TOKEN_LEN:
         raise SystemExit(
             f"Refusing to start clawops-node without a strong CLAWOPS_NODE_TOKEN "
+            f"(>= {_MIN_BEARER_TOKEN_LEN} characters)."
+        )
+    if maint_token_raw and len(maint_token_raw) < _MIN_BEARER_TOKEN_LEN:
+        raise SystemExit(
+            f"Refusing to start clawops-node with weak CLAWOPS_NODE_MAINTENANCE_TOKEN "
             f"(>= {_MIN_BEARER_TOKEN_LEN} characters)."
         )
 
@@ -667,9 +759,18 @@ def main() -> None:
         allowlisted_upgrades=upgrades,
         allowlisted_packages=packages,
         bearer_token=token,
+        maintenance_token=maint_token_raw or None,
         dry_run_default=os.environ.get("CLAWOPS_NODE_DRY_RUN", "0") == "1",
     )
-    uvicorn.run(create_node_agent_app(policy), host=bind_host, port=port, log_level="warning")
+    uvicorn.run(
+        create_node_agent_app(policy),
+        host=bind_host,
+        port=port,
+        log_level="warning",
+        timeout_keep_alive=5,
+        limit_concurrency=_MAX_CONCURRENT_TOTAL,
+        h11_max_incomplete_event_size=16384,
+    )
 
 
 if __name__ == "__main__":

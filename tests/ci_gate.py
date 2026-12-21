@@ -30,16 +30,40 @@ def _run(label: str, cmd: list[str]) -> bool:
     return True
 
 
-def _collect_repo_files() -> list[str]:
-    """Return all tracked + untracked non-ignored repo files for privacy_scan.py."""
+def _collect_repo_files() -> tuple[list[str], list[str]]:
+    """Return `(scannable_files, unreadable_entries)` using NUL-delimited `git ls-files -z`.
+
+    Using `-z` preserves non-ASCII filenames (e.g. `docs/café.md`) instead of C-quoting them,
+    and any listed regular path that cannot be opened is reported as a failure rather than skipped.
+    """
     proc = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         cwd=ROOT,
         capture_output=True,
-        text=True,
         check=True,
     )
-    return [line for line in proc.stdout.splitlines() if line and (ROOT / line).is_file()]
+    files: list[str] = []
+    unreadable: list[str] = []
+    for raw in proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = raw.decode("utf-8", errors="surrogateescape")
+        full = ROOT / rel
+        if full.is_symlink() or full.is_dir():
+            continue
+        if full.is_file():
+            try:
+                with full.open("rb"):
+                    pass
+                files.append(rel)
+            except OSError:
+                unreadable.append(rel)
+        elif not full.exists():
+            # Deleted in working tree (staged/unstaged removal) is fine; anything else is unreadable
+            continue
+        else:
+            unreadable.append(rel)
+    return files, unreadable
 
 
 def main() -> int:
@@ -56,8 +80,14 @@ def main() -> int:
 
     all_ok &= _run("Audit Repro SHA-256 Tamper Lock", [py, "tests/audit_lock.py", "check"])
 
-    files_to_scan = _collect_repo_files()
-    all_ok &= _run("Privacy & Secret Leak Scan", [py, "tests/privacy_scan.py", *files_to_scan])
+    files_to_scan, unreadable_files = _collect_repo_files()
+    if unreadable_files:
+        print("\n=== [CI GATE] Privacy & Secret Leak Scan ===")
+        for bad in unreadable_files:
+            print(f"[FAIL] Listed repository file could not be opened: {bad}")
+        all_ok = False
+    else:
+        all_ok &= _run("Privacy & Secret Leak Scan", [py, "tests/privacy_scan.py", *files_to_scan])
 
     openshell_bin = shutil.which("openshell")
     policies = sorted((ROOT / "openshell").glob("*.yaml"))
@@ -68,7 +98,7 @@ def main() -> int:
         print("\n=== [CI GATE] OpenShell Policy Lint ===")
         print("[SKIP] openshell CLI not on PATH")
 
-    all_ok &= _run("Pytest Suite", [py, "-m", "pytest", "-v"])
+    all_ok &= _run("Pytest Suite", [py, "-m", "pytest", "-c", "pytest.ini", "-v"])
 
     if args.fuzz:
         all_ok &= _run(

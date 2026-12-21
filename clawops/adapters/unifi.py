@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from clawops.adapters.base import HealthStatus, TargetHealth
+from clawops.adapters.base import HealthStatus, TargetHealth, bounded_get_json
 from clawops.config import UnifiTargetConfig
 
 
@@ -45,6 +45,7 @@ class UnifiAdapter:
                 verify=self.target.verify_tls,
                 headers=self._headers(),
                 timeout=8.0,
+                trust_env=False,
             ),
             True,
         )
@@ -53,9 +54,9 @@ class UnifiAdapter:
         """Poll UniFi Dual-WAN health; missing WAN data or traffic on WAN2 is never PRIMARY_HEALTHY."""
         client, owns_client = self._get_client()
         try:
-            resp = client.get(f"/proxy/network/api/s/{self.target.site}/stat/health")
-            resp.raise_for_status()
-            body = resp.json()
+            status_code, body = bounded_get_json(client, f"/proxy/network/api/s/{self.target.site}/stat/health")
+            if status_code >= 400:
+                raise httpx.HTTPStatusError(f"HTTP {status_code}", request=httpx.Request("GET", self.target.url), response=httpx.Response(status_code))
             subsystems = body.get("data") if isinstance(body, dict) else None
             if not isinstance(subsystems, list):
                 return TargetHealth(
@@ -131,6 +132,9 @@ class UnifiAdapter:
                 packet_loss = 0.0
             isp_name = str(wan_entry.get("isp_name") or wan_entry.get("isp_organization") or "primary-isp")
             logs: list[str] = [str(line) for line in wan_entry.get("recent_logs", [])]
+            # Keep device-chosen strings (isp_name, raw active_wan) in logs so they are scrubbed
+            # and fenced inside <UNTRUSTED_TELEMETRY>, never embedded raw in trusted summaries.
+            logs.append(f"unifi wan telemetry: active_wan={active_wan[:64]} isp={isp_name[:80]}")
 
             # Audit #6 D6b: traffic on WAN2 (even if wan1_up is True) is BACKUP_FAILOVER, not PRIMARY_HEALTHY
             on_backup_wan = active_wan.upper() != self.target.wan1_name.upper()
@@ -143,7 +147,7 @@ class UnifiAdapter:
                 wan_state = WanState.BACKUP_FAILOVER
                 status = HealthStatus.DEGRADED
                 summary = (
-                    f"FAILOVER active on {active_wan} ({isp_name}) "
+                    f"FAILOVER active on backup WAN "
                     f"latency={latency_ms:.1f}ms loss={packet_loss:.1f}% — updates deferred"
                 )
             elif (
@@ -152,11 +156,11 @@ class UnifiAdapter:
             ):
                 wan_state = WanState.DEGRADED
                 status = HealthStatus.DEGRADED
-                summary = f"{active_wan} degraded: latency={latency_ms:.1f}ms loss={packet_loss:.1f}%"
+                summary = f"primary WAN degraded: latency={latency_ms:.1f}ms loss={packet_loss:.1f}%"
             else:
                 wan_state = WanState.PRIMARY_HEALTHY
                 status = HealthStatus.HEALTHY
-                summary = f"{active_wan} healthy ({isp_name}) latency={latency_ms:.1f}ms loss={packet_loss:.1f}%"
+                summary = f"primary WAN healthy: latency={latency_ms:.1f}ms loss={packet_loss:.1f}%"
 
             return TargetHealth(
                 target_id=self.target.name,
@@ -179,7 +183,8 @@ class UnifiAdapter:
                 target_id=self.target.name,
                 source="unifi",
                 status=HealthStatus.UNKNOWN,
-                summary=f"unreachable: {exc}",
+                summary="unifi unreachable",
+                logs=[f"unifi poll error: {type(exc).__name__}: {str(exc)[:200]}"],
                 metrics={"wan_state": WanState.UNKNOWN.value},
             )
         finally:

@@ -206,3 +206,61 @@ def test_package_installer_detects_broken_service_config_and_rolls_back() -> Non
 
     assert is_lan_or_tailnet_bind_address("192.168.1.50") is True  # privacy-ok
     assert is_lan_or_tailnet_bind_address("0.0.0.0") is False
+
+
+def test_redteam_r3_node_agent_maintenance_token_split_and_downgrade_refusal() -> None:
+    """Round-3 regression:
+    - When maintenance_token is configured, the read-only bearer_token can call /v1/health and
+      /v1/diagnose, but gets 401 on /v1/maintenance/* while maintenance_token works on both.
+    - /v1/maintenance/upgrade refuses explicit version downgrades with HTTP 409.
+    """
+    read_tok = "read-only-token-123456"  # privacy-ok
+    maint_tok = "maint-only-token-987654"  # privacy-ok
+    read_hdr = {"Authorization": f"Bearer {read_tok}"}
+    maint_hdr = {"Authorization": f"Bearer {maint_tok}"}
+
+    pkgs = {"htop": "3.2.0"}
+
+    def fake_apt(cmd: list[str]) -> tuple[int, str]:
+        if cmd[0] == "dpkg-query":
+            return 0, f"install ok installed|{pkgs['htop']}"
+        if cmd[:2] == ["apt-get", "install"]:
+            pkgs["htop"] = cmd[-1].split("=", 1)[1]
+            return 0, "ok"
+        return 0, "ok"
+
+    app = create_node_agent_app(
+        NodeAgentPolicy(
+            node_name="vps-split",
+            allowlisted_services={"nginx"},
+            allowlisted_packages={"htop"},
+            allowlisted_upgrades={"htop"},
+            bearer_token=read_tok,
+            maintenance_token=maint_tok,
+        ),
+        diagnose_fn=lambda u: [f"{u} ok"],
+        restart_fn=lambda s: (True, f"restarted {s}"),
+        package_runner=PackageInstallerRunner(pkg_manager="apt-get", run_fn=fake_apt),
+    )
+
+    with TestClient(app) as client:
+        # Read token allowed for read endpoints, blocked (401) for maintenance endpoints
+        assert client.get("/v1/health", headers=read_hdr).status_code == 200
+        assert client.get("/v1/diagnose", params={"unit": "nginx"}, headers=read_hdr).status_code == 200
+        assert client.post("/v1/maintenance/restart", json={"service": "nginx"}, headers=read_hdr).status_code == 401
+        assert client.post("/v1/maintenance/install", json={"package": "htop", "dry_run": True}, headers=read_hdr).status_code == 401
+        assert client.post("/v1/maintenance/upgrade", json={"target": "htop", "to_version": "3.3.0"}, headers=read_hdr).status_code == 401
+
+        # Maintenance token works on both read and maintenance endpoints
+        assert client.get("/v1/health", headers=maint_hdr).status_code == 200
+        assert client.post("/v1/maintenance/restart", json={"service": "nginx"}, headers=maint_hdr).status_code == 200
+
+        # Explicit downgrade 3.2.0 -> 1.0.0 is refused with 409 Conflict
+        r_down = client.post("/v1/maintenance/upgrade", json={"target": "htop", "to_version": "1.0.0"}, headers=maint_hdr)
+        assert r_down.status_code == 409
+        assert pkgs["htop"] == "3.2.0"
+
+        # Forward upgrade 3.2.0 -> 3.3.0 succeeds
+        r_up = client.post("/v1/maintenance/upgrade", json={"target": "htop", "to_version": "3.3.0"}, headers=maint_hdr)
+        assert r_up.status_code == 200
+        assert pkgs["htop"] == "3.3.0"

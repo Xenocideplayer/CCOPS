@@ -7,10 +7,15 @@ RUN apt-get update \
     && useradd -m -u 1000 -g 1000 -s /bin/bash clawops
 
 WORKDIR /app
-COPY pyproject.toml README.md /app/
+COPY pyproject.toml uv.lock README.md /app/
 COPY clawops /app/clawops
 
-RUN pip install --no-cache-dir .
+# Pin uv and install strictly from the checked-in uv.lock (no unlocked PyPI resolution)
+RUN pip install --no-cache-dir "uv==0.5.24" \
+    && uv export --frozen --no-dev --no-hashes --format requirements-txt > /tmp/requirements.txt \
+    && pip install --no-cache-dir -r /tmp/requirements.txt \
+    && pip install --no-cache-dir --no-deps . \
+    && rm -f /tmp/requirements.txt
 
 USER 1000:1000
 WORKDIR /sandbox

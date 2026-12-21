@@ -175,17 +175,19 @@ class AtomicSelfUpdater:
         return True, f"verified syntax for {len(py_files)} module(s)"
 
     def _resolve_remote_head(self, repo_url: str, branch: str) -> str:
+        target_ref = f"refs/heads/{branch}"
         proc = subprocess.run(
-            ["git", "ls-remote", "--", repo_url, f"refs/heads/{branch}"],
+            ["git", "ls-remote", "--", repo_url, target_ref],
             capture_output=True,
             text=True,
             timeout=self._git_timeout_s,
             check=True,
         )
-        lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
-        if not lines:
-            raise RuntimeError(f"branch '{branch}' not found in {_redact_err(repo_url)}")
-        return lines[0].split()[0][:12]
+        for ln in proc.stdout.splitlines():
+            parts = ln.strip().split()
+            if len(parts) >= 2 and parts[1] == target_ref:
+                return parts[0][:12]
+        raise RuntimeError(f"branch '{branch}' not found in {_redact_err(repo_url)}")
 
     def _stage_revision(self, repo_url: str, branch: str, revision: str) -> Path:
         """Clone into a temp dir first (U5), checkout exact resolved revision (U1), then place atomically."""
@@ -259,6 +261,17 @@ class AtomicSelfUpdater:
                     shutil.rmtree(tmp_stage, ignore_errors=True)
                     return final_dir
                 shutil.rmtree(final_dir)
+            # Preserve local operator config (config/clawops.local.yaml) across atomic release swaps
+            if self.current_link.is_symlink():
+                prev_cfg = self.current_link.resolve() / "config" / "clawops.local.yaml"
+                dst_cfg = tmp_stage / "config" / "clawops.local.yaml"
+                if prev_cfg.is_file() and not prev_cfg.is_symlink() and not dst_cfg.exists():
+                    dst_cfg.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(prev_cfg, dst_cfg)
+                    try:
+                        os.chmod(dst_cfg, 0o600)
+                    except OSError:
+                        pass
             tmp_stage.rename(final_dir)
             return final_dir
         except Exception:
