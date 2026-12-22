@@ -112,7 +112,7 @@ r.fix_power_range = S.convertPowerText('PSU 500-750 W', 'kw') === 'PSU 0.5-0.75 
 r.fix_bytes_rollover = S.bytes(1048575, 'binary').unit === 'MiB' && S.bytes(999999, 'decimal').unit === 'MB' && S.bytes(1023, 'binary').unit === 'B';
 r.fix_hours_singular = S.duration(3600, 'hours') === '1 hour' && S.duration(0, 'hours') === '0 hours' && S.duration(7200, 'hours') === '2 hours';
 r.fix_duration_gap = S.duration(86400 + 300, 'short') === '1d' && S.duration(86400 + 7200, 'short') === '1d 2h' && S.duration(3605, 'short') === '1h';
-r.mask_ipv6 = S.maskAddress('host fe80::1ff:fe23:4567:890a up') === 'host fe80:••• up' && S.maskAddress('2001:db8::1') === '2001:•••';
+r.mask_ipv6 = S.maskAddress('host fe80::1ff:fe23:4567:890a up') === 'host fe80:••• up' && S.maskAddress('2001:db8::1') === '2001:•••';  // privacy-ok
 r.mask_mac = S.maskAddress('mac aa:bb:cc:dd:ee:ff ok') === 'mac aa:••• ok'; // privacy-ok
 r.mask_leaves_times_alone = S.maskAddress('updated 12:05:09 and 10:11') === 'updated 12:05:09 and 10:11' && S.maskAddress('ratio 3:2') === 'ratio 3:2';
 r.mask_idempotent = S.maskAddress(S.maskAddress('10.1.2.3 fe80::1')) === S.maskAddress('10.1.2.3 fe80::1'); // privacy-ok

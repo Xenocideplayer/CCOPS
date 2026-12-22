@@ -216,7 +216,9 @@ def test_gui_output_is_scrubbed(client):
     c, q = client
     with pytest.raises(ApprovalError):                       # hidden characters or secrets: never queued
         q.request("echo \x1b[31mhi 'Bearer abcdefghijklmnopqrstuvwxyz0123'", "s\x07", "n", "dangerous", "fail_closed")
-    q.request("echo hi", "s\x07", "n", "dangerous", "fail_closed")     # a scope with a control character is still cleaned for display
+    with pytest.raises(ApprovalError):                       # the same goes for the scope and the target
+        q.request("echo hi", "s\x07", "n", "dangerous", "fail_closed")
+    q.request("echo hi", "s", "n", "dangerous", "fail_closed")
     text = str(c.get("/api/approvals", headers=H).json())
     assert "\x1b" not in text and "\x07" not in text
 

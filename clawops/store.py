@@ -62,6 +62,15 @@ CREATE INDEX IF NOT EXISTS idx_deployments_ts ON deployments(ts DESC);
 """
 
 
+_DEFAULT_REDACTION: Any = None
+
+
+def set_default_redaction(cfg: Any) -> None:
+    """Use the operator's redaction settings (custom literals included) for everything the store writes down."""
+    global _DEFAULT_REDACTION
+    _DEFAULT_REDACTION = cfg
+
+
 class StateStore:
     """Zero-dependency local SQLite WAL database + rotating JSONL audit log."""
 
@@ -109,20 +118,25 @@ class StateStore:
             return
         if self.events_path.stat().st_size < self.max_jsonl_bytes:
             return
-        for idx in range(self.max_jsonl_backups - 1, 0, -1):
-            src = self.data_dir / f"events.jsonl.{idx}"
-            dst = self.data_dir / f"events.jsonl.{idx + 1}"
-            if src.exists():
-                src.replace(dst)
-        self.events_path.replace(self.data_dir / "events.jsonl.1")
+        try:
+            for idx in range(self.max_jsonl_backups - 1, 0, -1):
+                src = self.data_dir / f"events.jsonl.{idx}"
+                dst = self.data_dir / f"events.jsonl.{idx + 1}"
+                if src.exists():
+                    src.replace(dst)
+            self.events_path.replace(self.data_dir / "events.jsonl.1")
+        except OSError:
+            # On Windows a file held open elsewhere cannot be renamed. Keep writing to it and rotate next time: a full
+            # log must never stop a decision from being recorded (an approval would otherwise be burned half-way).
+            return
 
-    @staticmethod
-    def _clean(payload: Any) -> Any:
+    def _clean(self, payload: Any) -> Any:
         """Redact and bound everything before it is written down (logs, events, action details)."""
         from clawops.scrubber import redact_text            # local import: scrubber must not depend on the store
 
         from urllib.parse import unquote
 
+        cfg = getattr(self, "redaction", None) or _DEFAULT_REDACTION
         budget = [100]                                        # strings per event: the work stays bounded however it is shaped
 
         def clean(value: Any) -> Any:
@@ -137,9 +151,9 @@ class StateStore:
                     if again == decoded:
                         break
                     decoded = again
-                if decoded != value and redact_text(decoded)[1]:
+                if decoded != value and redact_text(decoded, cfg)[1]:
                     value = decoded
-                return redact_text(value)[0]
+                return redact_text(value, cfg)[0]
             if isinstance(value, dict):
                 return {clean(str(k))[:200]: clean(v) for k, v in value.items()}
             if isinstance(value, (list, tuple)):

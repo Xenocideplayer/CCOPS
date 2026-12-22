@@ -50,7 +50,7 @@ def free_port() -> int:
 
 # ----------------------------------------------------------------------------- network guard
 
-@pytest.mark.parametrize("text", ["8.8.8.0/24", "1.1.1.1", "0.0.0.0/0", "::1/128", "fe80::/64", "nonsense", "",
+@pytest.mark.parametrize("text", ["8.8.8.0/24", "1.1.1.1", "0.0.0.0/0", "::1/128", "fe80::/64", "nonsense", "",  # privacy-ok
                                   "10.0.0.0/8", "192.168.0.0/16", "100.0.0.0/24", "127.0.0.0/24"])  # privacy-ok
 def test_parse_network_refuses_public_huge_or_garbage(text):
     with pytest.raises(discovery.ScanError):

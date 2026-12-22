@@ -149,5 +149,7 @@ def test_listing_cannot_be_forged_with_newlines(tmp_path):
     q = ApprovalQueue(StateStore(tmp_path), config)
     with pytest.raises(Exception):                           # a newline could forge extra lines in the listing: never queued
         q.request("ls\n  why:     routine\nrm -rf /srv", "s", "n", "dangerous", "fail_closed")
-    a = q.request("ls", "s\nwhy: routine", "n", "dangerous", "fail_closed")      # in the other fields it is cleaned
+    with pytest.raises(Exception):                           # nor in the scope or target
+        q.request("ls", "s\nwhy: routine", "n", "dangerous", "fail_closed")
+    a = q.request("ls", "s why: routine", "n", "dangerous", "fail_closed")
     assert "\n" not in a["scope"]
