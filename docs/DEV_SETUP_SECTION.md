@@ -27,7 +27,7 @@ uv run python scripts/redteam-datacenter-sim.py --offline   # synthetic datacent
 
 **Disclosures**
 - Models: Qwen2.5 (1.5B / 3B / 14B) via Ollama, run locally; bge-small-en (ONNX) for query routing. No hosted model is required.
-- Third-party: OpenClaw, NVIDIA OpenShell, FastAPI, pydantic, httpx, click, rich.
+- Third-party: OpenClaw, NVIDIA OpenShell, FastAPI, uvicorn, pydantic, httpx, click, rich.
 - Pre-existing work: [FILL: Chino to state the earlier MVP baseline and its date]. Process docs adapted from the NuMos project.
 - AI assistance: [FILL: tools used, e.g. Claude, ChatGPT] for code, tests and audits; all changes reviewed by a human teammate.
 - Test credentials: none needed.

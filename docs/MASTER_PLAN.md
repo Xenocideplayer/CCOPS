@@ -14,7 +14,7 @@ ClawOps separates **observation**, **semantic gating**, **sandbox enforcement**,
 ```mermaid
 flowchart TD
     subgraph L1["Layer 1 - Operator & Lifecycle"]
-        DISC["Discord Bot: Chat, Alerts, Approvals"]
+        DISC["Discord Bot: Chat, Alerts (approvals planned)"]
         TUI["Rich Live TUI: clawops tui"]
         UPD["Atomic Self-Updater: Symlink Swap + Policy Lint + Rollback"]
     end
@@ -140,7 +140,7 @@ Every proposed command in `"auto"` mode passes through `clawops/gatekeeper.py` b
    - Fast-path **`safe`** (`0` LLM tokens): exact allowlisted read-only diagnostics (`uptime`, `df -h`, `zpool status`, `systemctl status <allowed-unit>`).
 2. **Stage 2 — Local CPU Semantic Judge (`qwen2.5:3b`, `num_gpu: 0`, `keep_alive: 60s`):**
    - Evaluates ambiguous commands inside `<PROPOSED_COMMAND>` tags against the declared task scope and returns strict JSON: `{"verdict": "safe" | "dangerous" | "out_of_scope", "reason": "..."}`.
-   - **Fail-Closed:** Any timeout, malformed JSON, or offline Ollama → **`dangerous`** (queues explicit Discord approval).
+   - **Fail-Closed:** Any timeout, malformed JSON, or offline Ollama → **`dangerous`** (a human may queue it with `gate --request-approval`; nothing queues automatically).
 3. **Stage 3 — Hard Outer Wall (NVIDIA OpenShell + `clawops-node`):**
    - Even commands marked `safe` execute strictly inside OpenShell Landlock/L7 confinement or via `clawops-node`'s typed REST API.
 
