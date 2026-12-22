@@ -123,7 +123,7 @@ def test_the_scan_catches_what_it_used_to_miss(tmp_path):
         "b.txt": "host 192.168.1.41\n".encode("utf-16"),                # privacy-ok
         "c.db": b"SQLite format 3\x00",
         "d.txt": ("tok github_pat_" + "A" * 30 + "\n").encode(),
-        "e.txt": b"-----BEGIN PRIVATE KEY-----\n",
+        "e.txt": b"-----BEGIN PRIVATE KEY-----\n",  # privacy-ok
         "f.txt": "addr fd7a:115c:a1e0::1\n".encode(),                  # privacy-ok
         "g.txt": "mac 0011.2233.4455\n".encode(),                       # privacy-ok
     }
