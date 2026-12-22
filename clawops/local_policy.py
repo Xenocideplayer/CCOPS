@@ -119,10 +119,14 @@ def build_openshell_policy(config: ClawOpsConfig, *, lockdown: bool = False) -> 
     for idx, pve in enumerate(config.proxmox_targets):
         host, port, ips = _parse_endpoint(pve.url)
         rules: list[dict[str, Any]] = [
+            {"allow": {"method": "GET", "path": "/api2/json/cluster/status"}},
+            {"allow": {"method": "GET", "path": "/api2/json/cluster/resources"}},
             {"allow": {"method": "GET", "path": "/api2/json/nodes/*/status"}},
             {"allow": {"method": "GET", "path": "/api2/json/nodes/*/disks/zfs"}},
             {"allow": {"method": "GET", "path": "/api2/json/nodes/*/apt/update"}},
             {"allow": {"method": "GET", "path": "/api2/json/nodes/*/syslog"}},
+            {"allow": {"method": "GET", "path": "/api2/json/nodes/*/lxc/*/interfaces"}},
+            {"allow": {"method": "GET", "path": "/api2/json/nodes/*/qemu/*/config"}},
         ]
         if pve.canary_service_url:
             rules.append({"allow": {"method": "GET", "path": "/canary/**"}})
@@ -226,6 +230,33 @@ def build_openshell_policy(config: ClawOpsConfig, *, lockdown: bool = False) -> 
             "endpoints": [_endpoint_block(host, port, ips, rules)],
             "binaries": list(_DEFAULT_BINARIES),
         }
+
+    # 5b. Generic HTTP/HTTPS targets — STRICTLY GET-ONLY reachability probes (normal & lockdown)
+    for idx, gen in enumerate(config.generic_targets):
+        endpoints: list[dict[str, Any]] = []
+        seen_ep: set[tuple[str, int]] = set()
+        for probe in gen.probes:
+            if probe.kind != "http" or not probe.url:
+                continue
+            host, port, ips = _parse_endpoint(probe.url)
+            if (host, port) in seen_ep:
+                continue
+            seen_ep.add((host, port))
+            endpoints.append(
+                _endpoint_block(
+                    host,
+                    port,
+                    ips,
+                    [{"allow": {"method": "GET", "path": "/**"}}],
+                )
+            )
+        if endpoints:
+            key = f"generic_{idx}_{_slug(gen.name)}"
+            net[key] = {
+                "name": key.replace("_", "-"),
+                "endpoints": endpoints,
+                "binaries": list(_DEFAULT_BINARIES),
+            }
 
     # 6. Local Ollama Inference
     o_host, o_port, o_ips = _parse_endpoint(config.ollama.url)

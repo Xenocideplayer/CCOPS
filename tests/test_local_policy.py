@@ -142,3 +142,37 @@ def test_local_policy_emits_scoped_template_clone_and_revokes_on_lockdown(tmp_pa
         p.write_text(render_policy_yaml(cfg, lockdown=False), encoding="utf-8")
         proc = subprocess.run([openshell_bin, "policy", "lint", str(p)], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_local_policy_emits_get_only_rules_for_generic_http_targets(tmp_path: Path) -> None:
+    """Generic HTTP/HTTPS targets receive strictly GET-only OpenShell egress rules in both normal
+    and lockdown modes, passing real openshell policy lint."""
+    from clawops.config import GenericProbeConfig, GenericTargetConfig
+
+    cfg = ClawOpsConfig(
+        generic_targets=[
+            GenericTargetConfig(
+                name="home-assistant",
+                host="ha.lab.internal",
+                kind="smart-home",
+                probes=[
+                    GenericProbeConfig(kind="http", url="http://ha.lab.internal:8123/", required=True),
+                    GenericProbeConfig(kind="tcp", port=22, required=False),
+                ],
+            )
+        ]
+    )
+    for lockdown in (False, True):
+        rendered = render_policy_yaml(cfg, lockdown=lockdown)
+        doc = yaml.safe_load(rendered)
+        assert "generic_0_home_assistant" in doc["network_policies"]
+        eps = doc["network_policies"]["generic_0_home_assistant"]["endpoints"]
+        assert len(eps) == 1
+        assert eps[0]["port"] == 8123
+        assert eps[0]["rules"] == [{"allow": {"method": "GET", "path": "/**"}}]
+        openshell_bin = shutil.which("openshell")
+        if openshell_bin:
+            p = tmp_path / f"policy.gen.{lockdown}.yaml"
+            p.write_text(rendered, encoding="utf-8")
+            proc = subprocess.run([openshell_bin, "policy", "lint", str(p)], capture_output=True, text=True, check=False)
+            assert proc.returncode == 0, proc.stdout + proc.stderr

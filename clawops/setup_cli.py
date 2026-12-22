@@ -11,14 +11,70 @@ import yaml
 from rich.console import Console
 from rich.table import Table
 
-from clawops import discovery
+from clawops import discovery, gateway_discovery
 from clawops.config import ClawOpsConfig, _StrictLoader
 
 DEFAULT_CONFIG = Path("config/clawops.local.yaml")
 console = Console()
 
 
-def _scan(network: str | None, *, existing: set[str] | None = None) -> discovery.ScanResult:
+def _scan(
+    network: str | None,
+    *,
+    existing: set[str] | None = None,
+    err_progress: bool = False,
+    use_gateway: bool = False,
+    save_gateway_key: bool = False,
+    proxmox_url: str | None = None,
+    use_proxmox: bool = False,
+) -> tuple[
+    discovery.ScanResult,
+    gateway_discovery.GatewayInfo | None,
+    gateway_discovery.GatewayTopology | None,
+    gateway_discovery.ProxmoxClusterTopology | None,
+]:
+    gw = gateway_discovery.probe_gateway()
+    topo: gateway_discovery.GatewayTopology | None = None
+    pve_topo: gateway_discovery.ProxmoxClusterTopology | None = None
+    if gw is not None:
+        click.echo(
+            f"Gateway detected: {gw.ip} — {gw.label}"
+            + (" (topology discovery supported)" if gw.supported_topology else ""),
+            err=err_progress,
+        )
+        if gw.supported_topology and gw.vendor == "unifi":
+            api_key = gateway_discovery.resolve_secret(gw.default_secret_env)
+            if not api_key and (use_gateway or save_gateway_key):
+                api_key = click.prompt(
+                    f"Enter read-only {gw.label} API key ({gw.default_secret_env})",
+                    hide_input=True,
+                    default="",
+                    show_default=False,
+                    err=err_progress,
+                ).strip()
+                if api_key and (save_gateway_key or click.confirm(
+                    f"Save {gw.default_secret_env} securely to {gateway_discovery.DEFAULT_SECRETS_FILE} (chmod 600)?",
+                    default=True,
+                    err=err_progress,
+                )):
+                    gateway_discovery.save_secret(gw.default_secret_env, api_key)
+                    click.echo(f"  Saved {gw.default_secret_env} to {gateway_discovery.DEFAULT_SECRETS_FILE} (0600).", err=err_progress)
+            if api_key and (use_gateway or save_gateway_key or os.environ.get(gw.default_secret_env)):
+                try:
+                    topo = gateway_discovery.query_unifi_topology(gw, api_key)
+                    click.echo(
+                        f"  Gateway inventory: {topo.client_count} clients, {topo.infra_count} infra devices"
+                        + (f", local domain={topo.local_domain}" if topo.local_domain else ""),
+                        err=err_progress,
+                    )
+                except Exception as exc:
+                    click.echo(f"  Gateway topology query skipped ({type(exc).__name__}); continuing with LAN scan.", err=err_progress)
+            elif not use_gateway:
+                click.echo(
+                    f"  Tip: pass --gateway (or set {gw.default_secret_env}) to pull hostnames, local domain & manufacturer hints from {gw.label}.",
+                    err=err_progress,
+                )
+
     net = network or discovery.detect_network()
     if not net:
         raise click.ClickException("Could not work out your network. Pass one, for example --network 192.168.1.0/24.")  # privacy-ok
@@ -26,15 +82,91 @@ def _scan(network: str | None, *, existing: set[str] | None = None) -> discovery
         discovery.parse_network(net)
     except discovery.ScanError as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo(f"Scanning {net}. This only checks a few ports and reads public front pages. It never logs in.")
+    click.echo(
+        f"Scanning {net}. This only checks a few ports and reads public front pages. It never logs in.",
+        err=err_progress,
+    )
     last = {"phase": ""}
 
     def progress(phase: str, done: int, total: int) -> None:
         if phase != last["phase"]:
             last["phase"] = phase
-            click.echo(f"  {phase}...")
+            click.echo(f"  {phase}...", err=err_progress)
 
-    return discovery.scan(net, progress=progress, monitored_hosts=existing or set())
+    combined_hints: dict[str, dict[str, str]] = topo.discovery_hints() if topo else {}
+    res = discovery.scan(
+        net,
+        progress=progress,
+        monitored_hosts=existing or set(),
+        gateway_ip=gw.ip if gw else "",
+        gateway_hints=combined_hints,
+    )
+
+    # Optional Proxmox cluster pass: log into ONE node (read-only PVEAuditor token) to map the
+    # entire clustered datacenter (all linked nodes, VMs, LXCs -> LAN IPs, and OS templates).
+    seed_pve = proxmox_url or next((d.entry["url"] for d in res.devices if d.kind == "proxmox"), None)
+    if seed_pve and (use_proxmox or proxmox_url or (
+        gateway_discovery.resolve_secret("PROXMOX_TOKEN_ID") and gateway_discovery.resolve_secret("PROXMOX_TOKEN_SECRET")
+    )):
+        tok_id = gateway_discovery.resolve_secret("PROXMOX_TOKEN_ID")
+        tok_sec = gateway_discovery.resolve_secret("PROXMOX_TOKEN_SECRET")
+        if (not tok_id or not tok_sec) and (use_proxmox or proxmox_url):
+            tok_id = click.prompt(
+                f"Enter read-only Proxmox API token ID for {seed_pve} (e.g. monitor@pve!ro)",
+                default=tok_id,
+                err=err_progress,
+            ).strip()
+            tok_sec = click.prompt(
+                "Enter Proxmox API token secret (PROXMOX_TOKEN_SECRET)",
+                hide_input=True,
+                default="",
+                show_default=False,
+                err=err_progress,
+            ).strip()
+            if tok_id and tok_sec and (save_gateway_key or click.confirm(
+                f"Save Proxmox read-only token securely to {gateway_discovery.DEFAULT_SECRETS_FILE} (chmod 600)?",
+                default=True,
+                err=err_progress,
+            )):
+                gateway_discovery.save_secret("PROXMOX_TOKEN_ID", tok_id)
+                gateway_discovery.save_secret("PROXMOX_TOKEN_SECRET", tok_sec)
+        if tok_id and tok_sec:
+            try:
+                pve_topo = gateway_discovery.query_proxmox_cluster_topology(
+                    seed_pve,
+                    tok_id,
+                    tok_sec,
+                    mac_to_ip=topo.mac_to_ip if topo else None,
+                )
+                mapped_count = sum(1 for g in pve_topo.guests if g.ips)
+                cname = pve_topo.cluster_name or "standalone"
+                click.echo(
+                    f"  Proxmox datacenter ({cname}): {len(pve_topo.nodes)} node(s), "
+                    f"{len(pve_topo.guests)} VM/LXC(s) ({mapped_count} matched to LAN IPs), "
+                    f"{len(pve_topo.templates)} OS template(s).",
+                    err=err_progress,
+                )
+                if pve_topo.permission_warning:
+                    click.echo(f"  WARNING: {pve_topo.permission_warning}", err=err_progress)
+                # Merge Proxmox cluster node + VM/LXC hints onto discovered devices
+                pve_hints = pve_topo.discovery_hints()
+                merged = {**combined_hints, **pve_hints}
+                if pve_hints:
+                    res = discovery.scan(
+                        net,
+                        monitored_hosts=existing or set(),
+                        gateway_ip=gw.ip if gw else "",
+                        gateway_hints=merged,
+                    )
+            except Exception as exc:
+                click.echo(f"  Proxmox cluster query skipped ({type(exc).__name__}); keeping LAN scan results.", err=err_progress)
+    elif seed_pve and not use_proxmox:
+        click.echo(
+            "  Tip: pass --proxmox (or set PROXMOX_TOKEN_ID/PROXMOX_TOKEN_SECRET) to discover all linked cluster nodes and map VMs/LXCs to their IPs.",
+            err=err_progress,
+        )
+
+    return res, gw, topo, pve_topo
 
 
 def _table(devices: list[discovery.Device]) -> Table:
@@ -99,16 +231,76 @@ def _write_atomic(path: Path, text: str) -> None:
                 pass
 
 
+def _unpack_scan(raw: object) -> tuple[
+    discovery.ScanResult,
+    gateway_discovery.GatewayInfo | None,
+    gateway_discovery.GatewayTopology | None,
+    gateway_discovery.ProxmoxClusterTopology | None,
+]:
+    if isinstance(raw, tuple):
+        return raw  # type: ignore[return-value]
+    return raw, None, None, None  # type: ignore[return-value]
+
+
 def register(main: click.Group) -> None:
     @main.command("discover")
     @click.option("--network", default=None, help="Range to scan, for example 192.168.1.0/24. Default: your own /24.")  # privacy-ok
-    @click.option("--json", "as_json", is_flag=True, help="Print the findings as JSON.")
-    def discover(network: str | None, as_json: bool) -> None:
+    @click.option("--gateway", "use_gateway", is_flag=True, help="Query supported gateway (e.g. UniFi OS) read-only for domain, VLANs & device hints.")
+    @click.option("--proxmox", "use_proxmox", is_flag=True, help="Query one Proxmox host read-only to map all cluster nodes, VMs, LXCs -> IPs, and templates.")
+    @click.option("--proxmox-url", default=None, help="Explicit seed Proxmox URL (e.g. https://192.168.1.9:8006).")  # privacy-ok
+    @click.option("--save-gateway-key", is_flag=True, help="Prompt and save read-only API keys to ~/.config/clawops/secrets.env (chmod 600).")
+    @click.option("--json", "as_json", is_flag=True, help="Print the findings as pure JSON on stdout.")
+    def discover(
+        network: str | None,
+        use_gateway: bool,
+        use_proxmox: bool,
+        proxmox_url: str | None,
+        save_gateway_key: bool,
+        as_json: bool,
+    ) -> None:
         """Find devices on your network and say how each would be monitored. Changes nothing."""
-        result = _scan(network)
+        result, gw, topo, pve_topo = _unpack_scan(
+            _scan(
+                network,
+                err_progress=as_json,
+                use_gateway=use_gateway,
+                save_gateway_key=save_gateway_key,
+                proxmox_url=proxmox_url,
+                use_proxmox=use_proxmox,
+            )
+        )
         if as_json:
             import json
-            click.echo(json.dumps({"network": result.network, "devices": [d.public() for d in result.devices]}, indent=2))
+            payload: dict = {"network": result.network, "devices": [d.public() for d in result.devices]}
+            if gw is not None:
+                payload["gateway"] = {
+                    "ip": gw.ip,
+                    "vendor": gw.vendor,
+                    "label": gw.label,
+                    "supported_topology": gw.supported_topology,
+                }
+            if topo is not None:
+                payload["local_domain"] = topo.local_domain
+                payload["subnets"] = topo.subnets
+            if pve_topo is not None:
+                payload["proxmox_cluster"] = {
+                    "cluster_name": pve_topo.cluster_name,
+                    "quorate": pve_topo.quorate,
+                    "nodes": [{"name": n.name, "ip": n.ip, "online": n.online} for n in pve_topo.nodes],
+                    "guests": [
+                        {
+                            "vmid": g.vmid,
+                            "type": g.guest_type,
+                            "name": g.name,
+                            "node": g.node,
+                            "status": g.status,
+                            "ips": g.ips,
+                        }
+                        for g in pve_topo.guests
+                    ],
+                    "templates": [{"vmid": t.vmid, "name": t.name, "node": t.node} for t in pve_topo.templates],
+                }
+            click.echo(json.dumps(payload, indent=2))
             return
         console.print(_table(result.devices))
         click.echo(f"{len(result.devices)} devices found among {result.hosts_scanned} addresses in {result.seconds}s.")
@@ -116,11 +308,20 @@ def register(main: click.Group) -> None:
 
     @main.command("setup")
     @click.option("--network", default=None, help="Range to scan. Default: your own /24.")
+    @click.option("--gateway", "use_gateway", is_flag=True, help="Use gateway-assisted topology discovery (e.g. UniFi OS read-only API).")
+    @click.option("--proxmox", "use_proxmox", is_flag=True, help="Query one Proxmox node read-only to map all cluster nodes & VMs/LXCs.")
     @click.option("--yes", "assume_yes", is_flag=True, help="Monitor every new device found without asking.")
     @click.option("--output", type=click.Path(path_type=Path), default=None,
                   help=f"Config file to create or extend (default: {DEFAULT_CONFIG}).")
     @click.pass_context
-    def setup(ctx: click.Context, network: str | None, assume_yes: bool, output: Path | None) -> None:
+    def setup(
+        ctx: click.Context,
+        network: str | None,
+        use_gateway: bool,
+        use_proxmox: bool,
+        assume_yes: bool,
+        output: Path | None,
+    ) -> None:
         """Guided setup: scan, choose devices, write (or extend) your local config."""
         out = output or ctx.obj.get("config_path") or DEFAULT_CONFIG
         existing: dict = {}
@@ -137,7 +338,9 @@ def register(main: click.Group) -> None:
                 raise click.ClickException(f"{out} exists but is not a valid config ({type(exc).__name__}). Fix or move it first.") from exc
         else:
             known = set()
-        result = _scan(network, existing=known)
+        result, _gw, _topo, _pve = _unpack_scan(
+            _scan(network, existing=known, use_gateway=use_gateway, use_proxmox=use_proxmox)
+        )
         if not result.devices:
             click.echo("No devices answered. Check the network range and that you are on that network.")
             return

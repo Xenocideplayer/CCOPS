@@ -51,10 +51,15 @@ _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # What each kind is monitored as, who needs which credentials, and a one-line hint.
 KIND_LABELS = {
+    "control-node": "This machine (ClawOps control node)",
     "proxmox": "Proxmox VE host",
+    "proxmox-vm": "Proxmox VM",
+    "proxmox-lxc": "Proxmox LXC container",
+    "proxmox-guest": "Proxmox VM / LXC guest",
     "redfish": "Server management controller (Redfish)",
     "ipmi": "Server management controller (IPMI)",
     "unifi": "UniFi controller or gateway",
+    "unifi-device": "UniFi access point / switch / camera",
     "clawops-node": "ClawOps node agent",
     "ups": "UPS (NUT server)",
     "ollama": "Ollama model server",
@@ -63,11 +68,54 @@ KIND_LABELS = {
     "home-assistant": "Home Assistant",
     "dns": "DNS or ad-blocking appliance",
     "linux": "Linux or Unix host (SSH)",
+    "windows": "Windows host (SSH)",
+    "network-device": "Network / VoIP appliance",
+    "appliance": "Embedded appliance (dropbear SSH)",
+    "camera": "Security camera / NVR",
+    "iot": "IoT / smart device",
+    "mobile": "Mobile / Wi-Fi client",
     "printer": "Printer",
     "web": "Device with a web page",
     "unknown": "Unidentified device",
 }
 CONFIDENCE_RANK = {"high": 2, "medium": 1, "low": 0}
+
+# Public IEEE OUI prefixes (first 3 octets) used as a zero-packet fallback via /proc/net/arp
+# when no gateway inventory is connected.
+_OUI_HINTS: dict[str, tuple[str, str]] = {
+    "bc:24:11": ("Proxmox", "proxmox-guest"),
+    "52:54:00": ("QEMU/KVM", "linux"),
+    "b8:27:eb": ("Raspberry Pi", "linux"),
+    "dc:a6:32": ("Raspberry Pi", "linux"),
+    "e4:5f:01": ("Raspberry Pi", "linux"),
+    "2c:cf:67": ("Raspberry Pi", "linux"),
+    "d8:3a:dd": ("Raspberry Pi", "linux"),
+    "00:11:32": ("Synology", "nas"),
+    "90:09:d0": ("Synology", "nas"),
+    "00:08:9b": ("QNAP", "nas"),
+    "24:5e:be": ("QNAP", "nas"),
+    "ec:71:db": ("Reolink", "camera"),
+    "9c:8e:cd": ("Reolink", "camera"),
+    "c0:56:e3": ("Hikvision", "camera"),
+    "4c:bd:8f": ("Hikvision", "camera"),
+    "28:57:be": ("Hikvision", "camera"),
+    "54:c4:15": ("Hikvision", "camera"),
+    "bc:ad:28": ("Hikvision", "camera"),
+    "00:0b:82": ("Grandstream", "network-device"),
+    "c0:74:ad": ("Grandstream", "network-device"),
+    "74:83:c2": ("Ubiquiti", "unifi-device"),
+    "78:8a:20": ("Ubiquiti", "unifi-device"),
+    "fc:ec:da": ("Ubiquiti", "unifi-device"),
+    "e0:63:da": ("Ubiquiti", "unifi-device"),
+    "b4:fb:e4": ("Ubiquiti", "unifi-device"),
+    "f0:9f:c2": ("Ubiquiti", "unifi-device"),
+    "24:5a:4c": ("Ubiquiti", "unifi-device"),
+    "68:d7:9a": ("Ubiquiti", "unifi-device"),
+    "d0:21:f9": ("Ubiquiti", "unifi-device"),
+    "ac:8b:a9": ("Ubiquiti", "unifi-device"),
+    "28:70:4e": ("Ubiquiti", "unifi-device"),
+}
+_MOBILE_NAME_RE = re.compile(r"(?i)\b(?:galaxy|iphone|ipad|pixel|android|oneplus|redmi|xiaomi|tablet)\b|^sm-[a-z0-9]")
 
 
 def plain(text: Any, limit: int = 80) -> str:
@@ -102,8 +150,8 @@ def parse_network(text: str, *, allow_loopback: bool = False) -> ipaddress.IPv4N
     return net  # type: ignore[return-value]
 
 
-def detect_network() -> str | None:
-    """Best guess at this machine's LAN as a /24. No packet is sent."""
+def detect_local_ip() -> str | None:
+    """Return this machine's own private IPv4 LAN address without sending any packets."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("192.0.2.1", 9))
@@ -112,7 +160,59 @@ def detect_network() -> str | None:
         return None
     if not any(ip in n for n in _PRIVATE_NETS):
         return None
-    return str(ipaddress.ip_network(f"{ip}/24", strict=False))
+    return str(ip)
+
+
+def detect_network() -> str | None:
+    """Best guess at this machine's LAN as a /24. No packet is sent."""
+    local_ip = detect_local_ip()
+    if not local_ip:
+        return None
+    return str(ipaddress.ip_network(f"{local_ip}/24", strict=False))
+
+
+def _read_arp_ip_to_mac() -> dict[str, str]:
+    """Read local Linux /proc/net/arp for IP -> MAC lookup (zero extra packets)."""
+    try:
+        text = open("/proc/net/arp", encoding="utf-8").read()
+    except OSError:
+        return {}
+    out: dict[str, str] = {}
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        ip_s, mac_s = parts[0].strip(), parts[3].strip().lower()
+        if len(mac_s) == 17 and mac_s != "00:00:00:00:00:00":  # privacy-ok
+            out[ip_s] = mac_s
+    return out
+
+
+def detect_default_gateway() -> str | None:
+    """Detect the local IPv4 default gateway from the OS routing table without sending any packets."""
+    try:
+        route_text = open("/proc/net/route", encoding="utf-8").read()
+    except OSError:
+        return None
+    for line in route_text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        dest_hex, gw_hex, flags_hex = parts[1], parts[2], parts[3]
+        try:
+            flags = int(flags_hex, 16)
+            if dest_hex != "00000000" or not (flags & 0x2) or gw_hex == "00000000":
+                continue
+            raw = bytes.fromhex(gw_hex)
+            if len(raw) != 4:
+                continue
+            # /proc/net/route stores IPv4 addresses in host byte order (little-endian on x86_64/arm64)
+            ip_obj = ipaddress.IPv4Address(raw[::-1])
+            if any(ip_obj in net for net in _PRIVATE_NETS):
+                return str(ip_obj)
+        except ValueError:
+            continue
+    return None
 
 
 # ----------------------------------------------------------------------------- results
@@ -129,6 +229,10 @@ class Evidence:
     redfish: dict[str, str] | None = None
     ipmi: bool = False
     ollama: bool = False
+    gateway_ip: str = ""
+    local_ip: str = ""
+    mac: str = ""
+    hints: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -197,6 +301,18 @@ def classify(ev: Evidence) -> tuple[str, str, str, str, list[str]]:
     if ev.ports:
         lines.append("open ports " + ", ".join(str(p) for p in sorted(ev.ports)))
 
+    # OUI fallback from local ARP MAC (works even without UniFi gateway!)
+    oui_vendor, oui_kind = ("", "")
+    if ev.mac and len(ev.mac) >= 8:
+        oui_vendor, oui_kind = _OUI_HINTS.get(ev.mac[:8].lower(), ("", ""))
+
+    hint_kind = ev.hints.get("likely_kind", "")
+    hint_mfg = ev.hints.get("manufacturer", "") or oui_vendor
+    is_wireless = ev.hints.get("is_wired") == "false"
+
+    if ev.local_ip and ev.ip == ev.local_ip:
+        lines.insert(0, "local host IP of this ClawOps control node")
+        return "control-node", "clawops", "high", "", lines
     if ev.redfish is not None:
         vendor = _vendor_from_redfish(ev.redfish)
         lines.insert(0, "Redfish service root answered")
@@ -204,12 +320,41 @@ def classify(ev: Evidence) -> tuple[str, str, str, str, list[str]]:
     if 8006 in ports and "proxmox" in blob:
         lines.insert(0, "web console titled Proxmox")
         return "proxmox", "proxmox", "high", "", lines
+    # BMC web header/title fallback (e.g. Dell iDRAC/8 Server header if Redfish timed out)
+    for needle, vendor in (
+        ("idrac", "dell"),
+        ("integrated dell remote access", "dell"),
+        ("integrated lights-out", "hpe"),
+        ("ilo ", "hpe"),
+        ("openbmc", "openbmc"),
+    ):
+        if needle in blob and (443 in ports or 80 in ports):
+            lines.insert(0, f"BMC web header/title mentions {needle.strip()}")
+            return "redfish", vendor, "high", "", lines
     if "unifi" in blob or "ubiquiti" in blob:
-        lines.insert(0, "web page mentions UniFi")
-        return "unifi", "ubiquiti", "medium", "", lines
+        is_controller = (
+            "unifi os" in blob
+            or "unifi network" in blob
+            or 8443 in ports
+            or 8080 in ports
+            or (bool(ev.gateway_ip) and ev.ip == ev.gateway_ip)
+            or hint_kind == "unifi"
+        )
+        if is_controller:
+            conf = "high" if ("unifi os" in blob or (bool(ev.gateway_ip) and ev.ip == ev.gateway_ip)) else "medium"
+            lines.insert(0, "UniFi OS / Network controller detected")
+            return "unifi", "ubiquiti", conf, "", lines
+        lines.insert(0, "UniFi access point, switch, or camera (not controller)")
+        return "unifi-device", "ubiquiti", "medium", "", lines
     if 18445 in ports:
         lines.insert(0, "clawops-node or clawops-probe port open")
         return "clawops-node", "clawops", "medium", "", lines
+    if hint_kind in ("proxmox-vm", "proxmox-lxc"):
+        vmid = ev.hints.get("vmid", "")
+        pnode = ev.hints.get("proxmox_node", "")
+        detail = f"VMID {vmid} on {pnode}".strip() if vmid or pnode else ""
+        lines.insert(0, f"Mapped from Proxmox cluster inventory ({detail or hint_kind})")
+        return hint_kind, "proxmox", "high", detail, lines
     if ev.ipmi:
         lines.insert(0, "answers an IPMI presence ping")
         return "ipmi", "auto", "high", "", lines
@@ -236,10 +381,46 @@ def classify(ev: Evidence) -> tuple[str, str, str, str, list[str]]:
     if 631 in ports or 9100 in ports:
         lines.insert(0, "print service port open")
         return "printer", "auto", "medium", "", lines
+
+    # Strongly typed gateway/OUI non-server devices (Ubiquiti infra, VoIP/network gear, cameras, mobile)
+    # MUST run BEFORE generic SSH/HTTP so a Grandstream VoIP box or UniFi AP with dropbear is never called 'linux'!
+    effective_hint_kind = hint_kind or oui_kind
+    if effective_hint_kind == "unifi-device":
+        lines.insert(0, f"Ubiquiti hardware ({hint_mfg or 'UniFi'})")
+        return "unifi-device", "ubiquiti", "medium", "", lines
+    if effective_hint_kind == "network-device":
+        lines.insert(0, f"Network/VoIP hardware ({hint_mfg or 'vendor OUI'})")
+        return "network-device", slug(hint_mfg, "auto"), "medium", "", lines
+    if effective_hint_kind == "camera":
+        lines.insert(0, f"Camera/NVR hardware ({hint_mfg or 'vendor OUI'})")
+        return "camera", slug(hint_mfg, "auto"), "medium", "", lines
+    if effective_hint_kind == "mobile" or (is_wireless and not ev.ssh_banner) or (
+        ev.hostname and _MOBILE_NAME_RE.search(ev.hostname) and not ev.ssh_banner
+    ):
+        via = f"Wi-Fi ({ev.hints.get('essid')})" if ev.hints.get("essid") else "mobile/Wi-Fi fingerprint"
+        lines.insert(0, f"Mobile/Wi-Fi client ({via})")
+        return "mobile", slug(hint_mfg, "auto") if hint_mfg else "auto", "medium", "", lines
+    if effective_hint_kind == "iot":
+        lines.insert(0, f"IoT/smart device ({hint_mfg or ev.hostname})")
+        return "iot", slug(hint_mfg, "auto") if hint_mfg else "auto", "medium", "", lines
+
     if ev.ssh_banner:
         flavor = ev.ssh_banner
         lines.insert(0, f"SSH banner: {flavor}")
+        fl = flavor.lower()
+        if "windows" in fl:
+            return "windows", "microsoft", "medium", flavor, lines
+        if "dropbear" in fl:
+            # Dropbear SSH is typically an embedded appliance/router/AP/VoIP box, not a general Linux server
+            return "appliance", slug(hint_mfg, "auto") if hint_mfg else "auto", "medium", flavor, lines
+        if effective_hint_kind == "proxmox-guest":
+            lines.insert(1, "Proxmox virtual NIC OUI (VM or LXC guest)")
+            return "proxmox-guest", "proxmox", "high", flavor, lines
         return "linux", "auto", "medium", flavor, lines
+
+    if effective_hint_kind == "proxmox-guest":
+        lines.insert(0, "Proxmox virtual NIC OUI (VM or LXC guest)")
+        return "proxmox-guest", "proxmox", "medium", "", lines
     if ev.http:
         lines.insert(0, "answers HTTP")
         return "web", "auto", "low", "", lines
@@ -275,11 +456,18 @@ def suggest(kind: str, vendor: str, ev: Evidence, name: str, label: str) -> tupl
     stamp = hashlib.sha256(ev.ip.encode()).hexdigest()[:8].upper()
     env = "CLAWOPS_" + re.sub(r"[^A-Z0-9_]", "_", slug(name).upper())[:30] + "_" + stamp
     if kind == "proxmox":
-        entry = {"name": name, "url": _host_url(ev.ip, 8006, True), "node": slug(ev.hostname) if ev.hostname else "pve",
+        node_name = ev.hints.get("proxmox_node") or (slug(ev.hostname) if ev.hostname else "pve")
+        entry = {"name": name, "url": _host_url(ev.ip, 8006, True), "node": node_name,
                  "token_id_env": f"{env}_TOKEN_ID", "token_secret_env": f"{env}_TOKEN_SECRET", "verify_tls": False}
         return "proxmox_targets", entry, [entry["token_id_env"], entry["token_secret_env"]], [
             "Create a read-only API token in Proxmox (Datacenter > Permissions > API Tokens).",
             "Set `node` to the node name shown in the Proxmox sidebar if it is not the one guessed here."]
+    if kind in ("proxmox-vm", "proxmox-lxc"):
+        pnode = ev.hints.get("proxmox_node", "")
+        vmid = ev.hints.get("vmid", "")
+        glabel = f"{label} ({vmid} on {pnode})" if vmid and pnode else label
+        return "generic_targets", _generic_entry(name, ev, glabel), [], [
+            f"Proxmox guest mapped to {ev.ip} (tracks current node across migrations). Install clawops-node inside for service/package maintenance."]
     if kind == "redfish":
         entry = {"name": name, "transport": "redfish", "vendor": vendor, "url": _host_url(ev.ip, 443, True),
                  "username_env": f"{env}_USER", "password_env": f"{env}_PASS", "verify_tls": False}
@@ -305,6 +493,9 @@ def suggest(kind: str, vendor: str, ev: Evidence, name: str, label: str) -> tupl
         # verdicts. Set `ollama.url` by hand if this really is your model server.
         return "generic_targets", _generic_entry(name, ev, label), [], [
             "Looks like an Ollama server. ClawOps does not switch to it on its own; set `ollama.url` yourself if you want it."]
+    if kind == "windows":
+        return "generic_targets", _generic_entry(name, ev, label), [], [
+            "Checked by reachability only. Install clawops-probe on this Windows host for full OS/disk/uptime metrics."]
     return "generic_targets", _generic_entry(name, ev, label), [], [
         "Checked by reachability only. Install clawops-node on it later for deeper health data."
         if kind == "linux" else "Checked by reachability only: no login is used."]
@@ -317,8 +508,14 @@ def build_devices(evidence: list[Evidence], monitored_hosts: set[str] | None = N
     for ev in sorted(evidence, key=lambda e: tuple(int(x) for x in e.ip.split("."))):
         kind, vendor, conf, detail, lines = classify(ev)
         label = KIND_LABELS[kind]
-        base = slug(ev.hostname.split(".")[0]) if ev.hostname else f"{slug(vendor if vendor not in ('auto', '') else kind)}-{ev.ip.split('.')[-1]}"
-        if ev.hostname and kind in ("redfish", "ipmi") and "bmc" not in base:
+        # Never rename a verified BMC to an unrelated stale DHCP alias (e.g. old VM name in UniFi)
+        use_hostname = ev.hostname
+        if kind in ("redfish", "ipmi") and use_hostname:
+            low_h = use_hostname.lower()
+            if not any(k in low_h for k in ("idrac", "ilo", "bmc", "ipmi", "r730", "r710", "r630", "r720", "dell", "hpe", "supermicro")):
+                use_hostname = ""
+        base = slug(use_hostname.split(".")[0]) if use_hostname else f"{slug(vendor if vendor not in ('auto', '') else kind)}-{ev.ip.split('.')[-1]}"
+        if use_hostname and kind in ("redfish", "ipmi") and "bmc" not in base:
             base = f"{base}-bmc"
         name, i = base, 2
         while name in used or not _SAFE_NAME.match(name):
@@ -330,8 +527,10 @@ def build_devices(evidence: list[Evidence], monitored_hosts: set[str] | None = N
             label_full = f"{label}"
         else:
             label_full = label
-        if detail and kind in ("redfish", "linux"):
+        if detail and kind in ("redfish", "linux", "windows", "proxmox-vm", "proxmox-lxc"):
             lines.append(f"identified as {plain(detail, 60)}")
+        if ev.hints.get("summary"):
+            lines.append(f"gateway hint: {plain(ev.hints['summary'], 70)}")
         devices.append(Device(
             id=ev.ip, ip=ev.ip, hostname=plain(ev.hostname, 60), kind=kind, label=label_full,
             vendor=vendor if vendor != "auto" else "", confidence=conf, ports=sorted(ev.ports), evidence=lines,
@@ -441,18 +640,23 @@ def _http_peek(ip: str, port: int, timeout: float = 2.0, path: str = "/") -> tup
         return {}, ""
 
 
-def redfish_root(ip: str, timeout: float = 2.0) -> dict[str, str] | None:
+def redfish_root(ip: str, timeout: float = 5.0) -> dict[str, str] | None:
+    """Probe DMTF Redfish service root with BMC-safe timeout (real iDRAC 8 often needs 2.5-4s)."""
     for port in (443, 80):
-        info, text = http_peek(ip, port, timeout, "/redfish/v1/")
-        if info.get("status") != "200":
-            continue
-        try:
-            data = json.loads(text)
-        except ValueError:
-            continue
-        if isinstance(data, dict) and "RedfishVersion" in data:
-            return {k: plain(data.get(k, ""), 60) for k in ("Product", "Vendor", "Name", "RedfishVersion") if data.get(k)} \
-                | {"Vendor": plain(data.get("Vendor", ""), 60)}
+        for path in ("/redfish/v1", "/redfish/v1/"):
+            info, text = http_peek(ip, port, timeout, path)
+            if info.get("status") != "200":
+                continue
+            try:
+                data = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(data, dict) and "RedfishVersion" in data:
+                out = {k: plain(data.get(k, ""), 60) for k in ("Product", "Vendor", "Name", "RedfishVersion") if data.get(k)}
+                out.setdefault("Vendor", plain(data.get("Vendor", ""), 60))
+                if info.get("server"):
+                    out["Server"] = info["server"]
+                return out
     return None
 
 
@@ -474,11 +678,11 @@ def fingerprint(ip: str, ports: list[int]) -> Evidence:
         ev.ssh_banner = ssh_banner(ip)
     for port in ports:
         if port in WEB_PORTS:
-            info, _ = http_peek(ip, port)
+            info, _ = http_peek(ip, port, timeout=3.0)
             if info:
                 ev.http[port] = info
     if 443 in ports or 80 in ports:
-        ev.redfish = redfish_root(ip)
+        ev.redfish = redfish_root(ip, timeout=5.0)
     if 11434 in ports:
         info, text = http_peek(ip, 11434)
         ev.ollama = "ollama is running" in text.lower()
@@ -492,8 +696,13 @@ def fingerprint(ip: str, ports: list[int]) -> Evidence:
 
 def scan(network: str, *, progress: Callable[[str, int, int], None] | None = None,
          cancel: threading.Event | None = None, monitored_hosts: set[str] | None = None,
-         allow_loopback: bool = False, workers: int = 64) -> ScanResult:
+         allow_loopback: bool = False, workers: int = 64,
+         gateway_ip: str | None = None,
+         gateway_hints: dict[str, dict[str, str]] | None = None) -> ScanResult:
     net = parse_network(network, allow_loopback=allow_loopback)
+    gw_ip = gateway_ip if gateway_ip is not None else (detect_default_gateway() or "")
+    local_ip = detect_local_ip() or ""
+    hints_map = gateway_hints or {}
     hosts = [str(h) for h in (net.hosts() if net.num_addresses > 2 else net)]
     started = time.monotonic()
     deadline = started + SCAN_DEADLINE_S
@@ -521,6 +730,7 @@ def scan(network: str, *, progress: Callable[[str, int, int], None] | None = Non
         pool.shutdown(wait=False, cancel_futures=True)       # never wait on a stuck device
 
     evidence: list[Evidence] = []
+    arp_macs = _read_arp_ip_to_mac()
     items = list(alive.items())
     note("Identifying devices", 0, len(items))
     pool = ThreadPoolExecutor(max_workers=min(16, max(1, len(items))))
@@ -533,10 +743,19 @@ def scan(network: str, *, progress: Callable[[str, int, int], None] | None = Non
                 for f in futures:
                     f.cancel()
                 break
+            ip = futures[fut]
             try:
-                evidence.append(fut.result())
+                ev = fut.result()
             except Exception:  # one odd device must not abort the scan
-                evidence.append(Evidence(ip=futures[fut], ports=alive[futures[fut]]))
+                ev = Evidence(ip=ip, ports=alive[ip])
+            ev.gateway_ip = gw_ip
+            ev.local_ip = local_ip
+            ev.mac = arp_macs.get(ip, "")
+            if ip in hints_map:
+                ev.hints = {k: plain(v, 80) for k, v in hints_map[ip].items() if isinstance(k, str) and v}
+                if not ev.hostname and ev.hints.get("hostname"):
+                    ev.hostname = ev.hints["hostname"]
+            evidence.append(ev)
             note("Identifying devices", done, len(items))
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
