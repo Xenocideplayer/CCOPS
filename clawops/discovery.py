@@ -31,6 +31,7 @@ import httpx
 import yaml
 
 from clawops.config import ClawOpsConfig
+from clawops.osinfo.textsafe import clean_text
 
 PORTS = (22, 80, 443, 445, 631, 3493, 5000, 5001, 8006, 8080, 8123, 8443, 9090, 9100, 11434, 18445)
 WEB_PORTS = (80, 443, 5000, 5001, 8006, 8080, 8123, 8443, 9090)
@@ -71,7 +72,7 @@ CONFIDENCE_RANK = {"high": 2, "medium": 1, "low": 0}
 
 def plain(text: Any, limit: int = 80) -> str:
     """Untrusted device text to safe display text: no control characters, bounded."""
-    clean = str(text).encode("utf-8", "replace").decode("utf-8")        # a lone surrogate in a reply cannot be encoded later
+    clean = clean_text(text, 10**6)        # also drops escape sequences, invisible characters and lone surrogates
     return " ".join(_CTRL.sub(" ", clean).split())[:limit]
 
 
@@ -422,10 +423,12 @@ def _http_peek(ip: str, port: int, timeout: float = 2.0, path: str = "/") -> tup
     url = f"{scheme}://{ip}:{port}{path}"
     try:
         with httpx.Client(timeout=timeout, verify=False, follow_redirects=False, trust_env=False) as client:  # noqa: S501
-            with client.stream("GET", url) as resp:
+            with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as resp:
                 body = b""
                 give_up = time.monotonic() + PEEK_DEADLINE_S      # a device that drips bytes cannot hold a worker forever
-                for chunk in resp.iter_bytes():          # no chunk size: yield whatever has arrived
+                # A compressed reply is never decoded: a few hundred bytes can expand to hundreds of megabytes.
+                encoded = resp.headers.get("content-encoding", "identity").strip().lower() not in ("identity", "")
+                for chunk in ([] if encoded else [resp.content] if resp.is_stream_consumed else resp.iter_raw()):   # no chunk size: yield whatever has arrived
                     body += chunk
                     if len(body) >= MAX_BODY or time.monotonic() > give_up:
                         break

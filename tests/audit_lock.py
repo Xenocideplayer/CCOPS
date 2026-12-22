@@ -39,7 +39,16 @@ def lock(files: list[str]) -> int:
 
 def check() -> int:
     bad = 0
-    for rel, want in load().items():
+    locked = load()
+    if not locked:
+        print("NO LOCKED FILES: tests/audit_hashes.json is empty or missing")
+        bad += 1
+    # Every audit reproduction must be locked: a new, unlisted one would be editable without anyone noticing.
+    for p in sorted((ROOT / "tests").glob("audit*_repro.py")):
+        if p.relative_to(ROOT).as_posix() not in locked:
+            print(f"UNLOCKED AUDIT FILE: {p.relative_to(ROOT).as_posix()}")
+            bad += 1
+    for rel, want in locked.items():
         p = ROOT / rel
         if not p.is_file():
             print(f"LOCKED FILE MISSING: {rel}")

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import socket
 import time
-from concurrent.futures import ThreadPoolExecutor
+import threading
 
 import httpx
 
@@ -38,9 +38,9 @@ def _probe_http(probe: GenericProbeConfig) -> tuple[bool, float, str]:
     started = time.monotonic()
     try:
         with httpx.Client(timeout=probe.timeout_s, verify=probe.verify_tls, follow_redirects=False) as client:
-            with client.stream("GET", str(probe.url)) as resp:
-                for _ in resp.iter_bytes(MAX_BODY_BYTES):
-                    break  # read at most one small chunk, then stop
+            # The answer is judged on the status line alone: the body is never read, so a compressed reply (a few hundred
+            # bytes that expand to hundreds of megabytes) costs nothing, and none is asked for.
+            with client.stream("GET", str(probe.url), headers={"Accept-Encoding": "identity"}) as resp:
                 elapsed = (time.monotonic() - started) * 1000.0
                 # Any HTTP answer below 500 proves the service is up (login pages answer 401/403).
                 if resp.status_code < 500:
@@ -61,10 +61,25 @@ class GenericAdapter:
     def _run(self, probe: GenericProbeConfig) -> tuple[bool, float, str]:
         return _probe_tcp(self.target.host, probe) if probe.kind == "tcp" else _probe_http(probe)
 
+    def _run_all(self, probes: list[GenericProbeConfig]) -> list[tuple[bool, float, str]]:
+        """Every probe on its own daemon thread with a total deadline: a device that drips bytes forever neither blocks the
+        poll nor keeps the program from exiting (pool threads are joined at exit)."""
+        slots: list[tuple[bool, float, str]] = [(False, 0.0, "no complete answer")] * len(probes)
+
+        def work(i: int, probe: GenericProbeConfig) -> None:
+            slots[i] = self._run(probe)
+
+        threads = [threading.Thread(target=work, args=(i, p), daemon=True) for i, p in enumerate(probes)]
+        for t in threads:
+            t.start()
+        deadline = time.monotonic() + max(p.timeout_s for p in probes) + 2.0
+        for t in threads:
+            t.join(max(0.05, deadline - time.monotonic()))
+        return list(slots)
+
     def poll(self) -> TargetHealth:
         probes = self.target.probes
-        with ThreadPoolExecutor(max_workers=len(probes)) as pool:
-            results = list(pool.map(self._run, probes))
+        results = self._run_all(probes)
         total = len(results)
         ok = sum(1 for good, _, _ in results if good)
         req_total = sum(1 for p in probes if p.required)

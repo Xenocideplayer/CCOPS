@@ -82,10 +82,16 @@ def _hidden_from_approver(config: ClawOpsConfig | None, text: str) -> bool:
     return redact_text(text, rules)[0] != text or any(not ch.isprintable() and ch != "\t" for ch in text)
 
 
-def _plain(config: ClawOpsConfig | None, text: object, limit: int) -> str:
+def _plain(config: ClawOpsConfig | None, text: object, limit: int, *, show_addresses: bool = False) -> str:
+    """Display copy. With `show_addresses` (the command, scope and target) private addresses stay readable: masking them
+    made two `ssh <address> reboot` commands to different hosts look identical and made long commands grow past the cut-off."""
     value = str(text)
     if config is not None:
-        value, _ = redact_text(value, config.redaction)
+        rules = config.redaction
+        if show_addresses:
+            rules = rules.model_copy(update={"redact_private_ips": False, "redact_tailnet_ips": False,
+                                             "redact_mac_addresses": False})
+        value, _ = redact_text(value, rules)
     # Newlines and tabs are shown as visible marks so a command cannot fake extra lines in a listing.
     return "".join(c if c.isprintable() else ("\u23ce" if c == "\n" else "\u21e5" if c == "\t" else " ") for c in value)[:limit]
 
@@ -131,6 +137,10 @@ class ApprovalQueue:
         if any(_hidden_from_approver(self.config, part) for part in (command, scope, target)):
             raise ApprovalError("The command, scope or target contains a secret-like value, a service tag or hidden "
                                 "characters that would not be shown to the person approving it. Remove them and ask again.")
+        # What is shown must be all of what would run: nothing may be cut off the end of the displayed copy.
+        for part, limit, kind in ((command, 500, "command"), (scope, 200, "scope"), (target, 80, "target")):
+            if len(_plain(self.config, part, 10**6, show_addresses=True)) > limit:
+                raise ApprovalError(f"The {kind} would be shown cut short to the person approving it. Shorten it and ask again.")
         ttl = max(30, min(int(ttl), 86400))
         fp = fingerprint(command, scope, target)
         now = time.time()
@@ -142,9 +152,10 @@ class ApprovalQueue:
                 return self._public(dict(existing))
             row = {
                 "id": secrets.token_hex(6), "ts": now, "expires": now + ttl, "state": "pending",
-                "target_id": _plain(self.config, target, 80) or "unknown", "verdict": verdict,
+                "target_id": _plain(self.config, target, 80, show_addresses=True) or "unknown", "verdict": verdict,
                 "stage": _plain(None, stage, 40), "reason": _plain(self.config, reason, 240),
-                "command": _plain(self.config, command, 500), "scope": _plain(self.config, scope, 200),
+                "command": _plain(self.config, command, 500, show_addresses=True),
+                "scope": _plain(self.config, scope, 200, show_addresses=True),
                 "fingerprint": fp, "decided_ts": None, "decided_via": None, "used_ts": None,
             }
             conn.execute(
@@ -186,6 +197,7 @@ class ApprovalQueue:
         now = time.time()
         error: str | None = None
         expired: list[dict[str, Any]] = []
+        withdrawn: list[dict[str, Any]] = []
         row: dict[str, Any] | None = None
         # Raise only after the transaction commits, so an expiry recorded here is never rolled back.
         with self.store._connect() as conn:
@@ -209,10 +221,19 @@ class ApprovalQueue:
                         error = "Already decided or expired."
                     else:
                         row.update(state=new_state, decided_ts=now, decided_via=via)
+                        if not approve:
+                            # The latest answer is no: an earlier approval of this same command that was never used is withdrawn.
+                            withdrawn = [dict(r) for r in conn.execute(
+                                "SELECT * FROM approvals WHERE fingerprint=? AND state='approved'", (row["fingerprint"],)).fetchall()]
+                            conn.execute("UPDATE approvals SET state='denied' WHERE fingerprint=? AND state='approved'",
+                                         (row["fingerprint"],))
         for r in expired:
             self._log(r, "expired")
         if error or row is None:
             raise ApprovalError(error or "No such approval request.")
+        for r in withdrawn:
+            r.update(state="denied")
+            self._log(r, "denied", via)
         self._log(row, row["state"], via)
         return self._public(row)
 
