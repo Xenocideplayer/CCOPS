@@ -199,6 +199,7 @@ uv run clawops-node
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CLAWOPS_NODE_TOKEN` | required, 16+ chars | Bearer token. The daemon refuses to start without it. |
+| `CLAWOPS_NODE_MAINTENANCE_TOKEN` | unset, 16+ chars if set | Optional second Bearer token for `/v1/maintenance/*`. See below. |
 | `CLAWOPS_NODE_BIND` | `127.0.0.1` | Must be loopback or a Headscale/Tailscale `100.64.0.0/10` address. |
 | `CLAWOPS_NODE_ALLOW_LAN_BIND` | `0` | `1` also allows a private LAN address. |
 | `CLAWOPS_NODE_ALLOW_ANY_BIND` | `0` | Escape hatch for testing. Do not use on real hosts. |
@@ -208,6 +209,8 @@ uv run clawops-node
 | `CLAWOPS_NODE_PACKAGES` | `htop,jq,btop,ripgrep` | Packages that may be installed. |
 | `CLAWOPS_NODE_UPGRADES` | `canary-app,htop,jq` | Targets that may be upgraded. |
 | `CLAWOPS_NODE_DRY_RUN` | `0` | `1` makes every install a dry run. |
+
+**Separate maintenance token (opt-in).** When `CLAWOPS_NODE_MAINTENANCE_TOKEN` is unset, `CLAWOPS_NODE_TOKEN` opens every endpoint, so the token used for monitoring can also restart services and install or upgrade packages. When it is set to a different value, `POST /v1/maintenance/*` accepts only the maintenance token and answers 401 to `CLAWOPS_NODE_TOKEN`; the `GET` endpoints accept either token. The daemon refuses to start if it is set but shorter than 16 characters. Give the collector only `CLAWOPS_NODE_TOKEN`: it just reads `/v1/health`.
 
 An install records the prior state, installs through `dnf` or `apt`, verifies, and rolls back on failure. A package or unit that is not allowlisted is refused with HTTP 403.
 

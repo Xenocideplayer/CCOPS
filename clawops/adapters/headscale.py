@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from clawops.adapters.base import HealthStatus, TargetHealth
+from clawops.adapters.base import HealthStatus, TargetHealth, bounded_get_json
 from clawops.config import HeadscaleTargetConfig
 
 
@@ -49,6 +49,7 @@ class HeadscaleAdapter:
                 verify=self.target.verify_tls,
                 headers=self._headers(),
                 timeout=8.0,
+                trust_env=False,
             ),
             True,
         )
@@ -58,9 +59,9 @@ class HeadscaleAdapter:
         current_time = now or datetime.now(timezone.utc)
         client, owns_client = self._get_client()
         try:
-            resp = client.get("/api/v1/node")
-            resp.raise_for_status()
-            body = resp.json()
+            status_code, body = bounded_get_json(client, "/api/v1/node")
+            if status_code >= 400:
+                raise httpx.HTTPStatusError(f"HTTP {status_code}", request=httpx.Request("GET", self.target.url), response=httpx.Response(status_code))
             # Audit #6 D7: missing or non-list 'nodes' field must fail closed as UNKNOWN
             if not isinstance(body, dict) or not isinstance(body.get("nodes"), list):
                 return TargetHealth(
@@ -130,7 +131,8 @@ class HeadscaleAdapter:
                 target_id=self.target.name,
                 source="headscale",
                 status=HealthStatus.UNKNOWN,
-                summary=f"headscale unreachable: {exc}",
+                summary="headscale unreachable",
+                logs=[f"headscale poll error: {type(exc).__name__}: {str(exc)[:200]}"],
             )
         finally:
             if owns_client:

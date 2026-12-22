@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 
-from clawops.adapters.base import HealthStatus, TargetHealth
+from clawops.adapters.base import HealthStatus, TargetHealth, bounded_get_json
 from clawops.config import IdracTargetConfig
 
 _READONLY_IPMI_SUBCOMMANDS: dict[str, list[str]] = {
@@ -21,9 +21,24 @@ _READONLY_IPMI_SUBCOMMANDS: dict[str, list[str]] = {
     "sel": ["sel", "list", "last", "20"],
 }
 
-_TEMP_VAL_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*degrees?\s*C", re.I)
-_RPM_VAL_RE = re.compile(r"(\d+(?:\.\d+)?)\s*RPM", re.I)
-_WATTS_VAL_RE = re.compile(r"(\d+(?:\.\d+)?)\s*Watts?", re.I)
+_TEMP_VAL_RE = re.compile(r"(-?\d{1,6}(?:\.\d{1,4})?)\s*degrees?\s*C", re.I)
+_RPM_VAL_RE = re.compile(r"(\d{1,7}(?:\.\d{1,2})?)\s*RPM", re.I)
+_WATTS_VAL_RE = re.compile(r"(\d{1,7}(?:\.\d{1,2})?)\s*Watts?", re.I)
+_MAX_SDR_COL_LEN = 128
+_SYSTEM_BIN_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin")
+
+
+def _find_ipmitool() -> str | None:
+    """Resolve ipmitool from standard system directories only (never CWD on Windows)."""
+    if os.name == "nt":
+        root = os.environ.get("SystemRoot") or r"C:\Windows"
+        candidate = os.path.join(root, "System32", "ipmitool.exe")
+        return candidate if os.path.isfile(candidate) else None
+    for folder in _SYSTEM_BIN_DIRS:
+        candidate = os.path.join(folder, "ipmitool")
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 _SAFE_REDFISH_PREFIXES = (
@@ -69,7 +84,8 @@ def parse_ipmitool_sdr(output: str) -> dict[str, Any]:
             continue
         sensor_name = cols[0]
         status_col = cols[2].lower() if len(cols) >= 3 else ""
-        reading_col = cols[-1]
+        # Cap reading column length before regex search (prevents ReDoS on 20KB digit runs)
+        reading_col = cols[-1][:_MAX_SDR_COL_LEN]
 
         if status_col in ("cr", "nc", "nr", "critical", "non-recoverable"):
             fault_sensors.append(f"{sensor_name}:{status_col}")
@@ -158,6 +174,7 @@ class IdracAdapter:
                 verify=self.target.verify_tls,
                 auth=self._auth(),
                 timeout=8.0,
+                trust_env=False,
             ),
             True,
         )
@@ -165,9 +182,8 @@ class IdracAdapter:
     def _discover_first_member(self, client: httpx.Client, collection_uri: str, fallback: str) -> str:
         """Discover vendor-neutral Redfish member URI, strictly rejecting off-host URLs (D5)."""
         try:
-            resp = client.get(collection_uri)
-            if resp.status_code == 200:
-                body = resp.json()
+            sc, body = bounded_get_json(client, collection_uri)
+            if sc == 200:
                 members = body.get("Members", []) if isinstance(body, dict) else []
                 if members and isinstance(members[0], dict):
                     candidate = str(members[0].get("@odata.id", ""))
@@ -190,17 +206,17 @@ class IdracAdapter:
                 client, "/redfish/v1/Managers", "/redfish/v1/Managers/iDRAC.Embedded.1"
             )
 
-            thermal_resp = client.get(f"{chassis_uri.rstrip('/')}/Thermal")
-            thermal_resp.raise_for_status()
-            thermal = thermal_resp.json()
+            sc_t, thermal = bounded_get_json(client, f"{chassis_uri.rstrip('/')}/Thermal")
+            if sc_t >= 400:
+                raise httpx.HTTPStatusError(f"HTTP {sc_t}", request=httpx.Request("GET", self.target.url), response=httpx.Response(sc_t))
 
-            power_resp = client.get(f"{chassis_uri.rstrip('/')}/Power")
-            power_resp.raise_for_status()
-            power = power_resp.json()
+            sc_p, power = bounded_get_json(client, f"{chassis_uri.rstrip('/')}/Power")
+            if sc_p >= 400:
+                raise httpx.HTTPStatusError(f"HTTP {sc_p}", request=httpx.Request("GET", self.target.url), response=httpx.Response(sc_p))
 
-            sys_resp = client.get(system_uri)
-            sys_resp.raise_for_status()
-            system = sys_resp.json()
+            sc_s, system = bounded_get_json(client, system_uri)
+            if sc_s >= 400:
+                raise httpx.HTTPStatusError(f"HTTP {sc_s}", request=httpx.Request("GET", self.target.url), response=httpx.Response(sc_s))
 
             if not (isinstance(thermal, dict) and isinstance(power, dict) and isinstance(system, dict)):
                 return TargetHealth(
@@ -211,10 +227,9 @@ class IdracAdapter:
                 )
 
             sel_logs: list[str] = []
-            sel_resp = client.get(f"{manager_uri.rstrip('/')}/LogServices/Sel/Entries")
-            if sel_resp.status_code == 200:
-                sel_body = sel_resp.json()
-                for member in (sel_body.get("Members", [])[:100] if isinstance(sel_body, dict) else []):
+            sc_sel, sel_body = bounded_get_json(client, f"{manager_uri.rstrip('/')}/LogServices/Sel/Entries")
+            if sc_sel == 200 and isinstance(sel_body, dict):
+                for member in sel_body.get("Members", [])[:100]:
                     msg = member.get("Message")
                     if msg:
                         sev = member.get("Severity", "OK")
@@ -316,7 +331,8 @@ class IdracAdapter:
                 target_id=self.target.name,
                 source="idrac",
                 status=HealthStatus.UNKNOWN,
-                summary=f"redfish unreachable: {exc}",
+                summary="redfish unreachable",
+                logs=[f"redfish poll error: {type(exc).__name__}: {str(exc)[:200]}"],
             )
         finally:
             if owns_client:
@@ -332,7 +348,10 @@ class IdracAdapter:
         pwd = os.environ.get(self.target.password_env, "")
         if not host:
             raise ValueError("ipmitool_host is required for transport='ipmi'")
-        cmd = ["ipmitool", "-I", "lanplus", "-H", host]
+        ipmi_bin = _find_ipmitool()
+        if not ipmi_bin:
+            return 127, "ipmitool not found in system binary directories"
+        cmd = [ipmi_bin, "-I", "lanplus", "-H", host]
         if user:
             cmd.extend(["-U", user])
         env = dict(os.environ)
@@ -429,7 +448,8 @@ class IdracAdapter:
                 target_id=self.target.name,
                 source="idrac",
                 status=HealthStatus.UNKNOWN,
-                summary=f"ipmi unreachable: {exc}",
+                summary="ipmi unreachable",
+                logs=[f"ipmi poll error: {type(exc).__name__}: {str(exc)[:200]}"],
             )
 
     def poll(self) -> TargetHealth:

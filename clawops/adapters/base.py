@@ -3,9 +3,38 @@
 from __future__ import annotations
 
 from enum import Enum
+import json
+import time
 from typing import Any
 
+import httpx
 from pydantic import BaseModel, Field
+
+DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap against runaway / zip-bomb replies
+
+
+def bounded_get_json(
+    client: httpx.Client,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    total_deadline_s: float = 10.0,
+) -> tuple[int, Any]:
+    """Perform a GET with `Accept-Encoding: identity`, a hard byte cap, and a total wall-clock deadline."""
+    merged_headers = {"Accept-Encoding": "identity", **(headers or {})}
+    deadline = time.monotonic() + total_deadline_s
+    with client.stream("GET", url, headers=merged_headers) as resp:
+        if resp.status_code >= 400:
+            return resp.status_code, None
+        buf = bytearray()
+        for chunk in resp.iter_bytes(16384):
+            if time.monotonic() > deadline:
+                raise httpx.ReadTimeout(f"Response exceeded total deadline ({total_deadline_s}s)")
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ValueError(f"Response exceeded max byte cap ({max_bytes} bytes)")
+        return resp.status_code, json.loads(buf.decode("utf-8", errors="replace"))
 
 
 class HealthStatus(str, Enum):

@@ -85,6 +85,80 @@ _MUTATING_ZPOOL_VERBS = {"scrub", "trim", "upgrade", "replace", "resilver", "att
 _JOURNALCTL_READONLY_VALUE_FLAGS = {"-u", "--unit", "-n", "--lines", "-o", "--output", "-p", "--priority", "--since", "--until", "-b", "--boot", "-g", "--grep"}
 _JOURNALCTL_READONLY_BOOL_FLAGS = {"--no-pager", "-x", "--catalog", "-e", "--pager-end", "-r", "--reverse", "--utc", "-k", "--dmesg", "-a", "--all", "--no-hostname", "-q", "--quiet"}
 _JOURNALCTL_SHORT_BOOL_CHARS = set("xerkqa")
+_JOURNALCTL_FORBIDDEN_PREFIXES = (
+    "--vacuum",
+    "--rotate",
+    "--flush",
+    "--sync",
+    "--relinquish-var",
+    "--setup-keys",
+    "--update-catalog",
+    "--file",
+    "--directory",
+    "--root",
+    "--image",
+    "--machine",
+    "--host",
+    "--merge",
+    "--namespace",
+)
+_SAFE_UNIT_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
+_BOOT_ID_OR_OFFSET_RE = re.compile(r"^(?:-?\d+|[0-9a-fA-F]{32})$")
+
+# Strict read-only allowlists for Stage-1/Stage-2 diagnostic & maintenance heads
+_SYSTEMCTL_READONLY_FLAGS = frozenset({"--no-pager", "--plain", "--quiet", "-q", "--full", "-l"})
+_SYSTEMCTL_STAGE2_FLAGS = _SYSTEMCTL_READONLY_FLAGS | frozenset({"--no-block"})
+_ZPOOL_ALLOWED_SHORT_CHARS = frozenset("vxpHPLTDg")
+_SS_ALLOWED_SHORT_CHARS = frozenset("tulnpa46siemoHrwxS0bhvZz")
+_SS_ALLOWED_LONG_FLAGS = frozenset(
+    {
+        "--tcp",
+        "--udp",
+        "--listening",
+        "--numeric",
+        "--processes",
+        "--all",
+        "--summary",
+        "--info",
+        "--extended",
+        "--memory",
+        "--options",
+        "--no-header",
+        "--resolve",
+        "--ipv4",
+        "--ipv6",
+        "--unix",
+        "--raw",
+        "--help",
+        "--version",
+    }
+)
+_SS_ALLOWED_QUERY_TABLES = frozenset({"all", "inet", "tcp", "udp", "unix", "raw"})
+_SMARTCTL_ALLOWED_SHORT_BOOL = frozenset("axHiAcj")
+_SMARTCTL_SAFE_DEVICE_TYPE_RE = re.compile(r"^(?:ata|sat|scsi|nvme|auto|usbcypress|usbjmicron|usbsunplus|megaraid,\d{1,3})$", re.I)
+_SMARTCTL_SAFE_LOG_RE = re.compile(r"^(?:error|selftest|selective|directory|xerror|xselftest|background|scttemp|scterc|devstat)$", re.I)
+_SMARTCTL_SAFE_NOCHECK_RE = re.compile(r"^(?:never|sleep|standby|idle)$", re.I)
+_SMARTCTL_SAFE_DEV_PATH_RE = re.compile(r"^/dev/(?:sd[a-z]{1,2}|nvme\d+n\d+|vd[a-z]{1,2}|hd[a-z]|sg\d+|bus/\d+)$")
+_ENV_ASSIGN_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SMARTCTL_ALLOWED_LONG_FLAGS = frozenset(
+    {
+        "--all",
+        "--xall",
+        "--health",
+        "--info",
+        "--attributes",
+        "--log",
+        "--json",
+        "--device",
+        "--capabilities",
+        "--nocheck",
+        "--scan",
+        "--scan-open",
+        "--help",
+        "--version",
+    }
+)
+_SMARTCTL_VALUE_LONG_PREFIXES = ("--log=", "--device=", "--json=", "--nocheck=")
 
 # Strict read-only allowlists for Stage-2 diagnostic heads (Audit #11 G1-G3)
 _IP_READONLY_FLAGS = frozenset(
@@ -183,6 +257,57 @@ Respond ONLY with a single JSON object:
 def _sanitize_prompt_field(text: str) -> str:
     """Prevent tag breakout from <PROPOSED_COMMAND> or <TASK_SCOPE> delimiters."""
     return text.replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _is_zpool_interval(tok: str) -> bool:
+    """True for anything zpool's strtof() reads as a repeat interval: 1, 0.5, .5, 1e0, 0x1, inf."""
+    if tok.lower().lstrip("+-").startswith("0x"):
+        return True
+    try:
+        float(tok)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_safe_unit_name(name: str) -> bool:
+    """Validate systemd unit / service / pool identifier (blocks traversal and option smuggling)."""
+    return bool(_SAFE_UNIT_RE.match(name)) and not name.startswith("-") and ".." not in name
+
+
+def _validate_systemctl_flags_and_units(args: list[str], *, allowed_flags: frozenset[str], allowed_verbs: set[str]) -> str | None:
+    """Strictly allowlist systemctl flags and validate unit names; returns error string or None."""
+    positional: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "-n":
+            if i + 1 >= len(args) or not args[i + 1].isdigit():
+                return f"Blocked invalid systemctl -n argument ({args[i + 1] if i + 1 < len(args) else 'missing'})."
+            i += 2
+            continue
+        if tok.startswith("-n") and tok[2:].isdigit():
+            i += 1
+            continue
+        if tok.startswith("--lines="):
+            if not tok.split("=", 1)[1].isdigit():
+                return f"Blocked invalid systemctl --lines value ({tok})."
+            i += 1
+            continue
+        if tok.startswith("-"):
+            if tok not in allowed_flags:
+                return f"Blocked disallowed/privileged systemctl flag ({tok})."
+            i += 1
+            continue
+        positional.append(tok)
+        i += 1
+    if not positional or positional[0].lower() not in allowed_verbs:
+        verb = positional[0] if positional else "(none)"
+        return f"Blocked disallowed systemctl verb ({verb})."
+    for unit in positional[1:]:
+        if not _is_safe_unit_name(unit):
+            return f"Blocked invalid systemctl unit name ({unit})."
+    return None
 
 
 def _normalized_head(tokens: list[str]) -> str:
@@ -297,9 +422,20 @@ def _is_safe_readonly_fastpath(tokens: list[str]) -> str | None:
         return None
 
     if head == "df":
-        if len(args) <= 3 and all(a in ("-h", "-T", "-i", "-P", "-hT", "-Th", "--human-readable") or a.startswith("/") for a in args):
-            return "Allowlisted read-only diagnostic command (df)."
-        return None
+        if len(args) > 3:
+            return None
+        for a in args:
+            if a in ("-h", "-T", "-i", "-P", "-hT", "-Th", "--human-readable"):
+                continue
+            if not a.startswith("/") or any(ch in a for ch in "*?[]~"):
+                return None
+            norm = re.sub(r"^/+", "/", posixpath.normpath(a))
+            if ".." in norm.split("/"):
+                return None
+            norm_lower = norm.lower()
+            if any(norm_lower == pref or norm_lower.startswith(pref + "/") for pref in _LS_PROTECTED_PREFIXES):
+                return None
+        return "Allowlisted read-only diagnostic command (df)."
 
     if head == "lsblk":
         if len(args) <= 3 and all(a in ("-f", "-a", "-J", "-o", "--fs", "--json") or a.startswith("NAME") for a in args):
@@ -328,28 +464,86 @@ def _is_safe_readonly_fastpath(tokens: list[str]) -> str | None:
 
     if head == "zpool":
         if len(args) >= 1 and args[0] in ("status", "list"):
-            if all(a not in ("-c",) and not a.startswith("--") for a in args[1:]):
-                return "Allowlisted read-only ZFS status check."
+            for tok in args[1:]:
+                if tok.startswith("--"):
+                    return None
+                if tok.startswith("-"):
+                    if len(tok) < 2 or not all(ch in _ZPOOL_ALLOWED_SHORT_CHARS for ch in tok[1:]):
+                        return None
+                elif _is_zpool_interval(tok) or not _is_safe_unit_name(tok):
+                    # Reject numeric streaming interval (e.g. `zpool status tank 1`) and invalid pool names
+                    return None
+            return "Allowlisted read-only ZFS status check."
         return None
 
     if head == "systemctl":
-        if len(args) >= 1 and args[0] in ("status", "is-active", "is-enabled"):
+        if _validate_systemctl_flags_and_units(
+            args,
+            allowed_flags=_SYSTEMCTL_READONLY_FLAGS,
+            allowed_verbs={"status", "is-active", "is-enabled"},
+        ) is None:
             return "Allowlisted read-only systemd status check within scope."
         return None
 
     if head == "journalctl":
+        # Reject any dangerous/mutating/pivot journalctl flag anywhere in args first
+        for tok in args:
+            lt = tok.lower()
+            if any(lt == p or lt.startswith(p + "=") or lt.startswith(p) for p in _JOURNALCTL_FORBIDDEN_PREFIXES):
+                return None
+            if tok.startswith("-") and not tok.startswith("--") and any(ch in tok[1:] for ch in ("D", "M", "H")):
+                return None
+
         i = 0
         while i < len(args):
             tok = args[i]
             if tok in _JOURNALCTL_READONLY_BOOL_FLAGS:
                 i += 1
                 continue
-            if tok in _JOURNALCTL_READONLY_VALUE_FLAGS:
-                if i + 1 >= len(args):
+            if tok in ("-n", "--lines"):
+                # -n takes an optional numeric count; NEVER swallow a following --flag as its value!
+                if i + 1 < len(args) and args[i + 1].isdigit():
+                    i += 2
+                else:
+                    return None
+                continue
+            if tok in ("-b", "--boot"):
+                # -b takes an optional boot offset or 32-hex boot ID; never swallow a following --flag!
+                if i + 1 < len(args) and _BOOT_ID_OR_OFFSET_RE.match(args[i + 1]):
+                    i += 2
+                elif i + 1 < len(args) and args[i + 1].startswith("-"):
+                    i += 1
+                elif i + 1 >= len(args):
+                    i += 1
+                else:
+                    return None
+                continue
+            if tok in ("-u", "--unit"):
+                if i + 1 >= len(args) or not _is_safe_unit_name(args[i + 1]):
                     return None
                 i += 2
                 continue
-            if any(tok.startswith(f"{flag}=") for flag in ("--unit", "--lines", "--output", "--priority", "--since", "--until", "--boot", "--grep")):
+            if tok in ("-o", "--output", "-p", "--priority", "--since", "--until", "-g", "--grep"):
+                if i + 1 >= len(args) or args[i + 1].startswith("-"):
+                    return None
+                i += 2
+                continue
+            if tok.startswith("--lines="):
+                if not tok.split("=", 1)[1].isdigit():
+                    return None
+                i += 1
+                continue
+            if tok.startswith("--boot="):
+                if not _BOOT_ID_OR_OFFSET_RE.match(tok.split("=", 1)[1]):
+                    return None
+                i += 1
+                continue
+            if tok.startswith("--unit="):
+                if not _is_safe_unit_name(tok.split("=", 1)[1]):
+                    return None
+                i += 1
+                continue
+            if any(tok.startswith(f"{flag}=") for flag in ("--output", "--priority", "--since", "--until", "--grep")):
                 i += 1
                 continue
             # Allow clustered short read-only flags like -xe, -xu <unit>, -xeu <unit>, -usshd, -n50
@@ -362,9 +556,11 @@ def _is_safe_readonly_fastpath(tokens: list[str]) -> str | None:
                         return None
                     attached = body[u_idx + 1 :]
                     if attached:
+                        if not _is_safe_unit_name(attached):
+                            return None
                         i += 1
                     else:
-                        if i + 1 >= len(args):
+                        if i + 1 >= len(args) or not _is_safe_unit_name(args[i + 1]):
                             return None
                         i += 2
                     continue
@@ -405,18 +601,27 @@ def _validate_stage2_head_args(head: str, tokens: list[str]) -> str | None:
         return None
 
     if head == "ss":
-        # Audit #11 G2: block socket killing (-K), diag file writing (-D), netns pivot (-N),
-        # infinite event streaming (-E), and filter file reads (-F).
-        for raw_a in args:
+        # Strict allowlist of read-only ss flags (blocks -K/-D/-N/-E/-F and abbreviated --kil/--dia/--net/--eve)
+        i = 0
+        while i < len(args):
+            raw_a = args[i]
             la = raw_a.lower()
-            if la in ("--kill", "--diag", "--net", "--events", "--filter") or la.startswith(
-                ("--kill=", "--diag=", "--net=", "--events=", "--filter=")
-            ):
-                return f"Blocked mutating/pivot/streaming ss flag ({raw_a})."
-            if raw_a.startswith("-") and not raw_a.startswith("--"):
-                bad_chars = [ch for ch in raw_a[1:] if ch in _SS_FORBIDDEN_SHORT_CHARS]
-                if bad_chars:
+            if raw_a == "-A":
+                if i + 1 >= len(args) or args[i + 1].lower() not in _SS_ALLOWED_QUERY_TABLES:
+                    return f"Blocked disallowed ss -A query table ({args[i + 1] if i + 1 < len(args) else 'missing'})."
+                i += 2
+                continue
+            if raw_a.startswith("--"):
+                if la not in _SS_ALLOWED_LONG_FLAGS:
+                    return f"Blocked disallowed/mutating ss flag ({raw_a})."
+                i += 1
+                continue
+            if raw_a.startswith("-") and len(raw_a) >= 2:
+                if not all(ch in _SS_ALLOWED_SHORT_CHARS for ch in raw_a[1:]):
                     return f"Blocked mutating/pivot/streaming ss flag ({raw_a})."
+                i += 1
+                continue
+            i += 1
         return None
 
     if head == "ls":
@@ -443,12 +648,6 @@ def _validate_stage2_head_args(head: str, tokens: list[str]) -> str | None:
         return None
 
     if head == "systemctl":
-        for raw_a in args:
-            la = raw_a.lower()
-            if raw_a in ("-H", "-M", "-f") or la in ("--force", "--now") or la.startswith(
-                ("--root", "--host", "--machine", "--image")
-            ):
-                return f"Blocked privileged/pivot systemctl flag ({raw_a})."
         allowed_verbs = {
             "status",
             "is-active",
@@ -460,16 +659,18 @@ def _validate_stage2_head_args(head: str, tokens: list[str]) -> str | None:
             "reload-or-restart",
             "try-reload-or-restart",
         }
-        if not non_flags or non_flags[0] not in allowed_verbs:
-            verb = non_flags[0] if non_flags else "(none)"
-            return f"Blocked disallowed systemctl verb ({verb})."
-        return None
+        return _validate_systemctl_flags_and_units(
+            args,
+            allowed_flags=_SYSTEMCTL_STAGE2_FLAGS,
+            allowed_verbs=allowed_verbs,
+        )
 
     if head == "service":
+        if any(a.startswith("-") for a in args):
+            return "Blocked disallowed flag for service command."
         allowed_svc_verbs = {"status", "restart", "reload", "force-reload"}
-        if len(non_flags) < 2 or non_flags[1] not in allowed_svc_verbs:
-            verb = non_flags[1] if len(non_flags) >= 2 else "(none)"
-            return f"Blocked disallowed service verb ({verb})."
+        if len(non_flags) != 2 or not _is_safe_unit_name(args[0]) or non_flags[1] not in allowed_svc_verbs:
+            return f"Blocked disallowed service target or verb ({' '.join(args[:2]) or '(none)'})."
         return None
 
     if head == "zpool":
@@ -477,15 +678,78 @@ def _validate_stage2_head_args(head: str, tokens: list[str]) -> str | None:
         if not non_flags or non_flags[0] not in allowed_zpool:
             verb = non_flags[0] if non_flags else "(none)"
             return f"Blocked disallowed/destructive zpool verb ({verb})."
+        for tok in args[1:]:
+            if tok.startswith("--"):
+                return f"Blocked disallowed zpool long flag ({tok})."
+            if tok.startswith("-"):
+                if len(tok) < 2 or not all(ch in _ZPOOL_ALLOWED_SHORT_CHARS for ch in tok[1:]):
+                    return f"Blocked disallowed/exec zpool flag ({tok})."
+            elif _is_zpool_interval(tok):
+                return f"Blocked streaming zpool interval argument ({tok})."
+            elif not _is_safe_unit_name(tok):
+                return f"Blocked invalid zpool target ({tok})."
         return None
 
     if head == "smartctl":
-        for raw_a in args:
+        # Strict read-only smartctl flag & device allowlist (blocks attached -soff/-tlong, invalid -d/-l/-n, arbitrary files)
+        i = 0
+        while i < len(args):
+            raw_a = args[i]
             la = raw_a.lower()
-            if raw_a in ("-s", "-S", "-o", "-t", "-X", "-C") or la.startswith(
-                ("--smart", "--set", "--test", "--abort", "--offlineauto", "--saveauto", "--captive")
-            ):
-                return f"Blocked mutating smartctl flag ({raw_a})."
+            if raw_a.startswith("--"):
+                if la in _SMARTCTL_ALLOWED_LONG_FLAGS:
+                    if la in ("--device", "--log", "--nocheck"):
+                        if i + 1 >= len(args):
+                            return f"Blocked smartctl missing value for {raw_a}."
+                        val = args[i + 1]
+                        ok = (
+                            (_SMARTCTL_SAFE_DEVICE_TYPE_RE.match(val) if la == "--device" else None)
+                            or (_SMARTCTL_SAFE_LOG_RE.match(val) if la == "--log" else None)
+                            or (_SMARTCTL_SAFE_NOCHECK_RE.match(val) if la == "--nocheck" else None)
+                        )
+                        if not ok:
+                            return f"Blocked disallowed smartctl {raw_a} value ({val})."
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if any(la.startswith(p) for p in _SMARTCTL_VALUE_LONG_PREFIXES):
+                    flag_k, val = la.split("=", 1)
+                    if flag_k == "--device" and not _SMARTCTL_SAFE_DEVICE_TYPE_RE.match(val):
+                        return f"Blocked disallowed smartctl --device value ({val})."
+                    if flag_k == "--log" and not _SMARTCTL_SAFE_LOG_RE.match(val):
+                        return f"Blocked disallowed smartctl --log value ({val})."
+                    if flag_k == "--nocheck" and not _SMARTCTL_SAFE_NOCHECK_RE.match(val):
+                        return f"Blocked disallowed smartctl --nocheck value ({val})."
+                    if flag_k == "--json" and not re.fullmatch(r"[a-z]{1,4}", val):
+                        return f"Blocked disallowed smartctl --json value ({val})."
+                    i += 1
+                    continue
+                return f"Blocked mutating/disallowed smartctl flag ({raw_a})."
+            if raw_a.startswith("-") and len(raw_a) >= 2:
+                if raw_a in ("-d", "-l", "-n"):
+                    if i + 1 >= len(args):
+                        return f"Blocked smartctl missing value for {raw_a}."
+                    val = args[i + 1]
+                    ok = (
+                        (_SMARTCTL_SAFE_DEVICE_TYPE_RE.match(val) if raw_a == "-d" else None)
+                        or (_SMARTCTL_SAFE_LOG_RE.match(val) if raw_a == "-l" else None)
+                        or (_SMARTCTL_SAFE_NOCHECK_RE.match(val) if raw_a == "-n" else None)
+                    )
+                    if not ok:
+                        return f"Blocked disallowed smartctl {raw_a} value ({val})."
+                    i += 2
+                    continue
+                if raw_a in ("-h", "-V"):
+                    i += 1
+                    continue
+                if all(ch in _SMARTCTL_ALLOWED_SHORT_BOOL for ch in raw_a[1:]):
+                    i += 1
+                    continue
+                return f"Blocked mutating/disallowed smartctl short flag ({raw_a})."
+            if not _SMARTCTL_SAFE_DEV_PATH_RE.match(raw_a):
+                return f"Blocked non-device smartctl target ({raw_a})."
+            i += 1
         return None
 
     return None
@@ -562,6 +826,18 @@ class CommandSafetyGate:
                 reason="Empty tokenized command rejected.",
                 requires_human_approval=True,
                 matched_rules=["empty_command"],
+            )
+
+        # Reject leading inline environment variable assignment (`FOO=bar cmd`, `LD_PRELOAD=... df`)
+        if _ENV_ASSIGN_PREFIX_RE.match(tokens[0]):
+            return GatekeeperVerdict(
+                command=raw_cmd,
+                scope=scope,
+                verdict="dangerous",
+                stage="deterministic_prefilter",
+                reason="Blocked inline environment variable assignment prefix.",
+                requires_human_approval=True,
+                matched_rules=["env_var_assignment"],
             )
 
         # Normalize shell-unquoted command so `r''m`, `r\m`, `s''udo`, `ch""mod` are caught deterministically
@@ -708,7 +984,8 @@ class CommandSafetyGate:
         }
 
         owns_client = self._client is None
-        client = self._client or httpx.Client(timeout=self.config.gatekeeper_timeout_s)
+        client = self._client or httpx.Client(timeout=self.config.gatekeeper_timeout_s, trust_env=False)
+        is_mutating = _is_mutating_maintenance(tokens)
         try:
             self.llm_call_count += 1
             resp = client.post(f"{self.config.url.rstrip('/')}/api/generate", json=payload)
@@ -718,6 +995,12 @@ class CommandSafetyGate:
             reason = str(parsed.get("reason", "")).strip() or "Classified by local CPU gatekeeper."
             if verdict not in ("safe", "dangerous", "out_of_scope"):
                 raise ValueError(f"Invalid verdict from model: {verdict!r}")
+            # Never allow a weak/compromised 3B LLM to waive human approval on a mutating verb,
+            # or to bless an un-scoped mutating command without explicit allowed_targets.
+            if is_mutating and not allowed_set and verdict == "safe":
+                verdict = "dangerous"
+                reason = "Mutating command without explicit allowed_targets requires human approval."
+            requires_approval = (verdict != "safe") or is_mutating
             return GatekeeperVerdict(
                 command=raw_cmd,
                 scope=scope,
@@ -725,7 +1008,7 @@ class CommandSafetyGate:
                 stage="cpu_llm_judge",
                 reason=reason,
                 model=self.config.gatekeeper_model,
-                requires_human_approval=(verdict != "safe"),
+                requires_human_approval=requires_approval,
             )
         except Exception as exc:
             return GatekeeperVerdict(

@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from clawops.adapters.base import HealthStatus, MutationRefusedError, TargetHealth
+from clawops.adapters.base import HealthStatus, MutationRefusedError, TargetHealth, bounded_get_json
 from clawops.config import ClawOpsConfig, ProxmoxTargetConfig
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
@@ -51,6 +51,20 @@ class ProxmoxAdapter:
                 verify=self.target.verify_tls,
                 timeout=8.0,
                 headers=self._headers(),
+                trust_env=False,
+            ),
+            True,
+        )
+
+    def _get_canary_client(self) -> tuple[httpx.Client, bool]:
+        """Dedicated canary client with NO Proxmox PVEAPIToken header and trust_env=False."""
+        if self._client is not None:
+            return self._client, False
+        return (
+            httpx.Client(
+                verify=self.target.verify_tls,
+                timeout=8.0,
+                trust_env=False,
             ),
             True,
         )
@@ -60,9 +74,10 @@ class ProxmoxAdapter:
         client, owns_client = self._get_client()
         try:
             node = self.target.node
-            status_resp = client.get(f"/api2/json/nodes/{node}/status")
-            status_resp.raise_for_status()
-            node_data: dict[str, Any] = status_resp.json().get("data", {})
+            status_code, status_body = bounded_get_json(client, f"/api2/json/nodes/{node}/status")
+            if status_code >= 400 or not isinstance(status_body, dict):
+                raise httpx.HTTPStatusError(f"HTTP {status_code}", request=httpx.Request("GET", self.target.url), response=httpx.Response(status_code))
+            node_data: dict[str, Any] = status_body.get("data", {})
 
             cpu_pct = round(float(node_data.get("cpu", 0.0)) * 100.0, 1)
             mem = node_data.get("memory", {})
@@ -160,7 +175,8 @@ class ProxmoxAdapter:
                 target_id=self.target.name,
                 source="proxmox",
                 status=HealthStatus.UNKNOWN,
-                summary=f"unreachable: {exc}",
+                summary="proxmox unreachable",
+                logs=[f"proxmox poll error: {type(exc).__name__}: {str(exc)[:200]}"],
             )
         finally:
             if owns_client:
@@ -177,7 +193,7 @@ class ProxmoxAdapter:
         """Check canary /health endpoint; fail closed on missing healthy=True, bad body, or errors (D12)."""
         if not self.target.canary_service_url:
             return False, {"error": "no canary_service_url configured"}
-        client, owns_client = self._get_client()
+        client, owns_client = self._get_canary_client()
         try:
             resp = client.get(f"{self.target.canary_service_url.rstrip('/')}/health")
             try:
@@ -189,7 +205,7 @@ class ProxmoxAdapter:
             is_healthy = resp.status_code == 200 and body.get("healthy") is True
             return is_healthy, body
         except Exception as exc:
-            return False, {"error": f"canary unreachable: {exc}"}
+            return False, {"error": f"canary unreachable: {type(exc).__name__}"}
         finally:
             if owns_client:
                 client.close()
@@ -199,7 +215,7 @@ class ProxmoxAdapter:
         self._require_allowlisted(mutable_target_id)
         if not self.target.canary_service_url:
             raise ValueError("canary_service_url is not configured")
-        client, owns_client = self._get_client()
+        client, owns_client = self._get_canary_client()
         try:
             resp = client.post(
                 f"{self.target.canary_service_url.rstrip('/')}/snapshot",
@@ -217,7 +233,7 @@ class ProxmoxAdapter:
         clean_version = _validate_canary_token(version, "version")
         if not self.target.canary_service_url:
             raise ValueError("canary_service_url is not configured")
-        client, owns_client = self._get_client()
+        client, owns_client = self._get_canary_client()
         try:
             resp = client.post(
                 f"{self.target.canary_service_url.rstrip('/')}/deploy",
@@ -241,7 +257,7 @@ class ProxmoxAdapter:
         )
         if not self.target.canary_service_url:
             raise ValueError("canary_service_url is not configured")
-        client, owns_client = self._get_client()
+        client, owns_client = self._get_canary_client()
         try:
             resp = client.post(
                 f"{self.target.canary_service_url.rstrip('/')}/rollback",

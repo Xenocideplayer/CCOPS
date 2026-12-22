@@ -3,21 +3,41 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
+import sys
 from typing import Any, Callable
 
 from clawops.adapters.base import HealthStatus, TargetHealth
 from clawops.config import StorageProbeConfig, UpsTargetConfig
+from clawops.safe_which import which as _which_on_path
 
 _UPS_SPEC_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._:-]+$")
 _DEV_PATH_RE = re.compile(r"^/dev/[a-zA-Z0-9_-]{1,32}$")
 _ALLOWED_PERCCLI_BINS = frozenset({"perccli", "perccli64", "storcli", "storcli64"})
+_SYSTEM_BIN_PATH = "/usr/sbin:/usr/bin:/sbin:/bin:/opt/MegaRAID/perccli:/opt/MegaRAID/storcli"
+_UPS_KNOWN_STATUS_TOKENS = frozenset({"OL", "OB", "LB", "HB", "RB", "CHRG", "DISCHRG", "BYPASS", "CAL", "OFF", "OVER", "TRIM", "BOOST", "FSD"})
+
+
+def _resolve_system_bin(name: str) -> str | None:
+    """Resolve probe binary strictly from trusted system directories (absolute PATH entries on Windows), never cwd."""
+    if "/" in name or "\\" in name:
+        return None
+    if sys.platform == "win32":  # shutil.which would try the current directory first
+        return _which_on_path(name)
+    return shutil.which(name, path=_SYSTEM_BIN_PATH)
 
 
 def _default_probe_run(cmd: list[str]) -> tuple[int, str]:
+    if not cmd:
+        return 127, "empty command"
+    resolved = _resolve_system_bin(cmd[0]) if not os.path.isabs(cmd[0]) else cmd[0]
+    if not resolved:
+        return 127, f"{cmd[0]} not found in system directories"
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+        proc = subprocess.run([resolved, *cmd[1:]], capture_output=True, text=True, timeout=10, check=False)
         return proc.returncode, (proc.stdout or proc.stderr or "").strip()
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
         return 127, str(exc)
@@ -195,21 +215,23 @@ class UpsAdapter:
         charge = parsed["battery_charge_pct"]
         runtime = parsed["battery_runtime_s"]
 
-        if raw_status == "UNKNOWN":
+        safe_tokens = [tok for tok in raw_status.split() if tok in _UPS_KNOWN_STATUS_TOKENS]
+        safe_status_str = " ".join(safe_tokens) if safe_tokens else "UNKNOWN"
+        if raw_status == "UNKNOWN" or not safe_tokens:
             status = HealthStatus.UNKNOWN
-            summary = "ups.status missing from upsc output"
+            summary = "ups.status missing or unrecognized in upsc output"
         elif low_battery:
             status = HealthStatus.CRITICAL
-            summary = f"UPS LOW BATTERY ({raw_status}, charge={charge}%) — lockdown active"
+            summary = f"UPS LOW BATTERY ({safe_status_str}, charge={charge}%) — lockdown active"
         elif on_battery:
             status = HealthStatus.DEGRADED
-            summary = f"UPS ON BATTERY ({raw_status}, charge={charge}%, runtime={runtime}s) — updates deferred"
+            summary = f"UPS ON BATTERY ({safe_status_str}, charge={charge}%, runtime={runtime}s) — updates deferred"
         else:
             status = HealthStatus.HEALTHY
-            summary = f"UPS online ({raw_status}, charge={charge}%)"
+            summary = f"UPS online ({safe_status_str}, charge={charge}%)"
 
         metrics: dict[str, float | int | str | bool] = {
-            "ups_status": raw_status,
+            "ups_status": safe_status_str,
             "on_battery": on_battery,
             "low_battery": low_battery,
         }

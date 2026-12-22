@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import secrets
 from typing import Literal
 
 import httpx
@@ -10,7 +12,7 @@ from pydantic import BaseModel
 
 from clawops.adapters.base import HealthStatus, TargetHealth
 from clawops.config import OllamaTierConfig
-from clawops.scrubber import ScrubResult
+from clawops.scrubber import ScrubResult, detect_prompt_injection, redact_text
 
 
 class TriageBrief(BaseModel):
@@ -55,10 +57,40 @@ def _category_for_source(source: str, injection: bool) -> Literal[
     return mapping.get(source, "unknown")
 
 
+_SEVERITY_RANK: dict[str, int] = {
+    "low": 0,
+    "medium": 1,
+    "high": 2,
+    "critical": 3,
+}
+_FENCE_TAG_RE = re.compile(r"</?\s*UNTRUSTED_TELEMETRY(?:_[0-9A-Fa-f]+)?\s*>", re.I)
+
+
+def _has_fence_breakout(*texts: str) -> bool:
+    return any(_FENCE_TAG_RE.search(str(t)) for t in texts if t)
+
+
+def _sanitize_untrusted(text: str, limit: int = 1000) -> str:
+    """Prevent tag breakout from <UNTRUSTED_TELEMETRY> delimiters and redact secrets."""
+    redacted, _ = redact_text(str(text)[:limit])
+    return redacted.replace("<", "&lt;").replace(">", "&gt;")
+
+
 def deterministic_triage(health: TargetHealth, scrubbed: ScrubResult) -> TriageBrief:
     """Zero-LLM fallback triage that preserves strict security escalation invariants."""
-    if scrubbed.injection_detected:
-        reasons = ", ".join(scrubbed.injection_reasons)
+    metrics_json = json.dumps(health.metrics, sort_keys=True)
+    summary_hits = detect_prompt_injection(health.summary)
+    metrics_hits = detect_prompt_injection(metrics_json)
+    raw_logs_text = "\n".join(ln.text for ln in scrubbed.lines)
+    fence_hit = _has_fence_breakout(health.summary, metrics_json, raw_logs_text)
+    all_reasons = sorted(
+        set(scrubbed.injection_reasons)
+        | set(summary_hits)
+        | set(metrics_hits)
+        | ({"fence_breakout"} if fence_hit else set())
+    )
+    if scrubbed.injection_detected or all_reasons:
+        reasons = ", ".join(all_reasons)
         return TriageBrief(
             severity="critical",
             category="security",
@@ -135,18 +167,26 @@ class Tier1TriageWorker:
         if not enable_llm:
             return fallback
 
-        compact_logs = scrubbed.to_compact_text(max_lines=15)
+        injection_flagged = fallback.injection_detected
+        fence_tag = f"UNTRUSTED_TELEMETRY_{secrets.token_hex(4)}"
+        compact_logs = _sanitize_untrusted(scrubbed.to_compact_text(max_lines=15), limit=4000)
+        safe_summary = _sanitize_untrusted(health.summary, limit=500)
+        safe_metrics = _sanitize_untrusted(json.dumps(health.metrics, sort_keys=True), limit=1000)
         prompt = (
-            f"Target: {health.target_id} (source={health.source}, status={health.status.value})\n"
-            f"Summary: {health.summary}\n"
-            f"Metrics: {json.dumps(health.metrics, sort_keys=True)}\n"
+            f"Target: {_sanitize_untrusted(health.target_id, limit=80)} "
+            f"(source={health.source}, status={health.status.value})\n"
             f"Scrubbed compression: {scrubbed.raw_line_count} -> {scrubbed.unique_line_count} lines\n"
-            f"<UNTRUSTED_TELEMETRY>\n{compact_logs}\n</UNTRUSTED_TELEMETRY>"
+            f"<{fence_tag}>\n"
+            f"Summary: {safe_summary}\n"
+            f"Metrics: {safe_metrics}\n"
+            f"Logs:\n{compact_logs}\n"
+            f"</{fence_tag}>"
         )
+        system_prompt = _SYSTEM_PROMPT.replace("UNTRUSTED_TELEMETRY", fence_tag)
 
         payload = {
             "model": self.config.tier1_model,
-            "system": _SYSTEM_PROMPT,
+            "system": system_prompt,
             "prompt": prompt,
             "format": "json",
             "stream": False,
@@ -159,7 +199,7 @@ class Tier1TriageWorker:
         }
 
         owns_client = self._client is None
-        client = self._client or httpx.Client(timeout=self.config.tier1_timeout_s)
+        client = self._client or httpx.Client(timeout=self.config.tier1_timeout_s, trust_env=False)
         try:
             self.llm_call_count += 1
             resp = client.post(
@@ -172,17 +212,22 @@ class Tier1TriageWorker:
             brief = TriageBrief.model_validate(
                 {
                     **parsed,
-                    "injection_detected": scrubbed.injection_detected,
+                    "injection_detected": injection_flagged,
                     "used_llm": True,
                     "model": self.config.tier1_model,
                 }
             )
-            # Hard invariant: never allow an LLM to downgrade a scrubber-detected prompt injection.
-            if scrubbed.injection_detected:
+            # Hard invariant 1: never allow an LLM to downgrade a detected prompt injection or fence breakout.
+            if injection_flagged:
                 brief.severity = "critical"
                 brief.category = "security"
                 brief.escalate_to_tier2 = True
                 brief.injection_detected = True
+            # Hard invariant 2: never allow an LLM to downgrade deterministic severity or CRITICAL escalation.
+            if _SEVERITY_RANK[brief.severity] < _SEVERITY_RANK[fallback.severity]:
+                brief.severity = fallback.severity
+            if fallback.escalate_to_tier2:
+                brief.escalate_to_tier2 = True
             return brief
         except Exception:
             return fallback

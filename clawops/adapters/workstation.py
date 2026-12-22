@@ -5,16 +5,29 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from typing import Any
 
 from clawops.adapters.base import HealthStatus, TargetHealth
 from clawops.config import WorkstationTargetConfig
+from clawops.safe_which import which as _which_on_path
+
+
+_SYSTEM_BIN_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
 
 def _run_readonly(cmd: list[str], timeout: float = 4.0) -> tuple[int, str]:
+    if not cmd:
+        return 127, ""
+    if sys.platform == "win32":  # shutil.which would try the current directory first
+        resolved = _which_on_path(cmd[0])
+    else:
+        resolved = shutil.which(cmd[0], path=_SYSTEM_BIN_PATH)
+    if not resolved:
+        return 127, ""
     try:
         proc = subprocess.run(
-            cmd,
+            [resolved, *cmd[1:]],
             capture_output=True,
             text=True,
             timeout=timeout,
