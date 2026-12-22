@@ -652,6 +652,86 @@ def cleanup(
         click.echo(f"  Scrubbed demo bundle written and checked for leaks: {report.bundle_dir}")
 
 
+@main.command("verify-plan")
+@click.argument("plan_file", type=click.Path(exists=True, path_type=Path))
+@click.option("--request", "user_request", required=True, help="Original human request to check plan scope against.")
+@click.option("--external-ai", is_flag=True, help="Mark plan as authored by an external/user AI (forces local 14B second-opinion audit).")
+@click.option("--second-opinion", is_flag=True, help="Force local 14B secondary-opinion dependency & supply-chain audit.")
+@click.option("--no-llm", is_flag=True, help="Run Stage-0 deterministic anti-poison & OS package registry checks only.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON verification result.")
+@click.pass_context
+def verify_plan(
+    ctx: click.Context,
+    plan_file: Path,
+    user_request: str,
+    external_ai: bool,
+    second_opinion: bool,
+    no_llm: bool,
+    as_json: bool,
+) -> None:
+    """Verify an AI-proposed human-readable plan via Stage-0 package oracle, 3B gate, and 14B second opinion."""
+    from dataclasses import asdict
+    import yaml as _yaml
+    from clawops.plan_verifier import ExecutionPlan, verify_execution_plan
+
+    config: ClawOpsConfig = ctx.obj["config"]
+    raw_text = plan_file.read_text(encoding="utf-8")
+    try:
+        raw_data = _yaml.safe_load(raw_text)
+        if not isinstance(raw_data, dict):
+            raise ValueError("Plan file must contain a JSON or YAML object.")
+        if external_ai:
+            raw_data["external_ai_author"] = True
+        plan = ExecutionPlan.model_validate(raw_data)
+    except Exception as exc:
+        raise click.ClickException(f"Invalid plan file: {exc}") from exc
+
+    res = verify_execution_plan(
+        plan,
+        user_request=user_request,
+        ollama_cfg=config.ollama,
+        enable_llm=not no_llm,
+        force_second_opinion=second_opinion,
+    )
+    _build_store(config).record_action(
+        "operator",
+        "verify_plan",
+        res.verdict,
+        {
+            "external_ai": plan.external_ai_author,
+            "packages": len(res.package_checks),
+            "blockers": len(res.stage0_blockers),
+            "second_opinion_ran": bool(res.second_opinion_review and res.second_opinion_review.ran),
+        },
+    )
+    if as_json:
+        click.echo(json.dumps(asdict(res), indent=2))
+    else:
+        click.echo(res.human_plan_markdown)
+        click.echo("")
+        click.echo(f"=== Plan Verification Verdict: {res.verdict.upper()} (requires_human_approval={res.requires_human_approval}) ===")
+        if res.package_checks:
+            click.echo("Package Registry Oracle:")
+            for pc in res.package_checks:
+                click.echo(f"  - {pc.package}: {pc.status} ({pc.detail})")
+        for b in res.stage0_blockers:
+            click.echo(f"  [BLOCKER] {b}")
+        for w in res.stage0_warnings:
+            click.echo(f"  [WARNING] {w}")
+        if res.primary_review:
+            click.echo(f"Primary 3B ({res.primary_review.model}): {res.primary_review.verdict} — {res.primary_review.rationale}")
+        if res.second_opinion_review:
+            click.echo(f"Second-Opinion 14B ({res.second_opinion_review.model}): {res.second_opinion_review.verdict} — {res.second_opinion_review.rationale}")
+        if res.unforeseen_dependencies:
+            click.echo("Unforeseen / Missing Dependencies Flagged:")
+            for dep in res.unforeseen_dependencies:
+                click.echo(f"  * {dep}")
+    if res.verdict == "rejected":
+        sys.exit(2)
+    if res.verdict == "needs_revision":
+        sys.exit(1)
+
+
 from clawops.setup_cli import register as _register_setup  # noqa: E402
 
 _register_setup(main)
