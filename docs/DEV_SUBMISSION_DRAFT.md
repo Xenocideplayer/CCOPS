@@ -124,6 +124,6 @@ A short, trimmed run of the OpenClaw agent in the sandbox:
 
 ## Team
 
-- [@Xenocideplayer](https://github.com/Xenocideplayer): audits, tests, the simulator and the system lead. This DEV account is the entry.
+- [@esmbev](https://dev.to/esmbev) (GitHub: [Xenocideplayer](https://github.com/Xenocideplayer)): audits, tests, the simulator and the system lead. This DEV account is the entry.
 - [@ChinoCappuchino](https://github.com/ChinoCappuchino): security core and hardware adapters.
 - [@keebler3232](https://github.com/keebler3232): operator experience, docs and demo.
