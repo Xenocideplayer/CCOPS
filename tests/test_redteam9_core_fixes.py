@@ -147,7 +147,10 @@ def test_updater_exact_branch_match_and_local_config_preservation(tmp_path: Path
     prev_rel = updater.releases_dir / "111111111111"
     (prev_rel / "config").mkdir(parents=True)
     (prev_rel / "config" / "clawops.local.yaml").write_text("mode: live\n", encoding="utf-8")
-    updater.current_link.symlink_to(prev_rel)
+    try:
+        updater.current_link.symlink_to(prev_rel)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks are not available here: {exc}")
 
     src_repo = tmp_path / "origin_repo"
     (src_repo / "clawops").mkdir(parents=True)
