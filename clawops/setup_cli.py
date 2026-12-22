@@ -129,7 +129,7 @@ def register(main: click.Group) -> None:
                 existing = yaml.load(out.read_text(encoding="utf-8"), Loader=_StrictLoader) or {}   # noqa: S506 - SafeLoader subclass
                 if not isinstance(existing, dict):
                     raise ValueError("not a mapping")
-            except (yaml.YAMLError, UnicodeDecodeError, OSError, ValueError) as exc:
+            except (yaml.YAMLError, UnicodeDecodeError, OSError, ValueError, TypeError, RecursionError) as exc:
                 raise click.ClickException(f"{out} exists but cannot be read as a config ({type(exc).__name__}). Fix or move it first.") from None
             try:
                 known = discovery.monitored_hosts(ClawOpsConfig.model_validate(existing))

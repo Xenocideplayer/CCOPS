@@ -38,11 +38,14 @@ class DecisionRequest(BaseModel):
 
 
 def _view(config: ClawOpsConfig, a: dict[str, Any]) -> dict[str, Any]:
+    # The command, scope and target are shown exactly as the queue stored them: it already checked that nothing secret is in
+    # them and kept addresses readable. Masking them a second time would make two different hosts look alike and push the end
+    # of a long command past the cut-off.
     return {
         "id": a["id"], "ts": a["ts"], "expires": a["expires"], "state": a["state"],
-        "target": safe_text(config, a["target_id"], 80), "verdict": a["verdict"], "stage": safe_text(config, a["stage"], 40),
-        "reason": safe_text(config, a["reason"], 240), "command": safe_text(config, a["command"], 500),
-        "scope": safe_text(config, a["scope"], 200), "fingerprint": a["fingerprint"],
+        "target": a["target_id"], "verdict": a["verdict"], "stage": safe_text(config, a["stage"], 40),
+        "reason": safe_text(config, a["reason"], 240), "command": a["command"],
+        "scope": a["scope"], "fingerprint": a["fingerprint"],
         "decided_ts": a["decided_ts"], "via": a["decided_via"],
     }
 

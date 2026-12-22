@@ -6,9 +6,17 @@
 A locked file that changes or disappears fails the check. To legitimately
 change one, the audit owner re-locks it and says why in docs/AUDIT_LOG.md.
 """
+import sys
+
+if __name__ == "__main__":
+    # Run as a script, Python puts this folder first on the import path: a file added here named like a standard module
+    # (json.py, hashlib.py) would be imported instead and could make the check pass. Take the folder off first.
+    _os = sys.modules["os"]
+    _here = _os.path.dirname(_os.path.abspath(__file__))
+    sys.path[:] = [p for p in sys.path if p and _os.path.abspath(p) != _here]
+
 import hashlib
 import json
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent

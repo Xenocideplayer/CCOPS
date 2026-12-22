@@ -1,5 +1,17 @@
 # Ownership per docs/MASTER_PLAN.md section 4.
 # Security core: Chino
+# Fallback owners (a later, more specific line below wins). Anything under tests/, the build files and the security-relevant
+# core modules the operator owns must not be changeable without the operator's review.
+/tests/                          @Xenocideplayer
+/pyproject.toml                  @Xenocideplayer
+/uv.lock                         @Xenocideplayer
+/scripts/                        @Xenocideplayer
+/clawops/approvals.py            @Xenocideplayer
+/clawops/store.py                @Xenocideplayer
+/clawops/config.py               @Xenocideplayer
+/clawops/collector.py            @Xenocideplayer
+/clawops/osinfo/               @Xenocideplayer
+
 /openshell/                      @ChinoCappuchino
 /clawops/gatekeeper.py           @ChinoCappuchino
 /clawops/node_agent.py           @ChinoCappuchino

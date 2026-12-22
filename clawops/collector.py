@@ -68,6 +68,8 @@ ALERT_COOLDOWN_S = 1800.0     # the same alert is posted again only after this l
 
 POLL_DEADLINE_S = 60.0          # no single device may hold a whole poll cycle longer than this
 MAX_PARALLEL_POLLS = 8
+MAX_ABANDONED_POLLS = 24          # stuck polls we have given up on but cannot kill; more than this and new ones are not started
+MAX_SCANNED_LOG_LINES = 200       # lines checked for instructions (storage keeps fewer)
 MAX_METRIC_BYTES = 64 * 1024
 
 
@@ -80,6 +82,8 @@ def _adapter_key(adapter: object) -> str:
     """Identity of one device for the in-flight guard: the adapter type plus everything in its configuration. Two targets
     that merely share a name (a Proxmox host and its BMC) are different devices and must both be polled."""
     target = getattr(adapter, "target", None)
+    if target is None:
+        return type(adapter).__name__                               # nothing better to tell them apart by
     try:
         detail = target.model_dump_json()           # type: ignore[union-attr]
     except Exception:
@@ -87,21 +91,52 @@ def _adapter_key(adapter: object) -> str:
     return f"{type(adapter).__name__}:{hashlib.sha256(detail.encode('utf-8', 'replace')).hexdigest()[:16]}"
 
 
+_MEASUREMENT = re.compile(r"\b(\d+)(?:\.\d+)?\s?(°?[CF]|%|W|V|A|Hz|rpm|RPM|ms|MB|GB|TB|MiB|GiB|KB|kB)(?![A-Za-z0-9])")
+
+
+def _steady_text(summary: str) -> str:
+    """The summary with each measurement reduced to its size class: `peak 90.1C` and `90.2C` are one alert, `86C` to `109C` is
+    a new one, and digits that are part of a name (`PS1`, `PS2`) are kept, so two different faults are never merged."""
+    return _MEASUREMENT.sub(lambda m: f"#{len(m.group(1))}{m.group(2)}", summary)
+
+
 class _Run(threading.Thread):
-    """One adapter poll on a daemon thread, so a device that never finishes cannot keep the program alive."""
+    """One adapter poll on a daemon thread, so a device that never finishes cannot keep the program alive.
+
+    It takes one of the parallel slots to start and gives it back when it ends or when the engine gives up on it, so a few
+    stuck devices cannot starve the healthy ones of slots (`abandoned` runs are counted and capped separately)."""
 
     def __init__(self, fn: Callable[[], TargetHealth], slots: threading.BoundedSemaphore) -> None:
         super().__init__(daemon=True)
         self._fn, self._slots = fn, slots
         self.result: TargetHealth | None = None
         self.error: BaseException | None = None
+        self.cancelled = False
+        self.abandoned = False
+        self.cycle = 0
+        self._held = False
+        self._lock = threading.Lock()
+
+    def release(self) -> None:
+        with self._lock:
+            if self._held:
+                self._held = False
+                self._slots.release()
 
     def run(self) -> None:
-        with self._slots:
-            try:
-                self.result = self._fn()
-            except BaseException as exc:          # noqa: BLE001 - handed to the caller
-                self.error = exc
+        while not self.cancelled:
+            if self._slots.acquire(timeout=0.2):
+                with self._lock:
+                    self._held = True
+                break
+        else:
+            return                                # gave up waiting for a slot: never started
+        try:
+            self.result = self._fn()
+        except BaseException as exc:          # noqa: BLE001 - handed to the caller
+            self.error = exc
+        finally:
+            self.release()
 
 
 class CollectorEngine:
@@ -120,6 +155,7 @@ class CollectorEngine:
         self._lockdown_fn = lockdown_fn or self._default_openshell_lockdown
         self._lockdown_active = False
         self._last_alert: dict[str, tuple[str, float]] = {}      # target -> (state, when): one post per state per cooldown
+        self._cycle = 0
         self._inflight: dict[str, _Run] = {}                    # a poll still running from an earlier cycle
         self._slots = threading.BoundedSemaphore(MAX_PARALLEL_POLLS)
 
@@ -247,17 +283,19 @@ class CollectorEngine:
         return out
 
     def _sanitize(self, health: TargetHealth) -> list[str]:
-        """Bound and redact everything a device told us, in place. Returns the free text to check for injection."""
+        """Bound and redact everything a device told us, in place. Returns the free text to check for instructions.
+        Text is redacted BEFORE it is cut to size, so a secret straddling the cut is not left half-shown."""
         cfg = self.config.redaction
         health.target_id = _clean_text(health.target_id, 80).strip() or "unknown"
         health.source = _clean_text(health.source, 40) or "unknown"
-        health.summary = redact_text(_clean_text(health.summary, 1000), cfg)[0]
-        health.logs = [_clean_text(x, 300) for x in list(health.logs)[:40]]
+        health.summary = redact_text(_clean_text(health.summary, 2000), cfg)[0][:1000]
+        raw_logs = [_clean_text(x, 600) for x in list(health.logs)[:MAX_SCANNED_LOG_LINES]]
+        health.logs = [redact_text(x, cfg)[0][:300] for x in raw_logs[:40]]
+        texts = [health.summary, *raw_logs]             # every line is checked, not only the ones that are kept
         metrics: dict = {}
-        texts = [health.summary]
         for key, value in list(health.metrics.items())[:100]:
             if isinstance(value, str):
-                value = redact_text(_clean_text(value, 300), cfg)[0]
+                value = redact_text(_clean_text(value, 600), cfg)[0][:300]
                 texts.append(value)
             elif isinstance(value, float) and not math.isfinite(value):
                 value = None
@@ -265,34 +303,55 @@ class CollectorEngine:
         if len(json.dumps(metrics, default=str)) > MAX_METRIC_BYTES:
             metrics = {"truncated": True}
         health.metrics = metrics
+        details = health.details if isinstance(health.details, dict) else {}
+        facts = details.get("facts")
+        for f in (facts if isinstance(facts, list) else [])[:100]:        # a remote machine chooses these words too
+            if isinstance(f, dict):
+                texts.extend(_clean_text(f[k], 200) for k in ("key", "label", "value") if isinstance(f.get(k), str))
         return texts
 
     def _poll_all(self, adapters: list) -> list[tuple[object, TargetHealth | None, BaseException | None]]:
         """Poll every adapter at the same time, each with a total deadline. One that stalls or drips bytes forever costs one
-        deadline for everybody, is reported as unknown, and is not asked again while its earlier poll is still running."""
+        deadline for everybody, is reported as unknown, and is not asked again while its earlier poll is still running. A
+        run that is given up on gives its slot back, so stuck devices cannot starve healthy ones; the number of such
+        abandoned runs is capped."""
         started = time.monotonic()
-        runs: dict[int, _Run | None] = {}
+        self._cycle += 1
+        self._inflight = {k: r for k, r in self._inflight.items() if r.is_alive()}
+        runs: dict[int, _Run | BaseException | None] = {}
         for a in adapters:
             key = _adapter_key(a)
             earlier = self._inflight.get(key)
-            if earlier is not None and earlier.is_alive():
+            if earlier is not None and earlier.is_alive() and earlier.cycle != self._cycle:
                 runs[id(a)] = None
                 continue
+            if sum(1 for r in self._inflight.values() if r.abandoned) >= MAX_ABANDONED_POLLS:
+                runs[id(a)] = TimeoutError("too many earlier polls of other devices are still stuck")
+                continue
             run = _Run(a.poll, self._slots)
+            run.cycle = self._cycle
+            try:
+                run.start()
+            except RuntimeError as exc:              # the system will not give another thread
+                runs[id(a)] = exc
+                continue
             self._inflight[key] = run
-            run.start()
             runs[id(a)] = run
         out = []
         for a in adapters:
             run = runs[id(a)]
             if run is None:
                 out.append((a, None, TimeoutError("the previous poll of this device is still running")))
-                continue
-            run.join(max(0.05, POLL_DEADLINE_S - (time.monotonic() - started)))
-            if run.is_alive():
-                out.append((a, None, TimeoutError(f"no complete answer within {int(POLL_DEADLINE_S)} s")))
+            elif isinstance(run, BaseException):
+                out.append((a, None, run))
             else:
-                out.append((a, run.result, run.error))
+                run.join(max(0.05, POLL_DEADLINE_S - (time.monotonic() - started)))
+                if run.is_alive():
+                    run.cancelled, run.abandoned = True, True
+                    run.release()
+                    out.append((a, None, TimeoutError(f"no complete answer within {int(POLL_DEADLINE_S)} s")))
+                else:
+                    out.append((a, run.result, run.error))
         return out
 
     def poll_once(self, enable_llm_triage: bool = True) -> PollCycleReport:
@@ -361,7 +420,7 @@ class CollectorEngine:
 
             # ZERO-LLM IDLE PATH: skip Tier-1 completely when target is healthy and clean
             if health.status == HealthStatus.HEALTHY and not scrubbed.injection_detected:
-                self._last_alert.pop(health.target_id, None)        # recovered: the next failure alerts again at once
+                self._last_alert.pop(f"{health.source}:{health.target_id}", None)        # recovered: the next failure alerts again at once
                 continue
 
             # Only escalate/triage on degraded/critical status or detected injection
@@ -392,13 +451,14 @@ class CollectorEngine:
             # earlier milder one; a prompt-injection alert is never held back at all.
             # Digits are dropped from the summary so `peak 90.1C`, `90.2C`... is one alert, not a new one every poll.
             steady = hashlib.sha256(
-                f"{health.target_id}:{health.status.value}:{re.sub(r'[0-9]+', '#', safe_summary)}".encode("utf-8")
+                f"{health.target_id}:{health.status.value}:{_steady_text(safe_summary)}".encode("utf-8")
             ).hexdigest()[:12]
             state = f"{steady}|{brief.severity}|{brief.escalate_to_tier2}"
-            last = self._last_alert.get(health.target_id)
+            alert_key = f"{health.source}:{health.target_id}"
+            last = self._last_alert.get(alert_key)
             if brief.injection_detected or last is None or last[0] != state or now - last[1] > ALERT_COOLDOWN_S:
                 if brief.escalate_to_tier2 or brief.injection_detected:       # only a post that was attempted starts a cooldown
-                    self._last_alert[health.target_id] = (state, now)
+                    self._last_alert[alert_key] = (state, now)
                 self._notify_discord_if_configured(health.target_id, brief)
 
         if report.lockdown_reasons:

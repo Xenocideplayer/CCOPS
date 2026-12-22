@@ -34,10 +34,15 @@ def _probe_tcp(host: str, probe: GenericProbeConfig) -> tuple[bool, float, str]:
         return False, (time.monotonic() - started) * 1000.0, f"tcp {probe.port} {type(exc).__name__}"
 
 
-def _probe_http(probe: GenericProbeConfig) -> tuple[bool, float, str]:
+def _probe_http(probe: GenericProbeConfig, live: list | None = None) -> tuple[bool, float, str]:
+    """`live` receives the open client so the caller can close it when it gives up on a device that drips bytes."""
     started = time.monotonic()
     try:
-        with httpx.Client(timeout=probe.timeout_s, verify=probe.verify_tls, follow_redirects=False) as client:
+        # trust_env=False: a proxy named in the environment must not be asked about (or shown) a device on the local network.
+        with httpx.Client(timeout=probe.timeout_s, verify=probe.verify_tls, follow_redirects=False,
+                          trust_env=False) as client:
+            if live is not None:
+                live.append(client)
             # The answer is judged on the status line alone: the body is never read, so a compressed reply (a few hundred
             # bytes that expand to hundreds of megabytes) costs nothing, and none is asked for.
             with client.stream("GET", str(probe.url), headers={"Accept-Encoding": "identity"}) as resp:
@@ -57,24 +62,44 @@ class GenericAdapter:
 
     def __init__(self, target: GenericTargetConfig) -> None:
         self.target = target
+        self._threads: dict[int, threading.Thread] = {}      # check number -> its thread, while an earlier poll left one running
 
-    def _run(self, probe: GenericProbeConfig) -> tuple[bool, float, str]:
-        return _probe_tcp(self.target.host, probe) if probe.kind == "tcp" else _probe_http(probe)
+    def _run(self, probe: GenericProbeConfig, live: list | None = None) -> tuple[bool, float, str]:
+        return _probe_tcp(self.target.host, probe) if probe.kind == "tcp" else _probe_http(probe, live)
 
     def _run_all(self, probes: list[GenericProbeConfig]) -> list[tuple[bool, float, str]]:
         """Every probe on its own daemon thread with a total deadline: a device that drips bytes forever neither blocks the
-        poll nor keeps the program from exiting (pool threads are joined at exit)."""
+        poll nor keeps the program from exiting (pool threads are joined at exit). A probe whose thread from an earlier poll
+        is still running is not started again (threads would pile up), and a thread still running at the deadline has its
+        connection closed so it ends."""
         slots: list[tuple[bool, float, str]] = [(False, 0.0, "no complete answer")] * len(probes)
+        clients: dict[int, list] = {}
+        started: dict[int, threading.Thread] = {}
 
         def work(i: int, probe: GenericProbeConfig) -> None:
-            slots[i] = self._run(probe)
+            slots[i] = self._run(probe, clients.setdefault(i, []))
 
-        threads = [threading.Thread(target=work, args=(i, p), daemon=True) for i, p in enumerate(probes)]
-        for t in threads:
+        for i, p in enumerate(probes):
+            earlier = self._threads.get(i)
+            if earlier is not None and earlier.is_alive():
+                slots[i] = (False, 0.0, "the previous check is still running")
+                continue
+            clients[i] = []
+            t = threading.Thread(target=work, args=(i, p), daemon=True)
+            started[i] = t
             t.start()
         deadline = time.monotonic() + max(p.timeout_s for p in probes) + 2.0
-        for t in threads:
+        for t in started.values():
             t.join(max(0.05, deadline - time.monotonic()))
+        for i, t in started.items():
+            if t.is_alive():
+                for c in clients.get(i, []):
+                    try:
+                        c.close()
+                    except Exception:               # noqa: BLE001 - best effort: the thread also ends on its own
+                        pass
+                t.join(0.2)
+            self._threads[i] = t
         return list(slots)
 
     def poll(self) -> TargetHealth:

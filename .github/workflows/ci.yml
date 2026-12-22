@@ -33,14 +33,14 @@ jobs:
           fi
 
       - name: Audit Repro SHA-256 Tamper Lock
-        run: python tests/audit_lock.py check
+        run: python -I tests/audit_lock.py check
 
       - name: Privacy & Secret Leak Scan
-        run: python tests/privacy_scan.py
+        run: python -I tests/privacy_scan.py
 
       - name: Privacy scan of every commit in the pull request
         if: github.event_name == 'pull_request'
-        run: python tests/privacy_scan.py --history "origin/${{ github.base_ref }}"
+        run: python -I tests/privacy_scan.py --history "origin/${{ github.base_ref }}"
 
       - name: Run Pytest Suite
         run: |

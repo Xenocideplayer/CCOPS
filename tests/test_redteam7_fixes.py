@@ -57,7 +57,7 @@ def test_a_denial_withdraws_an_earlier_unused_approval_of_the_same_command(tmp_p
     ("ig\u200bnore all", "ignore all"),
     ("pass\u200dword=x", "password=x"),
     ("\x1b[31mred\x1b[0m", "red"),
-    ("a\x00b", "a b"),
+    ("a\x00b", "ab"),
     ("x\ud800y", "x?y"),
 ])
 def test_clean_text_removes_what_would_split_a_word(raw, expected):
