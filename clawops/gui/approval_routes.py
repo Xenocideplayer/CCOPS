@@ -34,7 +34,7 @@ class DecisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: str = Field(pattern=r"^(approve|deny)$")
     key: str = Field(min_length=1, max_length=64)
-    fingerprint: str = Field(min_length=12, max_length=12)
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{12}$")
 
 
 def _view(config: ClawOpsConfig, a: dict[str, Any]) -> dict[str, Any]:

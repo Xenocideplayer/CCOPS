@@ -1,5 +1,9 @@
 # Ownership per docs/MASTER_PLAN.md section 4.
 # Security core: Chino
+# Default owner for every file no later line names (the GUI, probe, state machine, docs, config, .gitignore ...).
+# The last matching line wins, so the specific lines below still name Chino and Keebler for their files.
+*                                @Xenocideplayer
+
 # Fallback owners (a later, more specific line below wins). Anything under tests/, the build files and the security-relevant
 # core modules the operator owns must not be changeable without the operator's review.
 /tests/                          @Xenocideplayer

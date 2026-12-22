@@ -358,6 +358,7 @@ class CollectorEngine:
         """Run one deterministic Tier-0 poll cycle across all configured targets."""
         report = PollCycleReport()
         before_calls = self.triage_worker.llm_call_count
+        llm_ok = enable_llm_triage      # turned off for the rest of the cycle when the model fails once (hung Ollama)
 
         adapters = self._build_adapters()
         for adapter, polled, failure in self._poll_all(adapters):
@@ -424,11 +425,15 @@ class CollectorEngine:
                 continue
 
             # Only escalate/triage on degraded/critical status or detected injection
+            calls_then = self.triage_worker.llm_call_count
             brief = self.triage_worker.triage(
                 health=health,
                 scrubbed=scrubbed,
-                enable_llm=enable_llm_triage,
+                enable_llm=llm_ok,
             )
+            if llm_ok and self.triage_worker.llm_call_count > calls_then and not brief.used_llm:
+                llm_ok = False
+                logger.warning("the triage model did not answer; skipping it for the rest of this cycle")
             dedup_key = hashlib.sha256(
                 f"{health.target_id}:{health.status.value}:{safe_summary}".encode("utf-8")
             ).hexdigest()[:12]

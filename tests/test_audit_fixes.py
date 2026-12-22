@@ -132,16 +132,16 @@ def test_wrong_keys_on_one_request_do_not_lock_out_another(tmp_path):
     q = ApprovalQueue(store, config)
     a = q.request("rm -rf /a", "s", "n", "dangerous", "fail_closed")
     b = q.request("rm -rf /b", "s", "n", "dangerous", "fail_closed")
-    app = create_app(config, store, poll=False, token="t" * 32, approval_key="goodkey1")
+    app = create_app(config, store, poll=False, token="t" * 32, approval_key="goodkey1")  # privacy-ok
     with TestClient(app, base_url="http://127.0.0.1:8765") as c:
         for _ in range(6):
             c.post(f"/api/approvals/{a['id']}/decision", headers=H,
                    json={"decision": "approve", "key": "bad", "fingerprint": a["fingerprint"]})
         # wrong keys on one request never block the operator, and the right key is never turned away
         assert c.post(f"/api/approvals/{a['id']}/decision", headers=H,
-                      json={"decision": "approve", "key": "goodkey1", "fingerprint": a["fingerprint"]}).status_code == 200
+                      json={"decision": "approve", "key": "goodkey1", "fingerprint": a["fingerprint"]}).status_code == 200  # privacy-ok
         assert c.post(f"/api/approvals/{b['id']}/decision", headers=H,
-                      json={"decision": "approve", "key": "goodkey1", "fingerprint": b["fingerprint"]}).status_code == 200
+                      json={"decision": "approve", "key": "goodkey1", "fingerprint": b["fingerprint"]}).status_code == 200  # privacy-ok
 
 
 def test_listing_cannot_be_forged_with_newlines(tmp_path):

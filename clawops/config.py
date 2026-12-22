@@ -448,8 +448,14 @@ class ClawOpsConfig(_Strict):
             names.append(self.workstation.name)
         if self.os_info.enabled:
             names.append(self.os_info.name)
+        for single in (self.unifi, self.headscale):
+            if single is not None:
+                names.append(single.name)
+        for optional in (self.ups, self.storage_probe):
+            if optional.enabled:
+                names.append(optional.name)
         seen: set[str] = set()
-        for name in names:
+        for name in (n.strip() for n in names):      # the collector strips names too, so "rack " and "rack" are one target
             if name in seen:
                 raise ValueError("two targets have the same name; every target needs its own (for example r730-pve and r730-bmc)")
             seen.add(name)
@@ -467,8 +473,8 @@ class ClawOpsConfig(_Strict):
     @field_validator("poll_interval_seconds")
     @classmethod
     def _validate_poll_interval(cls, value: int) -> int:
-        if value < 2:
-            raise ValueError("poll_interval_seconds must be >= 2")
+        if value < 2 or value > 86400:
+            raise ValueError("poll_interval_seconds must be between 2 and 86400")
         return value
 
     def is_mutable_allowed(self, target_id: str) -> bool:

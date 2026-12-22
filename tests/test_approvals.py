@@ -18,7 +18,7 @@ from clawops.gui import create_app
 from clawops.store import StateStore
 
 TOKEN = "t" * 32
-KEY = "k3y12345"
+KEY = "k3y12345"  # privacy-ok
 CMD = ("rm -rf /var/log/old", "Free disk space", "node-02")
 
 

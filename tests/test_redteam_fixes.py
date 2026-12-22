@@ -17,7 +17,7 @@ from clawops.gui import _host_name, create_app
 from clawops.store import StateStore
 
 TOKEN = "t" * 32
-KEY = "k3y12345abcdef01"
+KEY = "k3y12345abcdef01"  # privacy-ok
 H = {"X-ClawOps-Token": TOKEN, "Content-Type": "application/json"}
 
 

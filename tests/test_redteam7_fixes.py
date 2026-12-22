@@ -66,7 +66,7 @@ def test_clean_text_removes_what_would_split_a_word(raw, expected):
 
 def test_the_node_client_text_cleaner_uses_the_same_rules():
     from clawops.osinfo import plain
-    assert plain("pass\u200bword=hunter2hunter2") == "password=hunter2hunter2"
+    assert plain("pass\u200bword=hunter2hunter2") == "password=hunter2hunter2"  # privacy-ok
 
 
 def test_zero_width_characters_do_not_hide_an_injection_or_a_secret(tmp_path):
@@ -229,7 +229,7 @@ def test_discovery_peek_does_not_decode_a_compressed_reply():
 # -- config and store --------------------------------------------------------------------------------------------------
 
 def test_a_config_error_never_echoes_what_was_pasted(tmp_path):
-    secret = "SuperSecretValue123456"
+    secret = "SuperSecretValue123456"  # privacy-ok
     path = tmp_path / "c.yaml"
     path.write_text(json.dumps({"proxmox_targets": [{"name": "p", "url": "https://192.0.2.9:8006", "node": secret}],   # privacy-ok
                                 secret: 1}), encoding="utf-8")
@@ -248,14 +248,14 @@ def test_every_address_setting_refuses_credentials_in_the_address():
 
 def test_a_secret_under_a_telling_key_is_not_written_in_clear(tmp_path):
     s = StateStore(tmp_path)
-    s.append_event("t", {"password": "hunter2hunter2", "note": "fine"})
+    s.append_event("t", {"password": "hunter2hunter2", "note": "fine"})  # privacy-ok
     text = (tmp_path / "events.jsonl").read_text(encoding="utf-8")
     assert "hunter2hunter2" not in text and "fine" in text
 
 
 def test_a_secret_straddling_the_old_cut_is_redacted(tmp_path):
     s = StateStore(tmp_path)
-    s.append_event("t", {"x": "a" * 480 + " token=abcdef1234567890abcdef1234567890"})
+    s.append_event("t", {"x": "a" * 480 + " token=abcdef1234567890abcdef1234567890"})  # privacy-ok
     assert "abcdef12345" not in (tmp_path / "events.jsonl").read_text(encoding="utf-8")
 
 

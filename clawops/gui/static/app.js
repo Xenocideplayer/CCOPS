@@ -36,6 +36,7 @@ function apply(el, attrs) {
     if (v === null || v === undefined || v === false) continue;
     if (k === 'class') el.setAttribute('class', v);
     else if (k === 'text') el.textContent = shown(v);
+    else if (k === 'raw') el.textContent = String(v); /* approval text: shown exactly as stored */
     else if (k === 'style') Object.assign(el.style, v);
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else el.setAttribute(k, v === true ? '' : (k === 'title' || k === 'aria-label') ? shown(v) : v);
@@ -773,9 +774,9 @@ MOUNT.approvals = (root) => {
     load();
   }
   const card = (a) => h('div', { class: 'row-item' },
-    h('div', {}, h('div', {}, pill(a.verdict), ' ', h('b', { text: a.target })),
-      h('div', { class: 'code', text: a.command }),
-      h('div', { class: 'sub', text: `Scope: ${a.scope || '—'} · ${a.reason || a.stage}` }),
+    h('div', {}, h('div', {}, pill(a.verdict), ' ', h('b', { raw: a.target })),
+      h('div', { class: 'code', raw: a.command }),
+      h('div', { class: 'sub', raw: `Scope: ${a.scope || '—'} · ${a.reason || a.stage}` }),
       h('div', { class: 'sub', text: `Expires in ${Math.max(0, Math.round(a.expires - Date.now() / 1000))} s · ref ${a.id}` })),
     h('div', { class: 'actions' },
       h('button', { class: 'btn primary', type: 'button', text: 'Approve', onclick: () => decide(a, 'approve') }),
@@ -786,7 +787,7 @@ MOUNT.approvals = (root) => {
     list.replaceChildren(...(d.pending.length ? d.pending.map(card)
       : [empty('Nothing waiting', 'Blocked commands that need a human show up here.', 'check')]));
     recent.replaceChildren(...(d.recent.length ? d.recent.map((a) => h('div', { class: 'row-item' },
-      h('div', {}, h('div', {}, pill(a.state), ' ', h('b', { text: a.target })), h('div', { class: 'code', text: a.command })),
+      h('div', {}, h('div', {}, pill(a.state), ' ', h('b', { raw: a.target })), h('div', { class: 'code', raw: a.command })),
       h('div', { class: 'sub', text: a.via ? `via ${a.via}` : '' })))
       : [empty('No decisions yet', 'Approved, denied and expired requests are kept here.', 'info')]));
     if (!d.enabled) note.textContent = 'Approving from this page is turned off. Use Discord or `clawops approvals`.';

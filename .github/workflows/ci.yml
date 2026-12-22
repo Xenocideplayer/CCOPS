@@ -21,19 +21,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-
-      - name: Install dependencies
-        run: |
-          if [ -f pyproject.toml ]; then
-            uv sync --frozen || uv sync
-          else
-            python -m pip install --upgrade pip pytest
-          fi
-
+      # The guards run first and need no installed packages, so code from the change cannot run before they have looked at it.
       - name: Audit Repro SHA-256 Tamper Lock
         run: python -I tests/audit_lock.py check
+
+      - name: Audit lock against the base branch (nothing locked may be dropped or re-locked unannounced)
+        if: github.event_name == 'pull_request'
+        run: python -I tests/audit_lock.py check --base "origin/${{ github.base_ref }}"
 
       - name: Privacy & Secret Leak Scan
         run: python -I tests/privacy_scan.py
@@ -42,12 +36,23 @@ jobs:
         if: github.event_name == 'pull_request'
         run: python -I tests/privacy_scan.py --history "origin/${{ github.base_ref }}"
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: |
+          if [ -f pyproject.toml ]; then
+            uv sync --frozen
+          else
+            python -m pip install --upgrade pip pytest
+          fi
+
       - name: Run Pytest Suite
         run: |
           if [ -f pyproject.toml ]; then
-            uv run pytest -v
+            uv run pytest -c pytest.ini -v
           else
-            pytest -v
+            pytest -c pytest.ini -v
           fi
 
       - name: Run Stage-0 Adversarial Fuzzer (when present)
