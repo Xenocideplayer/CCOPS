@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import math
 import os
 import re
 import sqlite3
+import threading
 import time
 import shutil
-from concurrent.futures import ThreadPoolExecutor
 import subprocess
 from dataclasses import dataclass, field
 from typing import Callable
@@ -63,6 +65,34 @@ def _unused_escape(text: str) -> str:
 ALERT_COOLDOWN_S = 1800.0     # the same alert is posted again only after this long
 
 
+POLL_DEADLINE_S = 60.0          # no single device may hold a whole poll cycle longer than this
+MAX_PARALLEL_POLLS = 8
+MAX_METRIC_BYTES = 64 * 1024
+
+
+def _clean_text(value: object, limit: int = 300) -> str:
+    """Text from a device, made safe to store and print: no lone surrogates, no control characters, bounded."""
+    text = str(value).encode("utf-8", "replace").decode("utf-8")
+    return "".join(c if c.isprintable() else " " for c in text)[:limit]
+
+
+class _Run(threading.Thread):
+    """One adapter poll on a daemon thread, so a device that never finishes cannot keep the program alive."""
+
+    def __init__(self, fn: Callable[[], TargetHealth], slots: threading.BoundedSemaphore) -> None:
+        super().__init__(daemon=True)
+        self._fn, self._slots = fn, slots
+        self.result: TargetHealth | None = None
+        self.error: BaseException | None = None
+
+    def run(self) -> None:
+        with self._slots:
+            try:
+                self.result = self._fn()
+            except BaseException as exc:          # noqa: BLE001 - handed to the caller
+                self.error = exc
+
+
 class CollectorEngine:
     """Orchestrates Tier-0 polling, Tier-0 scrubbing, and selective Tier-1 CPU triage."""
 
@@ -79,6 +109,8 @@ class CollectorEngine:
         self._lockdown_fn = lockdown_fn or self._default_openshell_lockdown
         self._lockdown_active = False
         self._last_alert: dict[str, tuple[str, float]] = {}      # target -> (state, when): one post per state per cooldown
+        self._inflight: dict[str, _Run] = {}                    # a poll still running from an earlier cycle
+        self._slots = threading.BoundedSemaphore(MAX_PARALLEL_POLLS)
 
     def _default_openshell_lockdown(self, reason: str) -> bool:
         """Hot-reload OpenShell sandbox to WAN2/UPS lockdown policy when configured (P1-1)."""
@@ -199,8 +231,57 @@ class CollectorEngine:
                 f = dict(f)
                 for field in ("key", "label", "value"):
                     if isinstance(f.get(field), str):
-                        f[field], _ = redact_text(f[field][:200], self.config.redaction)
+                        f[field], _ = redact_text(_clean_text(f[field], 200), self.config.redaction)
                 out.append(f)
+        return out
+
+    def _sanitize(self, health: TargetHealth) -> list[str]:
+        """Bound and redact everything a device told us, in place. Returns the free text to check for injection."""
+        cfg = self.config.redaction
+        health.target_id = _clean_text(health.target_id, 80).strip() or "unknown"
+        health.source = _clean_text(health.source, 40) or "unknown"
+        health.summary = redact_text(_clean_text(health.summary, 1000), cfg)[0]
+        health.logs = [_clean_text(x, 300) for x in list(health.logs)[:40]]
+        metrics: dict = {}
+        texts = [health.summary]
+        for key, value in list(health.metrics.items())[:100]:
+            if isinstance(value, str):
+                value = redact_text(_clean_text(value, 300), cfg)[0]
+                texts.append(value)
+            elif isinstance(value, float) and not math.isfinite(value):
+                value = None
+            metrics[_clean_text(key, 80)] = value
+        if len(json.dumps(metrics, default=str)) > MAX_METRIC_BYTES:
+            metrics = {"truncated": True}
+        health.metrics = metrics
+        return texts
+
+    def _poll_all(self, adapters: list) -> list[tuple[object, TargetHealth | None, BaseException | None]]:
+        """Poll every adapter at the same time, each with a total deadline. One that stalls or drips bytes forever costs one
+        deadline for everybody, is reported as unknown, and is not asked again while its earlier poll is still running."""
+        started = time.monotonic()
+        runs: dict[int, _Run | None] = {}
+        for a in adapters:
+            key = str(getattr(getattr(a, "target", None), "name", type(a).__name__))
+            earlier = self._inflight.get(key)
+            if earlier is not None and earlier.is_alive():
+                runs[id(a)] = None
+                continue
+            run = _Run(a.poll, self._slots)
+            self._inflight[key] = run
+            run.start()
+            runs[id(a)] = run
+        out = []
+        for a in adapters:
+            run = runs[id(a)]
+            if run is None:
+                out.append((a, None, TimeoutError("the previous poll of this device is still running")))
+                continue
+            run.join(max(0.05, POLL_DEADLINE_S - (time.monotonic() - started)))
+            if run.is_alive():
+                out.append((a, None, TimeoutError(f"no complete answer within {int(POLL_DEADLINE_S)} s")))
+            else:
+                out.append((a, run.result, run.error))
         return out
 
     def poll_once(self, enable_llm_triage: bool = True) -> PollCycleReport:
@@ -209,27 +290,32 @@ class CollectorEngine:
         before_calls = self.triage_worker.llm_call_count
 
         adapters = self._build_adapters()
-        # Remote machines are asked at the same time, so a few black-holed ones cost one timeout, not one each.
-        remote = [a for a in adapters if isinstance(a, RemoteNodeAdapter)]
-        pool = ThreadPoolExecutor(max_workers=min(8, len(remote))) if remote else None
-        pending = {id(a): pool.submit(a.poll) for a in remote} if pool else {}
-
-        for adapter in adapters:
-            try:
-                health = pending[id(adapter)].result() if id(adapter) in pending else adapter.poll()
-            except Exception as exc:
+        for adapter, polled, failure in self._poll_all(adapters):
+            if failure is not None or polled is None:
+                exc = failure or RuntimeError("no result")
                 target_obj = getattr(adapter, "target", None)
-                fallback_id = str(getattr(target_obj, "name", type(adapter).__name__))
+                fallback_id = _clean_text(getattr(target_obj, "name", type(adapter).__name__), 80)
                 logger.error("adapter poll failed for %s: %s: %s", fallback_id, type(exc).__name__,
-                             redact_text(str(exc)[:1000], self.config.redaction)[0])
+                             redact_text(_clean_text(exc, 1000), self.config.redaction)[0])
                 health = TargetHealth(
                     target_id=fallback_id,
                     source=type(adapter).__name__.lower().removesuffix("adapter") or "adapter",
                     status=HealthStatus.UNKNOWN,
-                    summary=f"adapter poll error: {type(exc).__name__}: {str(exc)[:300]}",
+                    summary=f"adapter poll error: {type(exc).__name__}: {_clean_text(exc, 300)}",
                 )
-            scrubbed = scrub_logs([str(x)[:300] for x in health.logs][:40], self.config.redaction)
-            safe_summary, _ = redact_text(health.summary[:1000], self.config.redaction)
+            else:
+                health = polled
+            try:
+                extra_text = self._sanitize(health)
+            except Exception as exc:               # one device's odd reply never costs the rest of the cycle
+                logger.error("could not sanitise a reading: %s", type(exc).__name__)
+                continue
+            scrubbed = scrub_logs(health.logs, self.config.redaction)
+            extra = scrub_logs(extra_text, self.config.redaction)       # the summary and text readings can carry instructions too
+            if extra.injection_detected:
+                scrubbed.injection_detected = True
+                scrubbed.injection_reasons = [*scrubbed.injection_reasons, *extra.injection_reasons]
+            safe_summary = health.summary
 
             self._safely(
                 self.store.record_snapshot,
@@ -309,6 +395,4 @@ class CollectorEngine:
             self._lockdown_active = False
 
         report.llm_calls_made = self.triage_worker.llm_call_count - before_calls
-        if pool:
-            pool.shutdown(wait=False, cancel_futures=True)
         return report

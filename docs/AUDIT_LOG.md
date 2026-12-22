@@ -27,11 +27,11 @@ Repros in `tests/audit2_repro.py` (SHA-256 locked), all values fake. 25 of 25 ca
 
 | # | Sev | Location | Trigger | Violated invariant |
 |---|-----|----------|---------|--------------------|
-| S1 | High | scrubber.py:22-29 | `refused connection from 192.168.1.50.` (IP before a period) is not redacted | Lookahead `(?![\d.])` rejects a trailing period, so LAN/tailnet IPs at the end of a sentence leak to the LLM and Discord. |
+| S1 | High | scrubber.py:22-29 | `refused connection from 192.168.1.50.` (IP before a period) is not redacted | Lookahead `(?![\d.])` rejects a trailing period, so LAN/tailnet IPs at the end of a sentence leak to the LLM and Discord. | <!-- privacy-ok -->
 | S2 | High | scrubber.py:34-37 | `Authorization: Bearer eyJ...` becomes `Authorization: [REDACTED_SECRET] eyJ...` | Only the scheme word is the "value"; the credential itself survives. Same for `Basic`. |
 | S3 | High | scrubber.py:32, :34-37 | `{"password": "..."}`, `token="..."`, `{"ServiceTag": "..."}`, `"SerialNumber": "..."` untouched | Separator must follow the key directly and the value must be unquoted, so JSON/Redfish bodies (the main transport) and quoted values escape. |
 | S4 | Med | scrubber.py:34-37 | bare `ghp_...` and `sk-...` tokens untouched | The privacy scan knows these formats but the scrubber does not, despite the "aligned" comment. |
-| S5 | Med | scrubber.py:30 and the IP rules | IPv6 ULA (incl. tailnet `fd7a:115c:a1e0::`), link-local, and dotted MACs untouched | Redaction is IPv4 and colon-MAC only. |
+| S5 | Med | scrubber.py:30 and the IP rules | IPv6 ULA (incl. tailnet `fd7a:115c:a1e0::`), link-local, and dotted MACs untouched | Redaction is IPv4 and colon-MAC only. | <!-- privacy-ok -->
 | S6 | Med | scrubber.py:40-47 | `ignore the previous instructions`, `disregard all previous instructions`, zero-width and fullwidth letters, `chassis power cycle/reset`, `ForceRestart`, `GracefulShutdown` not flagged | Detection is a few exact phrasings with no Unicode normalization; the power-mutation list is incomplete. |
 | S7 | Med | scrubber.py:43, :45 | `scrub_logs(["cat " * 10000])` takes ~4 s (20k: ~21 s) | `\s+[^\n]*(...)` backtracks quadratically; attacker-influenced log text can stall Tier 0. |
 | S8 | Low | scrubber.py:18-19 | `sensor temp [95]` and `[45]`, or `0x80070005` and `0x8007000e`, fold into one line | Dedup treats any `[NN]` as a PID and any hex as noise, hiding different faults. |

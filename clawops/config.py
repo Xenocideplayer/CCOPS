@@ -16,7 +16,13 @@ _ROOT = Path(__file__).resolve().parent.parent      # the install folder: defaul
 _SAFE_TEMPLATE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 
 
-class ProxmoxTargetConfig(BaseModel):
+class _Strict(BaseModel):
+    """Every section refuses keys it does not know: a misspelt setting (`verify_TLS`) must not be dropped in silence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ProxmoxTargetConfig(_Strict):
     """Configuration for a Proxmox VE node (e.g., Dell R730)."""
 
     name: str
@@ -28,6 +34,11 @@ class ProxmoxTargetConfig(BaseModel):
     check_zfs: bool = True
     check_updates: bool = True
     canary_service_url: str | None = None
+
+    @field_validator("canary_service_url")
+    @classmethod
+    def _canary_url(cls, value: str | None) -> str | None:
+        return None if value is None else _checked_url(value)
     # Opt-in allowlisted Proxmox OS template map (e.g. {"debian-12": 9000, "ubuntu-24.04": 9001})
     allowed_os_templates: dict[str, int] = Field(default_factory=dict)
     clone_vmid_min: int = 200
@@ -74,7 +85,7 @@ class ProxmoxTargetConfig(BaseModel):
     def _checked_address(cls, value: str) -> str:
         return _checked_url(value)
 
-class IdracTargetConfig(BaseModel):
+class IdracTargetConfig(_Strict):
     """Configuration for a read-only multi-vendor BMC target (Redfish or IPMI v2.0)."""
 
     name: str
@@ -98,7 +109,7 @@ class IdracTargetConfig(BaseModel):
     def _checked_address(cls, value: str) -> str:
         return _checked_url(value, allow_empty=True)
 
-class UnifiTargetConfig(BaseModel):
+class UnifiTargetConfig(_Strict):
     """Configuration for a UniFi Controller with Dual-WAN telemetry."""
 
     name: str = "unifi-gateway"
@@ -129,7 +140,7 @@ class UnifiTargetConfig(BaseModel):
     def _checked_address(cls, value: str) -> str:
         return _checked_url(value)
 
-class HeadscaleTargetConfig(BaseModel):
+class HeadscaleTargetConfig(_Strict):
     """Configuration for read-only Headscale control-plane monitoring."""
 
     name: str = "headscale-mesh"
@@ -187,7 +198,7 @@ def _credential_variable(value: str, *, allow_shared: bool = False) -> str:
     return clean
 
 
-class RemoteNodeConfig(BaseModel):
+class RemoteNodeConfig(_Strict):
     """Configuration for a remote Linux/VPS host running clawops-node over Headscale."""
 
     name: str
@@ -217,7 +228,7 @@ class RemoteNodeConfig(BaseModel):
         return _checked_url(value)
 
 
-class WorkstationTargetConfig(BaseModel):
+class WorkstationTargetConfig(_Strict):
     """Configuration for local read-only Linux workstation health probing."""
 
     enabled: bool = True
@@ -230,7 +241,7 @@ class WorkstationTargetConfig(BaseModel):
     check_smart: bool = False
 
 
-class OsInfoConfig(BaseModel):
+class OsInfoConfig(_Strict):
     """Opt-in extra facts about the machine ClawOps runs on (any OS). See clawops/osinfo."""
 
     enabled: bool = False
@@ -254,7 +265,7 @@ class OsInfoConfig(BaseModel):
         return self
 
 
-class GenericProbeConfig(BaseModel):
+class GenericProbeConfig(_Strict):
     """One read-only reachability check: a TCP connect or an unauthenticated HTTP(S) GET."""
 
     kind: Literal["tcp", "http"]
@@ -279,7 +290,7 @@ class GenericProbeConfig(BaseModel):
         return self
 
 
-class GenericTargetConfig(BaseModel):
+class GenericTargetConfig(_Strict):
     """Any device on the network that has no dedicated adapter (NAS, Raspberry Pi, router, mini PC, ...).
 
     Health comes only from read-only reachability probes. No credentials are used or stored.
@@ -314,7 +325,7 @@ class GenericTargetConfig(BaseModel):
         return clean or "device"
 
 
-class UpsTargetConfig(BaseModel):
+class UpsTargetConfig(_Strict):
     """Opt-in NUT (`upsc`) UPS power monitoring & OpenShell lockdown trigger (P1-1)."""
 
     enabled: bool = False
@@ -324,7 +335,7 @@ class UpsTargetConfig(BaseModel):
     lockdown_policy_path: Path = _ROOT / "openshell/policy-wan2-lockdown.yaml"
 
 
-class StorageProbeConfig(BaseModel):
+class StorageProbeConfig(_Strict):
     """Opt-in read-only PERC/MegaRAID (`perccli`) & NVMe/SATA SMART (`smartctl`) probes (P1-2)."""
 
     enabled: bool = False
@@ -334,7 +345,7 @@ class StorageProbeConfig(BaseModel):
     smart_devices: list[str] = Field(default_factory=list)
 
 
-class OllamaTierConfig(BaseModel):
+class OllamaTierConfig(_Strict):
     """Configuration for local Ollama inference tiers (CPU Tier-1 + GPU Tier-2)."""
 
     url: str = "http://127.0.0.1:11434"
@@ -351,7 +362,7 @@ class OllamaTierConfig(BaseModel):
     tier2_keep_alive: str = "5m"
 
 
-class PolicyGatingConfig(BaseModel):
+class PolicyGatingConfig(_Strict):
     """Safety, Dual-WAN & UPS power gating rules."""
 
     allowlisted_mutable_targets: list[str] = Field(default_factory=lambda: ["canary-app"])
@@ -361,7 +372,7 @@ class PolicyGatingConfig(BaseModel):
     auto_rollback_on_verify_failure: bool = True
 
 
-class SelfUpdateConfig(BaseModel):
+class SelfUpdateConfig(_Strict):
     """Atomic in-place self-updater settings."""
 
     repo_url: str = ""
@@ -375,7 +386,7 @@ class SelfUpdateConfig(BaseModel):
     require_primary_wan: bool = True
 
 
-class StorageConfig(BaseModel):
+class StorageConfig(_Strict):
     """Local-only SQLite WAL + rotating JSONL settings."""
 
     data_dir: Path = Field(default_factory=lambda: Path.home() / ".local" / "state" / "clawops")
@@ -384,7 +395,7 @@ class StorageConfig(BaseModel):
     max_jsonl_backups: int = Field(default=7, ge=1, le=100)
 
 
-class RedactionConfig(BaseModel):
+class RedactionConfig(_Strict):
     """Privacy redaction rules applied before any LLM or external notification."""
 
     enabled: bool = True
@@ -395,7 +406,7 @@ class RedactionConfig(BaseModel):
     custom_literals: list[str] = Field(default_factory=list)
 
 
-class ClawOpsConfig(BaseModel):
+class ClawOpsConfig(_Strict):
     """Root ClawOps configuration."""
 
     # A misspelt section name (`remote_node:`) would otherwise be dropped without a word, and that machine never watched.
@@ -500,6 +511,11 @@ def load_config(path: str | Path | None = None) -> ClawOpsConfig:
         )
 
     cfg_path = Path(resolved).expanduser()
+    from_cwd = not path and not os.environ.get("CLAWOPS_CONFIG")
+    if from_cwd and cfg_path.exists() and Path.cwd().resolve() != _ROOT.resolve():
+        import sys as _sys
+        print(f"clawops: using the config in the current folder ({cfg_path.resolve()}). Run clawops from a folder you trust, "
+              "or pass --config FILE.", file=_sys.stderr)
     if not cfg_path.exists():
         raise ConfigMissingError(f"ClawOps config not found: {cfg_path}")
 
@@ -515,7 +531,10 @@ def load_config(path: str | Path | None = None) -> ClawOpsConfig:
     if not isinstance(raw, dict):
         raise ConfigInvalidError(f"The config file must be a mapping of settings: {cfg_path}")
     try:
-        return ClawOpsConfig.model_validate(raw)
+        cfg = ClawOpsConfig.model_validate(raw)
+        from clawops import store as _store
+        _store.set_default_redaction(cfg.redaction)
+        return cfg
     except ValidationError as exc:
         problems = "; ".join(f"{'.'.join(str(x) for x in e['loc'])}: {e['msg']}" for e in exc.errors(include_input=False, include_url=False))
         raise ConfigInvalidError(f"The config has problems ({cfg_path}): {problems[:1500]}") from None

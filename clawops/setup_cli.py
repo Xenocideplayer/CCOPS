@@ -12,7 +12,7 @@ from rich.console import Console
 from rich.table import Table
 
 from clawops import discovery
-from clawops.config import ClawOpsConfig
+from clawops.config import ClawOpsConfig, _StrictLoader
 
 DEFAULT_CONFIG = Path("config/clawops.local.yaml")
 console = Console()
@@ -126,7 +126,7 @@ def register(main: click.Group) -> None:
         existing: dict = {}
         if out.exists():
             try:
-                existing = yaml.safe_load(out.read_text(encoding="utf-8")) or {}
+                existing = yaml.load(out.read_text(encoding="utf-8"), Loader=_StrictLoader) or {}   # noqa: S506 - SafeLoader subclass
                 if not isinstance(existing, dict):
                     raise ValueError("not a mapping")
             except (yaml.YAMLError, UnicodeDecodeError, OSError, ValueError) as exc:

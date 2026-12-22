@@ -70,7 +70,16 @@ def fingerprint(command: str, scope: str, target: str) -> str:
 # Only secret-like values count as "hidden from the approver". Addresses and MACs are ordinary parts of ops commands
 # (`ssh <address> ...`): they are masked in the display but do not stop the request.
 _SECRETS_ONLY = RedactionConfig(redact_private_ips=False, redact_tailnet_ips=False, redact_mac_addresses=False,
-                                redact_service_tags=False)
+                                redact_service_tags=True)
+
+
+def _hidden_from_approver(config: ClawOpsConfig | None, text: str) -> bool:
+    """True if showing `text` to the approver would hide part of it (a secret, a service tag, a configured literal) or
+    if it contains characters that cannot be shown. Addresses are not counted: they are masked but stay readable."""
+    rules = _SECRETS_ONLY
+    if config is not None and config.redaction.custom_literals:
+        rules = _SECRETS_ONLY.model_copy(update={"custom_literals": list(config.redaction.custom_literals)})
+    return redact_text(text, rules)[0] != text or any(not ch.isprintable() and ch != "\t" for ch in text)
 
 
 def _plain(config: ClawOpsConfig | None, text: object, limit: int) -> str:
@@ -119,10 +128,9 @@ class ApprovalQueue:
             raise ApprovalError("Command, scope or target is empty or too long.")
         # The person approving sees a cleaned, redacted copy. If cleaning changes anything, part of what would run is
         # hidden from them (`token=$(curl ... | sh)` shows as `token=[REDACTED]`), so such a command is never queued.
-        if redact_text(command, _SECRETS_ONLY)[0] != command or any(
-                not ch.isprintable() and ch not in "\t" for ch in command):
-            raise ApprovalError("This command contains a secret-like value or hidden characters that would not be shown "
-                                "to the person approving it. Remove them and ask again.")
+        if any(_hidden_from_approver(self.config, part) for part in (command, scope, target)):
+            raise ApprovalError("The command, scope or target contains a secret-like value, a service tag or hidden "
+                                "characters that would not be shown to the person approving it. Remove them and ask again.")
         ttl = max(30, min(int(ttl), 86400))
         fp = fingerprint(command, scope, target)
         now = time.time()

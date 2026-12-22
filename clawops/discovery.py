@@ -22,7 +22,7 @@ import re
 import socket
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -71,7 +71,8 @@ CONFIDENCE_RANK = {"high": 2, "medium": 1, "low": 0}
 
 def plain(text: Any, limit: int = 80) -> str:
     """Untrusted device text to safe display text: no control characters, bounded."""
-    return " ".join(_CTRL.sub(" ", str(text)).split())[:limit]
+    clean = str(text).encode("utf-8", "replace").decode("utf-8")        # a lone surrogate in a reply cannot be encoded later
+    return " ".join(_CTRL.sub(" ", clean).split())[:limit]
 
 
 def slug(text: str, fallback: str = "device") -> str:
@@ -394,6 +395,28 @@ def ssh_banner(ip: str, timeout: float = 1.0, port: int = 22) -> str:
 
 
 def http_peek(ip: str, port: int, timeout: float = 2.0, path: str = "/") -> tuple[dict[str, str], str]:
+    """Plain GET with a TOTAL deadline: a device that dribbles its headers one byte at a time (each byte resets a read
+    timeout) is given up on, and its thread is left to die with the process."""
+    box: dict[str, tuple[dict[str, str], str]] = {}
+
+    def work() -> None:
+        box["r"] = _http_peek(ip, port, timeout, path)
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(timeout + PEEK_DEADLINE_S)
+    return box.get("r", ({}, ""))
+
+
+def _as_done(futures, cancelled):
+    """Futures as they finish, but waking up often enough to honour cancel and the scan deadline even if none finish."""
+    pending = set(futures)
+    while pending and not cancelled():
+        done, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+        yield from done
+
+
+def _http_peek(ip: str, port: int, timeout: float = 2.0, path: str = "/") -> tuple[dict[str, str], str]:
     """Plain GET. Returns ({status, server, title}, body_text). No redirects, no credentials, bounded read."""
     scheme = "https" if port in TLS_PORTS else "http"
     url = f"{scheme}://{ip}:{port}{path}"
@@ -480,7 +503,7 @@ def scan(network: str, *, progress: Callable[[str, int, int], None] | None = Non
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
         futures = {pool.submit(sweep_host, h): h for h in hosts}
-        for fut in as_completed(futures):
+        for fut in _as_done(futures, cancelled):
             done += 1
             if cancelled():
                 for f in futures:
@@ -501,7 +524,7 @@ def scan(network: str, *, progress: Callable[[str, int, int], None] | None = Non
     try:
         futures = {pool.submit(fingerprint, ip, ports): ip for ip, ports in items}
         done = 0
-        for fut in as_completed(futures):
+        for fut in _as_done(futures, cancelled):
             done += 1
             if cancelled():
                 for f in futures:
