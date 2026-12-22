@@ -111,8 +111,28 @@ def _endpoint_block(
     return ep
 
 
-def build_openshell_policy(config: ClawOpsConfig, *, lockdown: bool = False) -> dict[str, Any]:
-    """Build a version: 1 OpenShell policy dictionary from ClawOpsConfig."""
+_LITERAL_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]*")
+
+
+def _generic_probe_path(url: str) -> str:
+    """The one path the generic probe requests. Refuses what a literal path rule cannot pin down.
+
+    A path rule does not constrain the query string, and on smart plugs the query is the command.
+    """
+    parsed = urlparse(url)
+    path = parsed.path or "/"
+    if parsed.query or parsed.params or not _LITERAL_PATH_RE.fullmatch(path) or ".." in path or "//" in path:
+        raise ValueError("the probe url has a query string or a path that cannot be allowed exactly")
+    return path
+
+
+def build_openshell_policy(
+    config: ClawOpsConfig, *, lockdown: bool = False, warnings: list[str] | None = None
+) -> dict[str, Any]:
+    """Build a version: 1 OpenShell policy dictionary from ClawOpsConfig.
+
+    `warnings` receives one line per generic probe that got no rule (the sandbox then cannot reach it).
+    """
     net: dict[str, Any] = {}
 
     # 1. Proxmox VE targets (strictly GET-only node/ZFS/update/syslog telemetry + optional canary)
@@ -231,25 +251,27 @@ def build_openshell_policy(config: ClawOpsConfig, *, lockdown: bool = False) -> 
             "binaries": list(_DEFAULT_BINARIES),
         }
 
-    # 5b. Generic HTTP/HTTPS targets — STRICTLY GET-ONLY reachability probes (normal & lockdown)
+    # 5b. Generic HTTP/HTTPS targets — GET of the exact configured probe path only (normal & lockdown).
+    # Never a wildcard: some plugs and relays switch power on a plain GET.
     for idx, gen in enumerate(config.generic_targets):
         endpoints: list[dict[str, Any]] = []
-        seen_ep: set[tuple[str, int]] = set()
+        rules_by_ep: dict[tuple[str, int], list[dict[str, Any]]] = {}
         for probe in gen.probes:
             if probe.kind != "http" or not probe.url:
                 continue
-            host, port, ips = _parse_endpoint(probe.url)
-            if (host, port) in seen_ep:
+            try:
+                host, port, ips = _parse_endpoint(probe.url)
+                rule = {"allow": {"method": "GET", "path": _generic_probe_path(probe.url)}}
+            except ValueError as exc:
+                if warnings is not None:
+                    warnings.append(f"generic target {gen.name}: no rule for one http probe ({exc})")
                 continue
-            seen_ep.add((host, port))
-            endpoints.append(
-                _endpoint_block(
-                    host,
-                    port,
-                    ips,
-                    [{"allow": {"method": "GET", "path": "/**"}}],
-                )
-            )
+            if (host, port) in rules_by_ep:
+                if rule not in rules_by_ep[(host, port)]:
+                    rules_by_ep[(host, port)].append(rule)
+                continue
+            rules_by_ep[(host, port)] = [rule]
+            endpoints.append(_endpoint_block(host, port, ips, rules_by_ep[(host, port)]))
         if endpoints:
             key = f"generic_{idx}_{_slug(gen.name)}"
             net[key] = {
@@ -298,12 +320,15 @@ class _NoAliasDumper(yaml.SafeDumper):
 
 def render_policy_yaml(config: ClawOpsConfig, *, lockdown: bool = False) -> str:
     """Serialize generated OpenShell policy to anchor-free YAML."""
+    warnings: list[str] = []
+    policy = build_openshell_policy(config, lockdown=lockdown, warnings=warnings)
     header = (
         "# AUTO-GENERATED LOCAL OPENSHELL POLICY (GITIGNORED — DO NOT COMMIT)\n"
         f"# Mode: {'WAN2 / UPS ON-BATTERY LOCKDOWN' if lockdown else 'NORMAL WAN1'}\n"
+        + "".join(f"# WARNING: {' '.join(w.split())}\n" for w in warnings)
     )
     body = yaml.dump(
-        build_openshell_policy(config, lockdown=lockdown),
+        policy,
         Dumper=_NoAliasDumper,
         sort_keys=False,
     )

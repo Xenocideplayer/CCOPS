@@ -130,7 +130,7 @@ Generate a token with `python -c "import secrets; print(secrets.token_hex(24))"`
 uv run python scripts/render-local-policy.py --config config/clawops.local.yaml
 ```
 
-This writes and lints `openshell/policy.local.yaml` and `openshell/policy.local-wan2-lockdown.yaml` (both gitignored). Hardware gets `GET` only. `POST` mutations are scoped to the `remote_nodes` you listed (a `clawops-probe` host is listed the same way but only ever serves `GET`; it answers the others with 405), and the lockdown policy removes them during WAN2 failover or UPS battery power. Needs the `openshell` CLI for the lint step.
+This writes and lints `openshell/policy.local.yaml` and `openshell/policy.local-wan2-lockdown.yaml` (both gitignored). Hardware gets `GET` only. A generic HTTP target gets only its exact probe path; one with a public hostname or a query string gets no rule, and the file says so in a `# WARNING` line. `POST` mutations are scoped to the `remote_nodes` you listed (a `clawops-probe` host is listed the same way but only ever serves `GET`; it answers the others with 405), and the lockdown policy removes them during WAN2 failover or UPS battery power. Needs the `openshell` CLI for the lint step.
 
 ## 6. Command reference
 
@@ -143,7 +143,7 @@ Global option: `--config PATH` goes **before** the subcommand, for example `uv r
 | `tui [--once] [--refresh S] [--no-llm]` | Live Rich dashboard. Polls the configured targets. | Yes |
 | `gui [--demo] [--no-poll] [--llm] [--no-open] [--no-approvals] [--host H] [--port N]` | Optional local web dashboard: dials, graphs, node detail, gate tester, setup wizard and approvals. Loopback only (default `127.0.0.1:8765`). See [GUI.md](GUI.md). | Yes unless `--demo` or `--no-poll` |
 | `setup [--network CIDR] [--yes] [--output FILE]` | Find devices on your network and write a validated config (default `config/clawops.local.yaml`). See [DISCOVERY.md](DISCOVERY.md). | Scans your private range |
-| `discover [--network CIDR] [--json]` | Same scan, prints what it found and writes nothing. | Scans your private range |
+| `discover [--network CIDR] [--gateway] [--gateway-host IP] [--proxmox] [--proxmox-url URL] [--insecure-tls] [--json]` | Same scan, prints what it found and writes nothing. A saved UniFi key or Proxmox token is only sent when you pass the flag, over verified https, to a host you named, configured or confirmed. | Scans your private range |
 | `approvals list [--json]\|show ID\|approve ID\|deny ID\|consume` | Answer blocked commands from the terminal; `approve` and `deny` ask you to type the id unless `--yes`. The GUI answers the same queue. `consume --command C --scope S --target T` is for an executor: exit 0 once if that exact command was approved, otherwise exit 3. | No (records decisions) |
 | `chat [--demo] [--json] [--discord-preview] [REQUEST]` | Inspect stored readings and preview node ranges. Never runs maintenance. | No (reads the store) |
 | `gate COMMAND --scope TEXT [--allow-target X] [--wan2] [--ups-battery] [--no-llm] [--request-approval] [--target T]` | Judge a proposed command. Exit code 2 means not `safe`. With `--request-approval`, a blocked command is also queued for a human, bound to `--target` (default `operator`). | No |
@@ -199,6 +199,7 @@ uv run clawops-node
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CLAWOPS_NODE_TOKEN` | required, 16+ chars | Bearer token. The daemon refuses to start without it. |
+| `CLAWOPS_NODE_MAINTENANCE_TOKEN` | unset, 16+ chars if set | Optional second Bearer token for `/v1/maintenance/*`. See below. |
 | `CLAWOPS_NODE_BIND` | `127.0.0.1` | Must be loopback or a Headscale/Tailscale `100.64.0.0/10` address. |
 | `CLAWOPS_NODE_ALLOW_LAN_BIND` | `0` | `1` also allows a private LAN address. |
 | `CLAWOPS_NODE_ALLOW_ANY_BIND` | `0` | Escape hatch for testing. Do not use on real hosts. |
@@ -208,6 +209,8 @@ uv run clawops-node
 | `CLAWOPS_NODE_PACKAGES` | `htop,jq,btop,ripgrep` | Packages that may be installed. |
 | `CLAWOPS_NODE_UPGRADES` | `canary-app,htop,jq` | Targets that may be upgraded. |
 | `CLAWOPS_NODE_DRY_RUN` | `0` | `1` makes every install a dry run. |
+
+**Separate maintenance token (opt-in).** When `CLAWOPS_NODE_MAINTENANCE_TOKEN` is unset, `CLAWOPS_NODE_TOKEN` opens every endpoint, so the token used for monitoring can also restart services and install or upgrade packages. When it is set to a different value, `POST /v1/maintenance/*` accepts only the maintenance token and answers 401 to `CLAWOPS_NODE_TOKEN`; the `GET` endpoints accept either token. The daemon refuses to start if it is set but shorter than 16 characters. Give the collector only `CLAWOPS_NODE_TOKEN`: it just reads `/v1/health`.
 
 An install records the prior state, installs through `dnf` or `apt`, verifies, and rolls back on failure. A package or unit that is not allowlisted is refused with HTTP 403.
 

@@ -46,9 +46,9 @@ _PEM_MAX_BLOCK_LEN = 16384
 _URL_USERINFO_RE = re.compile(
     r"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)(?:([^\s/@:]*):([^\s/@]+)|([^\s/@:]+))@"
 )
-# URL query string & fragment secrets (Audit #12 S13; bounded prefix prevents quadratic backtracking)
+# URL query string & fragment secrets (Audit #12 S13; prefix is anchored by [?&#], suffix is bounded: no quadratic backtracking)
 _URL_QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&#](?:key|[A-Za-z0-9_.-]{0,48}(?:token|api[_-]?key|apikey|password|passwd|pwd|(?<![A-Za-z])pass|secret|auth|sig(?:nature)?|credential|passphrase)[A-Za-z0-9_.-]{0,24})=)([^&\s#\"']+)"
+    r"(?i)([?&#](?:key|[A-Za-z0-9_.-]*(?:token|api[_-]?key|apikey|password|passwd|pwd|(?<![A-Za-z])pass|secret|auth|sig(?:nature)?|credential|passphrase)[A-Za-z0-9_.-]{0,256})=)([^&\s#\"']+)"
 )
 # Discord & Slack incoming webhook URLs (Audit #12 S16)
 _WEBHOOK_URL_RE = re.compile(
@@ -83,20 +83,20 @@ _XML_SECRET_TAG_RE = re.compile(
     r"([^<]{2,})"
     r"(</(?:password|passwd|pwd|secret|token|api[_-]?key|credential|passphrase|private[_-]?key)>)"
 )
-# Escaped JSON secrets like {\"password\":\"...\"} (Audit #12 S15; anchored & bounded for O(n))
+# Escaped JSON secrets like {\"password\":\"...\"} (Audit #12 S15; anchored at the key start for O(n))
 _ESCAPED_JSON_SECRET_KV_RE = re.compile(
-    rf'(?i)(\\"[A-Za-z0-9_.-]{{0,48}}{_SECRET_KEY_ALT}\\"\s*:\s*\\")([^"\\]{{3,}})(\\")'
+    rf'(?i)(\\"[A-Za-z0-9_.-]*{_SECRET_KEY_ALT}\\"\s*:\s*\\")([^"\\]{{3,}})(\\")'
 )
-# URL-encoded KV secrets like password%3Dsecret or token%3dsecret (anchored & bounded for O(n))
+# URL-encoded KV secrets like password%3Dsecret or token%3dsecret (anchored at the key start for O(n))
 _URL_ENCODED_SECRET_KV_RE = re.compile(
-    rf"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{{0,48}}{_SECRET_KEY_ALT}%3[dD])([^&\s#\"']{{4,}})"
+    rf"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*{_SECRET_KEY_ALT}%3[dD])([^&\s#\"']{{4,}})"
 )
-# Quoted/JSON key-value secrets (anchored & bounded for strictly linear O(n) time on long inputs!)
+# Quoted/JSON key-value secrets (anchored at the key start, so a key of any length is tried once: O(n))
 _QUOTED_SECRET_KV_RE = re.compile(
-    rf"""(?i)(?<![A-Za-z0-9_.-])(["']?[A-Za-z0-9_.-]{{0,48}}{_SECRET_KEY_ALT}["']?\s*[:=]\s*["'])([^"']{{3,}})(["'])"""
+    rf"""(?i)(?<![A-Za-z0-9_.-])(["']?[A-Za-z0-9_.-]*{_SECRET_KEY_ALT}["']?\s*[:=]\s*["'])([^"']{{3,}})(["'])"""
 )
 _BARE_SECRET_KV_RE = re.compile(
-    rf"(?i)(^|[\s,;{{(\"'\\[]+)([A-Za-z0-9_.-]{{0,48}}{_SECRET_KEY_ALT}|bearer)"
+    rf"(?i)(^|[\s,;{{(\"'\\[])([A-Za-z0-9_.-]*{_SECRET_KEY_ALT}|bearer)"
     r"(\s*[:=]\s*|\s+)([^\s,;\"']{6,})"
 )
 # Cyrillic homoglyph fold table applied only when Cyrillic chars appear (prevents lookalike key bypasses)
@@ -291,10 +291,18 @@ def _redact_cli_credentials(text: str) -> tuple[str, int]:
     return "".join(out_lines), total
 
 
+# Every whitespace character except the ordinary space and newline
+_WHITESPACE_RE = re.compile(r"[^\S \n]")
+
+
 def _strip_invisible_and_escapes(text: str) -> tuple[str, int]:
-    """Strip ANSI OSC/CSI escapes and all invisible/zero-width/bidi/blank-filler characters."""
+    """Strip ANSI OSC/CSI escapes and all invisible/zero-width/bidi/blank-filler characters.
+
+    Characters that separate words (NBSP, U+3000, U+2028, \\r, \\v, ...) become an ordinary space instead: deleting
+    them would glue `password<NBSP>value` together and hide it from every pattern below.
+    """
     count = 0
-    cleaned = text
+    cleaned = _WHITESPACE_RE.sub(" ", text.replace("\r\n", "\n"))
     for _ in range(4):
         before = cleaned
         cleaned, n1 = _ANSI_OSC_RE.subn("", cleaned)
@@ -310,6 +318,15 @@ def _strip_invisible_and_escapes(text: str) -> tuple[str, int]:
     return cleaned, count
 
 
+def _canonicalize(text: str) -> tuple[str, int]:
+    """Strip escapes and invisible characters, apply NFKC and fold Cyrillic lookalikes."""
+    cleaned, count = _strip_invisible_and_escapes(text)
+    cleaned = unicodedata.normalize("NFKC", cleaned)
+    if _CYRILLIC_RE.search(cleaned):
+        cleaned = cleaned.translate(_CYRILLIC_FOLD)
+    return cleaned, count
+
+
 def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, int]:
     """Redact private/tailnet/IPv6 IPs, MACs, Service Tags, tokens/secrets, and custom literals."""
     cfg = config or RedactionConfig()
@@ -320,11 +337,8 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
     cleaned = text
 
     # 0. Strip ANSI OSC/CSI terminal escape sequences & all invisible/format/blank-filler chars (Wave-2, #12 S17, Pass 9)
-    cleaned, n = _strip_invisible_and_escapes(cleaned)
+    cleaned, n = _canonicalize(cleaned)
     count += n
-    cleaned = unicodedata.normalize("NFKC", cleaned)
-    if _CYRILLIC_RE.search(cleaned):
-        cleaned = cleaned.translate(_CYRILLIC_FOLD)
 
     # 1. PEM/PGP private keys (O(n)), webhooks, URL userinfo & query secrets, headers, XML, CLI, JWT/provider tokens
     cleaned, n = _redact_pem_private_keys(cleaned)
@@ -389,22 +403,19 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
         cleaned, n = _DELL_SERVICE_TAG_RE.subn(r"\1\2[REDACTED_SERVICE_TAG]", cleaned)  # privacy-ok
         count += n
 
-    # 5. Custom literals
+    # 5. Custom literals, as written and in the canonical form the text was folded to in step 0
     for literal in cfg.custom_literals:
-        if literal and literal in cleaned:
-            occurrences = cleaned.count(literal)
-            cleaned = cleaned.replace(literal, "[REDACTED_CUSTOM]")
-            count += occurrences
+        for form in dict.fromkeys((literal, _canonicalize(literal)[0])):
+            if form.strip() and form in cleaned:
+                count += cleaned.count(form)
+                cleaned = cleaned.replace(form, "[REDACTED_CUSTOM]")
 
     return cleaned, count
 
 
 def detect_prompt_injection(text: str) -> list[str]:
     """Return list of matched prompt-injection rule names found in untrusted log text (linear time)."""
-    stripped, _ = _strip_invisible_and_escapes(text)
-    normalized = unicodedata.normalize("NFKC", stripped)
-    if _CYRILLIC_RE.search(normalized):
-        normalized = normalized.translate(_CYRILLIC_FOLD)
+    normalized, _ = _canonicalize(text)
     hits: list[str] = []
     for name, pattern in _SIMPLE_INJECTION_PATTERNS:
         if pattern.search(normalized):

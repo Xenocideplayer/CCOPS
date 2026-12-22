@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 
 from clawops.discovery import (
+    ILO_RE,
     _PRIVATE_NETS,
     detect_default_gateway,
     http_peek,
@@ -348,7 +349,7 @@ def score_client_hint(
             summary=f"UniFi device ({clean_host or 'infra'})",
         )
 
-    if any(k in blob for k in ("idrac", "ilo", "ipmi", "bmc", "ipmikvm", "openbmc")):
+    if ILO_RE.search(blob) or any(k in blob for k in ("idrac", "ipmi", "bmc", "ipmikvm", "openbmc")):
         return TopologyHint(
             ip=ip,
             hostname=clean_host,
@@ -497,7 +498,7 @@ def query_unifi_topology(
     api_key: str,
     *,
     site: str = "default",
-    verify_tls: bool = False,
+    verify_tls: bool = True,
     client: httpx.Client | None = None,
 ) -> GatewayTopology:
     """Query strictly read-only UniFi OS inventory endpoints to learn local domain, VLANs, and client hints."""
@@ -505,6 +506,8 @@ def query_unifi_topology(
     if not _SAFE_SITE_RE.match(clean_site) or ".." in clean_site:
         raise ValueError(f"Invalid UniFi site name: {site!r}")
 
+    if not gateway.url.lower().startswith("https://"):
+        raise ValueError("The UniFi API key is only sent over https")
     topo = GatewayTopology(gateway=gateway)
     hdrs = {"X-API-KEY": api_key}
     owns_client = client is None
@@ -693,7 +696,7 @@ def query_proxmox_cluster_topology(
     token_secret: str,
     *,
     mac_to_ip: dict[str, str] | None = None,
-    verify_tls: bool = False,
+    verify_tls: bool = True,
     client: httpx.Client | None = None,
     include_local_arp: bool = True,
 ) -> ProxmoxClusterTopology:
@@ -705,6 +708,8 @@ def query_proxmox_cluster_topology(
     - Resolves QEMU VM IPs by matching NIC MACs from GET /nodes/{node}/qemu/{vmid}/config against
       UniFi's MAC->IP table + local /proc/net/arp (zero QEMU Guest Agent / agent/file-read needed).
     """
+    if not url.lower().startswith("https://"):
+        raise ValueError("The Proxmox API token is only sent over https")
     topo = ProxmoxClusterTopology(seed_url=url.rstrip("/"))
     merged_macs: dict[str, str] = {}
     if include_local_arp:

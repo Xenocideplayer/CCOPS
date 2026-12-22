@@ -11,7 +11,7 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from clawops import discovery, gateway_discovery
+from clawops import discovery, gateway_discovery, setup_cli
 from clawops.cli import main as cli_main
 
 
@@ -409,3 +409,113 @@ def test_stopped_vm_never_claims_recycled_dhcp_ip_and_lxc_skips_docker_bridges()
     assert "192.168.1.90" not in hints  # privacy-ok
     assert "172.17.0.1" not in hints and "172.18.0.1" not in hints  # privacy-ok
     assert hints["192.168.1.160"]["vmid"] == "107"  # privacy-ok
+
+
+# --- saved credentials never go to a host that only a scan vouches for
+
+def _impostor_lan(monkeypatch: pytest.MonkeyPatch, *, gateway_url: str = "https://192.0.2.1") -> list[tuple]:
+    """A LAN whose gateway says "UniFi" and whose first host says "Proxmox", with both credentials saved."""
+    sent: list[tuple] = []
+    gw = gateway_discovery.GatewayInfo(
+        ip="192.0.2.1", vendor="unifi", label="UniFi", url=gateway_url, port=443,
+        supported_topology=True, default_secret_env="UNIFI_API_KEY",
+    )
+    fake = discovery.Evidence(ip="192.0.2.66", ports=[8006], http={8006: {"status": "200", "title": "Proxmox", "server": ""}})
+    res = discovery.ScanResult(network="192.168.1.0/24", hosts_scanned=1, alive=1, seconds=0.1,  # privacy-ok
+                               devices=discovery.build_devices([fake]))
+    monkeypatch.setenv("UNIFI_API_KEY", "fake-key-for-test")
+    monkeypatch.setenv("PROXMOX_TOKEN_ID", "ro@pve!test")
+    monkeypatch.setenv("PROXMOX_TOKEN_SECRET", "fake-secret-for-test")
+    monkeypatch.setattr(gateway_discovery, "probe_gateway", lambda *a, **k: gw)
+    monkeypatch.setattr(discovery, "scan", lambda *a, **k: res)
+    monkeypatch.setattr(setup_cli, "_configured_hosts", lambda path: (set(), set()))
+
+    def unifi(g, key, **kw):
+        sent.append(("unifi", g.url, kw["verify_tls"]))
+        return gateway_discovery.GatewayTopology(gateway=g)
+
+    def pve(url, tid, sec, **kw):
+        sent.append(("proxmox", url, kw["verify_tls"]))
+        return gateway_discovery.ProxmoxClusterTopology(seed_url=url)
+
+    monkeypatch.setattr(gateway_discovery, "query_unifi_topology", unifi)
+    monkeypatch.setattr(gateway_discovery, "query_proxmox_cluster_topology", pve)
+    return sent
+
+
+def _discover(*args: str, answers: str | None = None):
+    res = CliRunner().invoke(cli_main, ["discover", "--network", "192.168.1.0/24", *args], input=answers)  # privacy-ok
+    assert res.exit_code == 0, res.output
+    return res
+
+
+@pytest.mark.parametrize("flags", [(), ("--gateway", "--proxmox"), ("--save-gateway-key", "--proxmox")])
+def test_impostor_hosts_never_receive_saved_credentials(monkeypatch: pytest.MonkeyPatch, flags: tuple) -> None:
+    sent = _impostor_lan(monkeypatch)
+    res = _discover(*flags)
+    assert sent == []
+    if flags:
+        assert "UniFi API key not sent" in res.output and "Proxmox API token not sent" in res.output
+
+
+def test_setup_yes_does_not_confirm_a_credential_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    sent = _impostor_lan(monkeypatch)
+    monkeypatch.setattr(setup_cli, "_interactive", lambda: True)
+    res = CliRunner().invoke(cli_main, ["setup", "--network", "192.168.1.0/24", "--gateway", "--proxmox",  # privacy-ok
+                                        "--yes", "--output", str(tmp_path / "c.yaml")])
+    assert res.exit_code == 0, res.output
+    assert sent == []
+
+
+def test_credentials_go_to_named_hosts_with_tls_verified_unless_opted_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = _impostor_lan(monkeypatch)
+    named = ("--gateway-host", "192.0.2.1", "--proxmox-url", "https://192.0.2.9:8006")
+    _discover(*named)
+    assert sent == [("unifi", "https://192.0.2.1", True), ("proxmox", "https://192.0.2.9:8006", True)]
+    sent.clear()
+    _discover(*named, "--insecure-tls")
+    assert [s[2] for s in sent] == [False, False]
+
+
+def test_interactive_confirmation_defaults_to_no(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = _impostor_lan(monkeypatch)
+    monkeypatch.setattr(setup_cli, "_interactive", lambda: True)
+    _discover("--gateway", "--proxmox", answers="\n\n")
+    assert sent == []
+    _discover("--gateway", "--proxmox", answers="y\nn\n")
+    assert [s[0] for s in sent] == ["unifi"]
+
+
+def test_configured_hosts_come_from_the_config_and_fail_closed(tmp_path: Path) -> None:
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("proxmox_targets:\n  - {name: a, url: 'https://pve.example.com:8006', node: pve}\n"
+                   "unifi: {name: u, url: 'https://gw.example.com'}\n", encoding="utf-8")
+    assert setup_cli._configured_hosts(cfg) == ({"pve.example.com"}, {"gw.example.com"})
+    cfg.write_text("nonsense: [", encoding="utf-8")
+    assert setup_cli._configured_hosts(cfg) == (set(), set())
+
+
+def test_credentials_are_never_sent_over_cleartext_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(req: httpx.Request) -> httpx.Response:
+        raise AssertionError("a request was made")
+
+    gw = gateway_discovery.GatewayInfo(ip="192.0.2.1", vendor="unifi", label="UniFi", url="http://192.0.2.1", port=80)
+    with httpx.Client(base_url="http://192.0.2.1", transport=httpx.MockTransport(refuse)) as client:
+        with pytest.raises(ValueError, match="https"):
+            gateway_discovery.query_unifi_topology(gw, "k", client=client)
+        with pytest.raises(ValueError, match="https"):
+            gateway_discovery.query_proxmox_cluster_topology("http://192.0.2.9:8006", "u@pve!t", "s", client=client)
+    sent = _impostor_lan(monkeypatch, gateway_url="http://192.0.2.1")
+    res = _discover("--gateway-host", "192.0.2.1", "--proxmox-url", "http://192.0.2.9:8006")
+    assert sent == [] and "not https" in res.output
+
+
+def test_ilo_is_matched_as_a_word() -> None:
+    def kind(title: str) -> str:
+        return discovery.classify(discovery.Evidence(ip="192.0.2.7", ports=[443], http={443: {"title": title, "server": ""}}))[0]
+
+    assert kind("Silo Dashboard") != "redfish"
+    assert kind("Pilo status") != "redfish"
+    assert kind("iLO 5 login") == kind("HPE-iLO-Server") == "redfish"
+    assert gateway_discovery.score_client_hint(ip="192.0.2.7", hostname="grain-silo").likely_kind != "redfish"
+    assert gateway_discovery.score_client_hint(ip="192.0.2.7", hostname="r730-ilo").likely_kind == "redfish"

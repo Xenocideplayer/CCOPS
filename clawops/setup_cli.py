@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import click
 import yaml
@@ -18,6 +19,45 @@ DEFAULT_CONFIG = Path("config/clawops.local.yaml")
 console = Console()
 
 
+def _interactive() -> bool:
+    return sys.stdin.isatty()
+
+
+def _configured_hosts(path: Path | None) -> tuple[set[str], set[str]]:
+    """Hosts the operator already configured as (Proxmox, UniFi). An unreadable config vouches for no host."""
+    try:
+        source = path or DEFAULT_CONFIG
+        cfg = ClawOpsConfig.model_validate(yaml.load(source.read_text(encoding="utf-8"), Loader=_StrictLoader) or {})   # noqa: S506
+    except Exception:
+        return set(), set()
+    pve = {(urlsplit(t.url).hostname or "").lower() for t in cfg.proxmox_targets}
+    uni = {(urlsplit(cfg.unifi.url).hostname or "").lower()} if cfg.unifi is not None else set()
+    return pve - {""}, uni - {""}
+
+
+def _may_send_credential(url: str, what: str, trusted: set[str], *, interactive: bool, flag: str, err: bool) -> bool:
+    """A credential only goes over https, and only to a host the operator configured, typed, or confirms now.
+
+    What a scanned device says about itself (title, Server header) proves nothing: anything on the LAN can claim it.
+    """
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or not host:
+        click.echo(f"  {what} not sent: {url} is not https.", err=err)
+        return False
+    if host in trusted:
+        return True
+    if interactive:
+        return click.confirm(f"Send your {what} to {url}? Only say yes if you know this is your device.", default=False, err=err)
+    click.echo(f"  {what} not sent: {host} was only found by scanning. Name it with {flag} or add it to your config.", err=err)
+    return False
+
+
+def _query_error(exc: Exception) -> str:
+    hint = "; a self-signed certificate needs --insecure-tls" if "CERTIFICATE_VERIFY_FAILED" in str(exc) else ""
+    return f"{type(exc).__name__}{hint}"
+
+
 def _scan(
     network: str | None,
     *,
@@ -27,13 +67,25 @@ def _scan(
     save_gateway_key: bool = False,
     proxmox_url: str | None = None,
     use_proxmox: bool = False,
+    gateway_host: str | None = None,
+    insecure_tls: bool = False,
+    config_path: Path | None = None,
+    assume_yes: bool = False,
 ) -> tuple[
     discovery.ScanResult,
     gateway_discovery.GatewayInfo | None,
     gateway_discovery.GatewayTopology | None,
     gateway_discovery.ProxmoxClusterTopology | None,
 ]:
-    gw = gateway_discovery.probe_gateway()
+    interactive = _interactive() and not assume_yes
+    pve_hosts, unifi_hosts = _configured_hosts(config_path)
+    if gateway_host:
+        use_gateway = True
+        unifi_hosts.add(gateway_host.strip().lower())
+    if proxmox_url:
+        use_proxmox = True
+        pve_hosts.add((urlsplit(proxmox_url).hostname or "").lower())
+    gw = gateway_discovery.probe_gateway(gateway_host)
     topo: gateway_discovery.GatewayTopology | None = None
     pve_topo: gateway_discovery.ProxmoxClusterTopology | None = None
     if gw is not None:
@@ -43,8 +95,12 @@ def _scan(
             err=err_progress,
         )
         if gw.supported_topology and gw.vendor == "unifi":
-            api_key = gateway_discovery.resolve_secret(gw.default_secret_env)
-            if not api_key and (use_gateway or save_gateway_key):
+            api_key = ""
+            send = (use_gateway or save_gateway_key) and _may_send_credential(
+                gw.url, "UniFi API key", unifi_hosts, interactive=interactive, flag="--gateway-host", err=err_progress)
+            if send:
+                api_key = gateway_discovery.resolve_secret(gw.default_secret_env)
+            if send and not api_key:
                 api_key = click.prompt(
                     f"Enter read-only {gw.label} API key ({gw.default_secret_env})",
                     hide_input=True,
@@ -59,19 +115,19 @@ def _scan(
                 )):
                     gateway_discovery.save_secret(gw.default_secret_env, api_key)
                     click.echo(f"  Saved {gw.default_secret_env} to {gateway_discovery.DEFAULT_SECRETS_FILE} (0600).", err=err_progress)
-            if api_key and (use_gateway or save_gateway_key or os.environ.get(gw.default_secret_env)):
+            if api_key:
                 try:
-                    topo = gateway_discovery.query_unifi_topology(gw, api_key)
+                    topo = gateway_discovery.query_unifi_topology(gw, api_key, verify_tls=not insecure_tls)
                     click.echo(
                         f"  Gateway inventory: {topo.client_count} clients, {topo.infra_count} infra devices"
                         + (f", local domain={topo.local_domain}" if topo.local_domain else ""),
                         err=err_progress,
                     )
                 except Exception as exc:
-                    click.echo(f"  Gateway topology query skipped ({type(exc).__name__}); continuing with LAN scan.", err=err_progress)
-            elif not use_gateway:
+                    click.echo(f"  Gateway topology query skipped ({_query_error(exc)}); continuing with LAN scan.", err=err_progress)
+            elif not (use_gateway or save_gateway_key):
                 click.echo(
-                    f"  Tip: pass --gateway (or set {gw.default_secret_env}) to pull hostnames, local domain & manufacturer hints from {gw.label}.",
+                    f"  Tip: pass --gateway to pull hostnames, local domain & manufacturer hints from {gw.label}.",
                     err=err_progress,
                 )
 
@@ -104,13 +160,16 @@ def _scan(
 
     # Optional Proxmox cluster pass: log into ONE node (read-only PVEAuditor token) to map the
     # entire clustered datacenter (all linked nodes, VMs, LXCs -> LAN IPs, and OS templates).
-    seed_pve = proxmox_url or next((d.entry["url"] for d in res.devices if d.kind == "proxmox"), None)
-    if seed_pve and (use_proxmox or proxmox_url or (
-        gateway_discovery.resolve_secret("PROXMOX_TOKEN_ID") and gateway_discovery.resolve_secret("PROXMOX_TOKEN_SECRET")
-    )):
+    # A saved token alone never triggers this, and a host already configured wins over whatever answered first.
+    found_pve = [d.entry["url"] for d in res.devices if d.kind == "proxmox"]
+    found_pve.sort(key=lambda u: (urlsplit(u).hostname or "").lower() not in pve_hosts)
+    seed_pve = proxmox_url or next(iter(found_pve), None)
+    if seed_pve and use_proxmox and _may_send_credential(
+        seed_pve, "Proxmox API token", pve_hosts, interactive=interactive, flag="--proxmox-url", err=err_progress
+    ):
         tok_id = gateway_discovery.resolve_secret("PROXMOX_TOKEN_ID")
         tok_sec = gateway_discovery.resolve_secret("PROXMOX_TOKEN_SECRET")
-        if (not tok_id or not tok_sec) and (use_proxmox or proxmox_url):
+        if not tok_id or not tok_sec:
             tok_id = click.prompt(
                 f"Enter read-only Proxmox API token ID for {seed_pve} (e.g. monitor@pve!ro)",
                 default=tok_id,
@@ -137,6 +196,7 @@ def _scan(
                     tok_id,
                     tok_sec,
                     mac_to_ip=topo.mac_to_ip if topo else None,
+                    verify_tls=not insecure_tls,
                 )
                 mapped_count = sum(1 for g in pve_topo.guests if g.ips)
                 cname = pve_topo.cluster_name or "standalone"
@@ -159,10 +219,10 @@ def _scan(
                         gateway_hints=merged,
                     )
             except Exception as exc:
-                click.echo(f"  Proxmox cluster query skipped ({type(exc).__name__}); keeping LAN scan results.", err=err_progress)
+                click.echo(f"  Proxmox cluster query skipped ({_query_error(exc)}); keeping LAN scan results.", err=err_progress)
     elif seed_pve and not use_proxmox:
         click.echo(
-            "  Tip: pass --proxmox (or set PROXMOX_TOKEN_ID/PROXMOX_TOKEN_SECRET) to discover all linked cluster nodes and map VMs/LXCs to their IPs.",
+            "  Tip: pass --proxmox to discover all linked cluster nodes and map VMs/LXCs to their IPs.",
             err=err_progress,
         )
 
@@ -247,15 +307,21 @@ def register(main: click.Group) -> None:
     @click.option("--network", default=None, help="Range to scan, for example 192.168.1.0/24. Default: your own /24.")  # privacy-ok
     @click.option("--gateway", "use_gateway", is_flag=True, help="Query supported gateway (e.g. UniFi OS) read-only for domain, VLANs & device hints.")
     @click.option("--proxmox", "use_proxmox", is_flag=True, help="Query one Proxmox host read-only to map all cluster nodes, VMs, LXCs -> IPs, and templates.")
+    @click.option("--gateway-host", default=None, help="Your UniFi gateway's IP. Allows sending it the API key without asking (implies --gateway).")
+    @click.option("--insecure-tls", is_flag=True, help="Do not verify the certificate of the gateway or Proxmox host the credentials go to.")
     @click.option("--proxmox-url", default=None, help="Explicit seed Proxmox URL (e.g. https://192.168.1.9:8006).")  # privacy-ok
     @click.option("--save-gateway-key", is_flag=True, help="Prompt and save read-only API keys to ~/.config/clawops/secrets.env (chmod 600).")
     @click.option("--json", "as_json", is_flag=True, help="Print the findings as pure JSON on stdout.")
+    @click.pass_context
     def discover(
+        ctx: click.Context,
         network: str | None,
         use_gateway: bool,
         use_proxmox: bool,
         proxmox_url: str | None,
         save_gateway_key: bool,
+        gateway_host: str | None,
+        insecure_tls: bool,
         as_json: bool,
     ) -> None:
         """Find devices on your network and say how each would be monitored. Changes nothing."""
@@ -267,6 +333,9 @@ def register(main: click.Group) -> None:
                 save_gateway_key=save_gateway_key,
                 proxmox_url=proxmox_url,
                 use_proxmox=use_proxmox,
+                gateway_host=gateway_host,
+                insecure_tls=insecure_tls,
+                config_path=(ctx.obj or {}).get("config_path"),
             )
         )
         if as_json:
@@ -310,6 +379,7 @@ def register(main: click.Group) -> None:
     @click.option("--network", default=None, help="Range to scan. Default: your own /24.")
     @click.option("--gateway", "use_gateway", is_flag=True, help="Use gateway-assisted topology discovery (e.g. UniFi OS read-only API).")
     @click.option("--proxmox", "use_proxmox", is_flag=True, help="Query one Proxmox node read-only to map all cluster nodes & VMs/LXCs.")
+    @click.option("--insecure-tls", is_flag=True, help="Do not verify the certificate of the gateway or Proxmox host the credentials go to.")
     @click.option("--yes", "assume_yes", is_flag=True, help="Monitor every new device found without asking.")
     @click.option("--output", type=click.Path(path_type=Path), default=None,
                   help=f"Config file to create or extend (default: {DEFAULT_CONFIG}).")
@@ -319,6 +389,7 @@ def register(main: click.Group) -> None:
         network: str | None,
         use_gateway: bool,
         use_proxmox: bool,
+        insecure_tls: bool,
         assume_yes: bool,
         output: Path | None,
     ) -> None:
@@ -339,7 +410,8 @@ def register(main: click.Group) -> None:
         else:
             known = set()
         result, _gw, _topo, _pve = _unpack_scan(
-            _scan(network, existing=known, use_gateway=use_gateway, use_proxmox=use_proxmox)
+            _scan(network, existing=known, use_gateway=use_gateway, use_proxmox=use_proxmox,
+                  insecure_tls=insecure_tls, config_path=out, assume_yes=assume_yes)
         )
         if not result.devices:
             click.echo("No devices answered. Check the network range and that you are on that network.")

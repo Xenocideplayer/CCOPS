@@ -259,6 +259,17 @@ def _sanitize_prompt_field(text: str) -> str:
     return text.replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _is_zpool_interval(tok: str) -> bool:
+    """True for anything zpool's strtof() reads as a repeat interval: 1, 0.5, .5, 1e0, 0x1, inf."""
+    if tok.lower().lstrip("+-").startswith("0x"):
+        return True
+    try:
+        float(tok)
+    except ValueError:
+        return False
+    return True
+
+
 def _is_safe_unit_name(name: str) -> bool:
     """Validate systemd unit / service / pool identifier (blocks traversal and option smuggling)."""
     return bool(_SAFE_UNIT_RE.match(name)) and not name.startswith("-") and ".." not in name
@@ -459,7 +470,7 @@ def _is_safe_readonly_fastpath(tokens: list[str]) -> str | None:
                 if tok.startswith("-"):
                     if len(tok) < 2 or not all(ch in _ZPOOL_ALLOWED_SHORT_CHARS for ch in tok[1:]):
                         return None
-                elif tok.isdigit() or not _is_safe_unit_name(tok):
+                elif _is_zpool_interval(tok) or not _is_safe_unit_name(tok):
                     # Reject numeric streaming interval (e.g. `zpool status tank 1`) and invalid pool names
                     return None
             return "Allowlisted read-only ZFS status check."
@@ -673,7 +684,7 @@ def _validate_stage2_head_args(head: str, tokens: list[str]) -> str | None:
             if tok.startswith("-"):
                 if len(tok) < 2 or not all(ch in _ZPOOL_ALLOWED_SHORT_CHARS for ch in tok[1:]):
                     return f"Blocked disallowed/exec zpool flag ({tok})."
-            elif tok.isdigit():
+            elif _is_zpool_interval(tok):
                 return f"Blocked streaming zpool interval argument ({tok})."
             elif not _is_safe_unit_name(tok):
                 return f"Blocked invalid zpool target ({tok})."

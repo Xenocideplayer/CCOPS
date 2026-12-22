@@ -289,6 +289,9 @@ def _vendor_from_redfish(info: dict[str, str]) -> str:
     return "auto"
 
 
+ILO_RE = re.compile(r"(?<![a-z])ilo(?![a-z])")      # "iLO 5", "hpe-ilo-server"; never "silo" or "pilot"
+
+
 def _titles(ev: Evidence) -> str:
     return " ".join(f"{h.get('title', '')} {h.get('server', '')}" for h in ev.http.values()).lower()
 
@@ -325,11 +328,11 @@ def classify(ev: Evidence) -> tuple[str, str, str, str, list[str]]:
         ("idrac", "dell"),
         ("integrated dell remote access", "dell"),
         ("integrated lights-out", "hpe"),
-        ("ilo ", "hpe"),
+        ("ilo", "hpe"),
         ("openbmc", "openbmc"),
     ):
-        if needle in blob and (443 in ports or 80 in ports):
-            lines.insert(0, f"BMC web header/title mentions {needle.strip()}")
+        if (ILO_RE.search(blob) if needle == "ilo" else needle in blob) and (443 in ports or 80 in ports):
+            lines.insert(0, f"BMC web header/title mentions {needle}")
             return "redfish", vendor, "high", "", lines
     if "unifi" in blob or "ubiquiti" in blob:
         is_controller = (
