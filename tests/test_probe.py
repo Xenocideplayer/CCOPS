@@ -267,7 +267,7 @@ def test_non_finite_numbers_do_not_break_the_reply(serve):
 
 
 def test_token_with_non_ascii_characters_works():
-    token = "p\u00e4ssw\u00f6rd-0123456789"
+    token = "p\u00e4ssw\u00f6rd-0123456789"  # privacy-ok
     srv = agent.make_server("127.0.0.1", 0, token, "n", plugin=Canned())
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     try:

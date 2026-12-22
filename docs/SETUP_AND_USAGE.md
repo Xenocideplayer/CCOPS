@@ -52,7 +52,7 @@ It runs the audit lock check, privacy scan, the full test suite and the adversar
 
 ## 4. Try it offline first
 
-No hardware, network, model or webhook is used.
+The `chat --demo` commands use no hardware, network, model or webhook. The last line (`tui --once`) is different: it polls the targets in your configuration.
 
 ```bash
 uv run clawops chat --demo                       # interactive, eight synthetic nodes
@@ -107,7 +107,7 @@ Generate a token with `python -c "import secrets; print(secrets.token_hex(24))"`
 
 | Block | Key fields | Notes |
 | --- | --- | --- |
-| top level | `mode`, `poll_interval_seconds`, `discord_webhook_env` | `mode` is always `live`. `poll_interval_seconds` at least 2 (default 15). `discord_webhook_env` names the variable holding the optional alert webhook (default `CLAWOPS_DISCORD_WEBHOOK`). |
+| top level | `mode`, `poll_interval_seconds`, `discord_webhook_env` | `mode` is always `live`. `poll_interval_seconds` from 2 to 86400 (default 15). `discord_webhook_env` names the variable holding the optional alert webhook (default `CLAWOPS_DISCORD_WEBHOOK`). |
 | `proxmox_targets[]` | `name`, `url`, `node`, `token_id_env`, `token_secret_env`, `verify_tls`, `check_zfs`, `check_updates`, `canary_service_url`, `allowed_os_templates`, `clone_vmid_min`, `clone_vmid_max` | Token variables default to `PROXMOX_TOKEN_ID` and `PROXMOX_TOKEN_SECRET`. `clone_vmid_min` must be at least 200 and `clone_vmid_max` below 9000 (defaults 200 and 299). |
 | `idrac_targets[]` | `name`, `transport` (`redfish` or `ipmi`), `vendor`, `url` (Redfish), `ipmitool_host` (IPMI), `username_env`, `password_env`, `verify_tls`, `temp_warn_c`, `temp_crit_c` | Redfish for iDRAC 7/8/9, iLO, Supermicro, OpenBMC. IPMI for iDRAC 6 and other legacy BMCs. Defaults: `BMC_USER` and `BMC_PASS`. For several BMCs with different logins, give each target its own `username_env` and `password_env` (named `CLAWOPS_...`, see [Secret variable names](#secret-variable-names)). |
 | `unifi` | `url`, `api_key_env`, `site`, `verify_tls`, `wan1_name`, `wan2_name`, `max_latency_ms`, `max_packet_loss_pct` | Drives the Dual-WAN gate. |
@@ -178,7 +178,7 @@ A deterministic pre-filter decides first. Plain read-only checks on an allowlist
 | `systemctl restart nginx` with `--wan2` | `out_of_scope`, exit 2 |
 | `systemctl restart nginx` without a state flag | `dangerous` (fail closed), exit 2 |
 
-Exit code 0 means `safe`; 2 means `dangerous` or `out_of_scope`. The history stores the verdict and stage only, never the command text.
+Exit code 0 means `safe`; 2 means `dangerous` or `out_of_scope`. The gate history stores the verdict and stage only, never the command text. The exception is `--request-approval`: the approval queue keeps the command (redacted) so the approver can read it, and a denied or expired request stays in `clawops.db` until the store is pruned.
 
 ## 8. The remote node daemon (`clawops-node`)
 
@@ -253,4 +253,4 @@ Every variable that holds a credential for a target (`token_env`, `token_id_env`
 
 ## Config mistakes are loud
 
-A config with a repeated key, an unknown top-level section (for example `remote_node:` for `remote_nodes:`), a bad address (including one with `user:password@`), a credential variable that breaks the rules above, a malformed file (an impossible date, a non-word key, absurd nesting), or an out-of-range setting (`poll_interval_seconds` below 2, `retention_days` outside 1 to 3650, `max_jsonl_bytes` below 64 KiB, `max_jsonl_backups` outside 1 to 100) is refused with a message that names the field or line. Address and credential-variable errors never repeat the value, so a token pasted into the wrong place is not echoed to the terminal; name checks (target names, Proxmox `node`, UniFi `site`, generic `host`, template names) say what is wrong without quoting it, and a setting name that is not a plain lower-case word shows as `<key>`. Every target needs its own name (a Proxmox host and its BMC are `r730-pve` and `r730-bmc`, not both `r730`); two with the same name are refused. Every section refuses keys it does not know (a misspelt `verify_TLS` is an error, not a silent default). `doctor` never creates folders or databases, and on a machine that is not Linux it warns that the workstation check cannot read anything there (use `os_info` for that machine).
+A config with a repeated key, an unknown top-level section (for example `remote_node:` for `remote_nodes:`), a bad address (including one with `user:password@`), a credential variable that breaks the rules above, a malformed file (an impossible date, a non-word key, absurd nesting), or an out-of-range setting (`poll_interval_seconds` outside 2 to 86400, `retention_days` outside 1 to 3650, `max_jsonl_bytes` below 64 KiB, `max_jsonl_backups` outside 1 to 100) is refused with a message that names the field or line. Address and credential-variable errors never repeat the value, so a token pasted into the wrong place is not echoed to the terminal; name checks (target names, Proxmox `node`, UniFi `site`, generic `host`, template names) say what is wrong without quoting it, and a setting name that is not a plain lower-case word shows as `<key>`. Every target needs its own name (a Proxmox host and its BMC are `r730-pve` and `r730-bmc`, not both `r730`); two with the same name are refused. Every section refuses keys it does not know (a misspelt `verify_TLS` is an error, not a silent default). `doctor` never creates folders or databases, and on a machine that is not Linux it warns that the workstation check cannot read anything there (use `os_info` for that machine).

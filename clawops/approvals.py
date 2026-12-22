@@ -80,12 +80,14 @@ _SECRETS_ONLY = RedactionConfig(redact_private_ips=False, redact_tailnet_ips=Fal
 
 def _hidden_from_approver(config: ClawOpsConfig | None, text: str) -> bool:
     """True if showing `text` to the approver would hide part of it (a secret, a service tag, a configured literal) or
-    if it contains characters that cannot be shown. Addresses are not counted: they are masked but stay readable."""
+    if it contains characters that cannot be shown or cannot be told apart on screen. Anything outside ASCII counts:
+    right-to-left letters reorder a command and lookalike letters (Cyrillic `а`) spell a different name.
+    Addresses are not counted: they are masked but stay readable."""
     rules = _SECRETS_ONLY
     if config is not None and config.redaction.custom_literals:
         rules = _SECRETS_ONLY.model_copy(update={"custom_literals": list(config.redaction.custom_literals)})
     return redact_text(text, rules)[0] != text or any(
-        (not ch.isprintable() or is_invisible(ch)) and ch != "\t" for ch in text)
+        (not ch.isprintable() or is_invisible(ch) or ord(ch) > 127) and ch != "\t" for ch in text)
 
 
 def _plain(config: ClawOpsConfig | None, text: object, limit: int, *, show_addresses: bool = False) -> str:
@@ -164,7 +166,7 @@ class ApprovalQueue:
             existing = conn.execute(
                 "SELECT * FROM approvals WHERE fingerprint=? AND state='pending' AND expires>?", (fp, now)).fetchone()
             if existing:
-                return self._public(dict(existing))
+                return self._public(self._stronger(conn, dict(existing), verdict, stage, reason))
             row = {
                 "id": secrets.token_hex(6), "ts": now, "expires": now + ttl, "state": "pending",
                 "target_id": _plain(self.config, target, 80, show_addresses=True) or "unknown", "verdict": verdict,
@@ -183,9 +185,17 @@ class ApprovalQueue:
                     "SELECT * FROM approvals WHERE fingerprint=? AND state='pending' AND expires>?", (fp, now)).fetchone()
                 if existing is None:
                     raise
-                return self._public(dict(existing))
+                return self._public(self._stronger(conn, dict(existing), verdict, stage, reason))
         self._log(row, "requested")
         return self._public(row)
+
+    def _stronger(self, conn: Any, row: dict[str, Any], verdict: str, stage: str, reason: str) -> dict[str, Any]:
+        """A repeat request shares the pending row, but a stronger warning replaces a milder one so the approver sees it."""
+        if verdict == "dangerous" and row["verdict"] != "dangerous":
+            row.update(verdict=verdict, stage=_plain(None, stage, 40), reason=_plain(self.config, reason, 240))
+            conn.execute("UPDATE approvals SET verdict=?, stage=?, reason=? WHERE id=? AND state='pending'",
+                         (row["verdict"], row["stage"], row["reason"], row["id"]))
+        return row
 
     @staticmethod
     def _public(row: dict[str, Any]) -> dict[str, Any]:
@@ -230,7 +240,7 @@ class ApprovalQueue:
             else:
                 row = dict(found)
                 if fingerprint_prefix is not None and not secrets.compare_digest(
-                        row["fingerprint"][:12], fingerprint_prefix[:12].ljust(12, "?")):
+                        row["fingerprint"][:12].encode(), fingerprint_prefix[:12].ljust(12, "?").encode("utf-8", "replace")):
                     error = "The request changed. Reload and read it again."
                 elif row["state"] != "pending":
                     error = f"Already {row['state']}."

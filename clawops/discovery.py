@@ -595,15 +595,32 @@ class Selection:
     name: str
 
 
+def _reserved_names(cfg: dict[str, Any]) -> set[str]:
+    """Names the single-target sections already use (their defaults, or what the file sets). A discovered host called
+    `local-workstation` would otherwise collide with the workstation check and the config would not load."""
+    base = ClawOpsConfig()
+    names = {base.workstation.name, base.os_info.name, base.ups.name, base.storage_probe.name}
+    for key in ("workstation", "os_info", "ups", "storage_probe", "unifi", "headscale"):
+        section = cfg.get(key)
+        if isinstance(section, dict) and isinstance(section.get("name"), str):
+            names.add(section["name"].strip())
+    return names
+
+
 def build_config(selected: list[Selection], *, validate: bool = True) -> tuple[dict[str, Any], list[str], list[str]]:
     """-> (config dict, env vars to set, notes). Raises ValueError when the result would not load."""
     cfg: dict[str, Any] = {"mode": "live"}
     needs: list[str] = []
     notes: list[str] = []
     used_names: set[str] = set()
+    reserved = _reserved_names({})
     for sel in selected:
         d = sel.device
         entry = json.loads(json.dumps(d.entry))
+        if "name" in entry and d.section not in SINGLE_SECTIONS and sel.name in reserved:
+            renamed = f"{sel.name}-device"
+            notes.append(f"{sel.name} is a name the built-in checks use, so this device is called {renamed}.")
+            sel = Selection(d, renamed)
         if "name" in entry:
             if not _SAFE_NAME.match(sel.name):
                 raise ValueError(f"Name {sel.name!r} may use letters, digits, dot, dash and underscore only.")
@@ -652,7 +669,7 @@ def merge_config(existing: dict[str, Any], new: dict[str, Any]) -> tuple[dict[st
     added: list[str] = []
     skipped: list[str] = []
     list_keys = [k for k, v in {**merged, **new}.items() if isinstance(v, list)]
-    taken = {e.get("name") for k in list_keys for e in merged.get(k, []) if isinstance(e, dict)}
+    taken = {e.get("name") for k in list_keys for e in merged.get(k, []) if isinstance(e, dict)} | _reserved_names(merged)
     for key, val in new.items():
         if key == "mode":
             merged.setdefault("mode", val)

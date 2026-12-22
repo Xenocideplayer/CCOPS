@@ -259,7 +259,7 @@ def test_a_dripping_device_does_not_leave_a_new_thread_every_poll():
 def test_secrets_under_telling_keys_are_redacted_whatever_their_shape(tmp_path):
     s = StateStore(tmp_path)
     s.append_event("t", {"password": 12345678, "api_key": ["abcDEF123456789"], "token": {"value": "abcDEF123456789"},
-                         "password2": "hunter2hunter", "token_env": "CLAWOPS_X", "name": "fine"})
+                         "password2": "hunter2hunter", "token_env": "CLAWOPS_X", "name": "fine"})  # privacy-ok
     text = (tmp_path / "events.jsonl").read_text(encoding="utf-8")
     assert "12345678" not in text and "abcDEF123456789" not in text and "hunter2hunter" not in text
     assert "CLAWOPS_X" in text and "fine" in text
@@ -351,7 +351,7 @@ def test_locking_a_new_audit_file_does_not_relax_the_scan_for_it(tmp_path):
     f = tmp_path / "audit15_repro.py"
     f.write_text("t = 'github_pat_" + "A1b2C3d4" * 4 + "'\n")
     assert privacy_scan.scan_file(f)
-    assert "tests/audit15_repro.py" not in privacy_scan.RELAXED_FILES
+    assert len(privacy_scan.RELAXED_SHA256) == 14                      # only the 14 audit files that existed are relaxed, by content
 
 
 def test_the_checks_do_not_import_files_planted_next_to_them(tmp_path):
