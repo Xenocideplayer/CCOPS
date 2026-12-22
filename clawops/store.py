@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import logging
 import os
 import sqlite3
 import time
@@ -71,6 +73,9 @@ def set_default_redaction(cfg: Any) -> None:
     _DEFAULT_REDACTION = cfg
 
 
+_TELLING_KEY = re.compile(r"(?i)pass(?:word|wd|phrase)?|secret|token|api[_-]?key|private[_-]?key|credential|authorization|bearer|cookie")
+
+
 class StateStore:
     """Zero-dependency local SQLite WAL database + rotating JSONL audit log."""
 
@@ -114,11 +119,9 @@ class StateStore:
             conn.executescript(SCHEMA_SQL)
 
     def _rotate_jsonl_if_needed(self) -> None:
-        if not self.events_path.exists():
-            return
-        if self.events_path.stat().st_size < self.max_jsonl_bytes:
-            return
         try:
+            if not self.events_path.exists() or self.events_path.stat().st_size < self.max_jsonl_bytes:
+                return
             for idx in range(self.max_jsonl_backups - 1, 0, -1):
                 src = self.data_dir / f"events.jsonl.{idx}"
                 dst = self.data_dir / f"events.jsonl.{idx + 1}"
@@ -158,6 +161,9 @@ class StateStore:
                 out: dict[str, Any] = {}
                 for k, v in value.items():
                     key = clean(str(k))[:200]
+                    if _TELLING_KEY.search(str(k)) and not str(k).lower().endswith("_env") and v not in (None, "", False, True, 0):
+                        out[key] = "[REDACTED_SECRET]"          # whatever shape the value has (number, list, nested)
+                        continue
                     # A secret under a telling key ({"password": "..."}) is seen by the scrubber only as key and value together.
                     if isinstance(v, str) and v and redact_text(f"{str(k)[:200]}={v[:2000]}", cfg)[1] and not redact_text(v[:2000], cfg)[1]:
                         out[key] = "[REDACTED_SECRET]"
@@ -179,8 +185,13 @@ class StateStore:
             "kind": kind,
             **payload,
         }
-        with self.events_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, sort_keys=True) + "\n")
+        try:
+            with self.events_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, sort_keys=True) + "\n")
+        except OSError:
+            # The database row is the record. A log file another process is rotating, or that has no room, must not turn a
+            # decision that already happened (an approval used, a reading stored) into an error.
+            logging.getLogger("clawops.store").warning("could not append to %s", self.events_path.name)
 
     def record_snapshot(
         self,

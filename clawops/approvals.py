@@ -19,11 +19,14 @@ This module records and checks decisions. It executes nothing.
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
+import sqlite3
 import time
 from typing import Any
 
 from clawops.config import ClawOpsConfig, RedactionConfig
+from clawops.osinfo.textsafe import is_invisible
 from clawops.scrubber import redact_text
 from clawops.store import StateStore
 
@@ -52,6 +55,8 @@ CREATE TABLE IF NOT EXISTS approvals (
 CREATE INDEX IF NOT EXISTS idx_approvals_state ON approvals(state, expires);
 CREATE INDEX IF NOT EXISTS idx_approvals_fp ON approvals(fingerprint);
 """
+# At most one waiting request per command, even when two callers ask at the same moment.
+PENDING_UNIQUE = "CREATE UNIQUE INDEX IF NOT EXISTS ux_approvals_pending ON approvals(fingerprint) WHERE state='pending'"
 
 
 class ApprovalError(ValueError):
@@ -79,7 +84,8 @@ def _hidden_from_approver(config: ClawOpsConfig | None, text: str) -> bool:
     rules = _SECRETS_ONLY
     if config is not None and config.redaction.custom_literals:
         rules = _SECRETS_ONLY.model_copy(update={"custom_literals": list(config.redaction.custom_literals)})
-    return redact_text(text, rules)[0] != text or any(not ch.isprintable() and ch != "\t" for ch in text)
+    return redact_text(text, rules)[0] != text or any(
+        (not ch.isprintable() or is_invisible(ch)) and ch != "\t" for ch in text)
 
 
 def _plain(config: ClawOpsConfig | None, text: object, limit: int, *, show_addresses: bool = False) -> str:
@@ -102,13 +108,22 @@ class ApprovalQueue:
         self.config = config
         with store._connect() as conn:
             conn.executescript(SCHEMA)
+            try:
+                conn.execute(PENDING_UNIQUE)
+            except sqlite3.IntegrityError:
+                pass            # an older database that already holds two waiting copies: the lookup below still finds one
 
     # -- helpers
     def _log(self, row: dict[str, Any], outcome: str, via: str | None = None) -> None:
         details: dict[str, Any] = {"ref": row["id"], "verdict": row["verdict"]}
         if via:
             details["via"] = via
-        self.store.record_action(row["target_id"], "approval", outcome, details)
+        try:
+            self.store.record_action(row["target_id"], "approval", outcome, details)
+        except (OSError, sqlite3.Error):
+            # The decision itself is already in the approvals table. A log that cannot be written must not turn a
+            # decision that happened into an error (or leave an approval used while its caller was told it failed).
+            logging.getLogger("clawops.approvals").warning("could not write the decision log entry for %s", row["id"])
 
     def _expire(self, conn: Any, now: float) -> list[dict[str, Any]]:
         rows = [dict(r) for r in conn.execute(
@@ -158,10 +173,17 @@ class ApprovalQueue:
                 "scope": _plain(self.config, scope, 200, show_addresses=True),
                 "fingerprint": fp, "decided_ts": None, "decided_via": None, "used_ts": None,
             }
-            conn.execute(
-                "INSERT INTO approvals (id, ts, expires, state, target_id, verdict, stage, reason, command, scope, "
-                "fingerprint, decided_ts, decided_via, used_ts) VALUES (:id,:ts,:expires,:state,:target_id,:verdict,"
-                ":stage,:reason,:command,:scope,:fingerprint,:decided_ts,:decided_via,:used_ts)", row)
+            try:
+                conn.execute(
+                    "INSERT INTO approvals (id, ts, expires, state, target_id, verdict, stage, reason, command, scope, "
+                    "fingerprint, decided_ts, decided_via, used_ts) VALUES (:id,:ts,:expires,:state,:target_id,:verdict,"
+                    ":stage,:reason,:command,:scope,:fingerprint,:decided_ts,:decided_via,:used_ts)", row)
+            except sqlite3.IntegrityError:          # someone else queued the same command a moment ago: share that request
+                existing = conn.execute(
+                    "SELECT * FROM approvals WHERE fingerprint=? AND state='pending' AND expires>?", (fp, now)).fetchone()
+                if existing is None:
+                    raise
+                return self._public(dict(existing))
         self._log(row, "requested")
         return self._public(row)
 

@@ -440,16 +440,18 @@ class ClawOpsConfig(_Strict):
 
     @model_validator(mode="after")
     def _names_are_free(self) -> ClawOpsConfig:
-        # The store keeps one latest row per target name, so two targets with one name overwrite each other.
-        # Checked for the newer sections (remote_nodes, os_info) so existing configs keep loading.
-        base = [t.name for t in (*self.proxmox_targets, *self.idrac_targets, *self.generic_targets)]
+        # The store keeps one latest row per target name and the alert cooldown is kept per name, so two targets with one
+        # name would hide each other (a Proxmox host and its BMC both called "r730": only one would ever be shown).
+        names = [t.name for t in (*self.proxmox_targets, *self.idrac_targets, *self.generic_targets,
+                                  *self.remote_nodes)]
         if self.workstation.enabled:
-            base.append(self.workstation.name)
-        seen = set(base)
-        newer = [n.name for n in self.remote_nodes] + ([self.os_info.name] if self.os_info.enabled else [])
-        for name in newer:
+            names.append(self.workstation.name)
+        if self.os_info.enabled:
+            names.append(self.os_info.name)
+        seen: set[str] = set()
+        for name in names:
             if name in seen:
-                raise ValueError(f"the name {name!r} is used by more than one target; names must be unique")
+                raise ValueError("two targets have the same name; every target needs its own (for example r730-pve and r730-bmc)")
             seen.add(name)
         return self
 
@@ -494,6 +496,8 @@ class _StrictLoader(yaml.SafeLoader):
                 key = self.construct_object(key_node, deep=True)
             except Exception:  # noqa: BLE001
                 continue
+            if not isinstance(key, (str, int, float, bool, type(None))):
+                raise yaml.constructor.ConstructorError(None, None, "a setting name must be a plain word", key_node.start_mark)
             if isinstance(key, (str, int)) and key in seen:
                 raise yaml.constructor.ConstructorError(None, None, f"duplicate key at line {key_node.start_mark.line + 1}", key_node.start_mark)
             seen.add(key)
@@ -541,6 +545,8 @@ def load_config(path: str | Path | None = None) -> ClawOpsConfig:
         raise ConfigInvalidError(f"The config file is not valid YAML{where}{extra}: {cfg_path}") from None
     except (UnicodeDecodeError, OSError):
         raise ConfigInvalidError(f"The config file could not be read as UTF-8 text: {cfg_path}") from None
+    except (TypeError, ValueError, RecursionError):        # an impossible date, an unhashable key, nesting that is too deep
+        raise ConfigInvalidError(f"The config file is not valid YAML: {cfg_path}") from None
     if not isinstance(raw, dict):
         raise ConfigInvalidError(f"The config file must be a mapping of settings: {cfg_path}")
     try:
