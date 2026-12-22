@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import threading
 from dataclasses import dataclass, field
+from itertools import zip_longest
 from typing import Any, Callable
 
 import uvicorn
@@ -38,29 +39,47 @@ _PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,63}$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 
 
-def _version_sort_key(ver: str) -> tuple[int, ...] | None:
-    """Extract leading numeric version tuple (e.g. '3.0.0' -> (3, 0, 0), 'v1.2.4-1' -> (1, 2, 4))."""
-    cleaned = ver.strip().lstrip("vV")
-    # Strip RPM/Debian release suffix after '-' or '+' for major.minor.patch comparison
-    upstream = re.split(r"[-+~]", cleaned, maxsplit=1)[0]
-    parts = upstream.split(".")
-    if not parts or not all(p.isdigit() for p in parts):
+_VERSION_PARTS_RE = re.compile(r"^(?:([0-9]+):)?[vV]?([0-9][A-Za-z0-9.+~_^-]*)$")
+_VERSION_TOKEN_RE = re.compile(r"[0-9]+|[A-Za-z]+|[+~_^-]")
+
+
+def _parse_version(ver: str) -> tuple[int, str, str] | None:
+    """Split '[epoch:]upstream[-release]' (missing epoch/release count as 0); None when it is not a version."""
+    match = _VERSION_PARTS_RE.match(ver.strip())
+    if not match:
         return None
-    return tuple(int(p) for p in parts)
+    upstream, dash, release = match.group(2).rpartition("-")
+    if not dash:
+        upstream, release = release, "0"
+    return int(match.group(1) or 0), upstream, release
+
+
+def _compare_version_part(left: str, right: str) -> int | None:
+    """-1, 0 or 1; None when the first difference is not number against number (rc1, ~beta, git hashes...)."""
+    pairs = zip_longest(_VERSION_TOKEN_RE.findall(left), _VERSION_TOKEN_RE.findall(right), fillvalue="0")
+    for a, b in pairs:
+        if a.isdigit() and b.isdigit():
+            if int(a) != int(b):
+                return -1 if int(a) < int(b) else 1
+        elif a != b:
+            return None
+    return 0
 
 
 def _is_version_downgrade(installed: str | None, requested: str) -> bool:
-    """Return True when both versions are parseable numeric versions and requested < installed."""
-    if not installed or requested == "latest":
+    """True when requested is older than installed, or when the order cannot be established (fail closed)."""
+    if not installed or requested == "latest" or requested == installed:
         return False
-    cur_key = _version_sort_key(installed)
-    req_key = _version_sort_key(requested)
-    if cur_key is None or req_key is None:
-        return False
-    max_len = max(len(cur_key), len(req_key))
-    cur_pad = cur_key + (0,) * (max_len - len(cur_key))
-    req_pad = req_key + (0,) * (max_len - len(req_key))
-    return req_pad < cur_pad
+    cur = _parse_version(installed)
+    req = _parse_version(requested)
+    if cur is None or req is None:
+        return True
+    if req[0] != cur[0]:
+        return req[0] < cur[0]
+    order = _compare_version_part(req[1], cur[1])
+    if order == 0:
+        order = _compare_version_part(req[2], cur[2])
+    return order is None or order < 0
 
 
 class RestartRequest(BaseModel):

@@ -7,10 +7,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from typing import Any, Callable
 
 from clawops.adapters.base import HealthStatus, TargetHealth
 from clawops.config import StorageProbeConfig, UpsTargetConfig
+from clawops.safe_which import which as _which_on_path
 
 _UPS_SPEC_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._:-]+$")
 _DEV_PATH_RE = re.compile(r"^/dev/[a-zA-Z0-9_-]{1,32}$")
@@ -20,9 +22,11 @@ _UPS_KNOWN_STATUS_TOKENS = frozenset({"OL", "OB", "LB", "HB", "RB", "CHRG", "DIS
 
 
 def _resolve_system_bin(name: str) -> str | None:
-    """Resolve probe binary strictly from trusted system directories (never cwd)."""
+    """Resolve probe binary strictly from trusted system directories (absolute PATH entries on Windows), never cwd."""
     if "/" in name or "\\" in name:
         return None
+    if sys.platform == "win32":  # shutil.which would try the current directory first
+        return _which_on_path(name)
     return shutil.which(name, path=_SYSTEM_BIN_PATH)
 
 
