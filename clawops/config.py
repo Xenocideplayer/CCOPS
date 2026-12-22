@@ -49,7 +49,7 @@ class ProxmoxTargetConfig(_Strict):
     def _validate_node(cls, value: str) -> str:
         clean = value.strip()
         if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
-            raise ValueError(f"Invalid Proxmox node name: {value!r}")
+            raise ValueError("Invalid Proxmox node name")
         return clean
 
     @field_validator("allowed_os_templates")
@@ -59,10 +59,10 @@ class ProxmoxTargetConfig(_Strict):
         for name, tid in value.items():
             key = name.strip().lower()
             if not _SAFE_TEMPLATE_NAME_RE.match(key) or ".." in key:
-                raise ValueError(f"Invalid OS template name: {name!r}")
+                raise ValueError("Invalid OS template name")
             if not (9000 <= int(tid) <= 9999):
                 raise ValueError(
-                    f"OS template ID for {key!r} must be in dedicated template range 9000-9999 (got {tid})"
+                    f"OS template ID must be in dedicated template range 9000-9999 (got {tid})"
                 )
             cleaned[key] = int(tid)
         return cleaned
@@ -127,7 +127,7 @@ class UnifiTargetConfig(_Strict):
     def _validate_site(cls, value: str) -> str:
         clean = value.strip()
         if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
-            raise ValueError(f"Invalid UniFi site name: {value!r}")
+            raise ValueError("Invalid UniFi site name")
         return clean
 
     @field_validator("api_key_env")
@@ -212,7 +212,7 @@ class RemoteNodeConfig(_Strict):
     def _safe_name(cls, value: str) -> str:
         clean = value.strip()
         if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
-            raise ValueError(f"Invalid target name: {value!r}")
+            raise ValueError("Invalid target name")
         return clean
 
     @field_validator("token_env")
@@ -255,7 +255,7 @@ class OsInfoConfig(_Strict):
     def _validate_name(cls, value: str) -> str:
         clean = value.strip()
         if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
-            raise ValueError(f"Invalid target name: {value!r}")
+            raise ValueError("Invalid target name")
         return clean
 
     @model_validator(mode="after")
@@ -283,8 +283,9 @@ class GenericProbeConfig(_Strict):
             if self.url is not None:
                 raise ValueError("a tcp probe takes a port, not a url")
         else:
-            if not self.url or not self.url.lower().startswith(("http://", "https://")):
+            if not self.url:
                 raise ValueError("an http probe needs an http:// or https:// url")
+            self.url = _checked_url(self.url)
             if self.port is not None:
                 raise ValueError("an http probe takes a url, not a port")
         return self
@@ -307,7 +308,7 @@ class GenericTargetConfig(_Strict):
     def _validate_name(cls, value: str) -> str:
         clean = value.strip()
         if not _SAFE_PATH_SEG_RE.match(clean) or ".." in clean:
-            raise ValueError(f"Invalid target name: {value!r}")
+            raise ValueError("Invalid target name")
         return clean
 
     @field_validator("host")
@@ -315,7 +316,7 @@ class GenericTargetConfig(_Strict):
     def _validate_host(cls, value: str) -> str:
         clean = value.strip()
         if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$", clean):
-            raise ValueError(f"Invalid host: {value!r}")
+            raise ValueError("Invalid host")
         return clean
 
     @field_validator("kind")
@@ -349,6 +350,12 @@ class OllamaTierConfig(_Strict):
     """Configuration for local Ollama inference tiers (CPU Tier-1 + GPU Tier-2)."""
 
     url: str = "http://127.0.0.1:11434"
+
+    @field_validator("url")
+    @classmethod
+    def _ollama_url(cls, value: str) -> str:
+        return _checked_url(value)
+
     tier1_model: str = "qwen2.5:1.5b"
     tier1_num_gpu: int = 0
     tier1_num_thread: int = 4
@@ -493,6 +500,12 @@ class _StrictLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep)
 
 
+def _safe_key(part: object) -> str:
+    """A config key for an error message. Setting names are lower-case words; anything else (a token pasted as a key) is never echoed back."""
+    text = str(part)
+    return text if re.fullmatch(r"[a-z][a-z0-9_]{0,31}|[0-9]{1,4}", text) else "<key>"
+
+
 DEFAULT_CONFIG_PATH = Path("config/clawops.local.yaml")
 
 
@@ -536,5 +549,5 @@ def load_config(path: str | Path | None = None) -> ClawOpsConfig:
         _store.set_default_redaction(cfg.redaction)
         return cfg
     except ValidationError as exc:
-        problems = "; ".join(f"{'.'.join(str(x) for x in e['loc'])}: {e['msg']}" for e in exc.errors(include_input=False, include_url=False))
+        problems = "; ".join(f"{'.'.join(_safe_key(x) for x in e['loc'])}: {e['msg']}" for e in exc.errors(include_input=False, include_url=False))
         raise ConfigInvalidError(f"The config has problems ({cfg_path}): {problems[:1500]}") from None

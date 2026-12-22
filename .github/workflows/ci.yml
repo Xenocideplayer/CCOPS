@@ -12,6 +12,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # the privacy scan below reads the whole history of the change
+
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -34,6 +37,10 @@ jobs:
 
       - name: Privacy & Secret Leak Scan
         run: python tests/privacy_scan.py
+
+      - name: Privacy scan of every commit in the pull request
+        if: github.event_name == 'pull_request'
+        run: python tests/privacy_scan.py --history "origin/${{ github.base_ref }}"
 
       - name: Run Pytest Suite
         run: |

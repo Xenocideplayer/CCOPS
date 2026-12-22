@@ -32,7 +32,8 @@ MAX_TEXT = 80
 
 def plain(value: object, limit: int = MAX_TEXT) -> str:
     """Strip control characters and bound length. OS strings are not trusted."""
-    return "".join(c if c.isprintable() else " " for c in str(value)).strip()[:limit]
+    from clawops.osinfo.textsafe import clean_text       # escape sequences and invisible characters go before anything is checked
+    return clean_text(value, 10**6).strip()[:limit]
 
 
 def check_fact(f: object) -> dict | None:

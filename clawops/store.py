@@ -144,7 +144,7 @@ class StateStore:
                 budget[0] -= 1
                 if budget[0] < 0:
                     return ""
-                value = value[:500]                          # bound the work before the regexes run
+                value = value[:2000]                         # bound the work before the regexes run; cut to size after redaction
                 decoded = value
                 for _ in range(3):                            # password%3Dx, pass%77ord=x and doubly encoded forms
                     again = unquote(decoded)
@@ -153,9 +153,17 @@ class StateStore:
                     decoded = again
                 if decoded != value and redact_text(decoded, cfg)[1]:
                     value = decoded
-                return redact_text(value, cfg)[0]
+                return redact_text(value, cfg)[0][:500]      # cut after redaction, so a secret straddling the cut is not left half-shown
             if isinstance(value, dict):
-                return {clean(str(k))[:200]: clean(v) for k, v in value.items()}
+                out: dict[str, Any] = {}
+                for k, v in value.items():
+                    key = clean(str(k))[:200]
+                    # A secret under a telling key ({"password": "..."}) is seen by the scrubber only as key and value together.
+                    if isinstance(v, str) and v and redact_text(f"{str(k)[:200]}={v[:2000]}", cfg)[1] and not redact_text(v[:2000], cfg)[1]:
+                        out[key] = "[REDACTED_SECRET]"
+                    else:
+                        out[key] = clean(v)
+                return out
             if isinstance(value, (list, tuple)):
                 return [clean(v) for v in value]
             return value
@@ -271,8 +279,8 @@ class StateStore:
                     severity,
                     category,
                     dedup_key,
-                    summary,
-                    json.dumps(triage, sort_keys=True) if triage is not None else None,
+                    self._clean(summary),
+                    json.dumps(self._clean(triage), sort_keys=True) if triage is not None else None,
                     1 if injection_detected else 0,
                 ),
             )
@@ -357,7 +365,7 @@ class StateStore:
                 INSERT INTO deployments (ts, target_id, from_version, to_version, state, reason)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (ts, target_id, from_version, to_version, state, reason),
+                (ts, target_id, from_version, to_version, state, self._clean(reason)),
             )
             row_id = int(cur.lastrowid or 0)
         self.append_event(
@@ -388,4 +396,9 @@ class StateStore:
             for table in ("snapshots", "incidents", "actions", "deployments"):
                 cur = conn.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,))
                 deleted[table] = cur.rowcount
+            try:
+                cur = conn.execute("DELETE FROM approvals WHERE ts < ? AND state != 'pending'", (cutoff,))
+                deleted["approvals"] = cur.rowcount
+            except sqlite3.OperationalError:        # the approvals table is created by the approvals queue, on first use
+                pass
         return deleted

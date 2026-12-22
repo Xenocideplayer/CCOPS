@@ -53,7 +53,7 @@ def test_redacts_url_userinfo_pem_blocks_and_aws_keys() -> None:
     import time
 
     text = (
-        "curl https://admin:pw12345xyz@proxmox.internal:8006/api2\n"
+        "curl https://admin:pw12345xyz@proxmox.internal:8006/api2\n"  # privacy-ok
         "curl https://tok987654321@git.internal/repo.git\n"
         "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQE\n-----END PRIVATE KEY-----\n"  # privacy-ok
         "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtokenbodytruncated\nnormal line\n"  # privacy-ok

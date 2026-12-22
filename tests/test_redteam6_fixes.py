@@ -79,7 +79,7 @@ def test_a_log_that_cannot_be_rotated_never_blocks_a_write(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("raw", [
-    {"proxmox": [{"name": "p", "url": "https://192.0.2.9:8006", "verify_TLS": True}]},     # privacy-ok
+    {"proxmox_targets": [{"name": "p", "url": "https://192.0.2.9:8006", "verify_TLS": True}]},     # privacy-ok
     {"redaction": {"custom_literal": ["x"]}},
     {"storage": {"retention_dayz": 5}},
 ])
@@ -91,7 +91,7 @@ def test_a_misspelt_setting_in_any_section_is_refused(raw):
 def test_the_canary_address_is_checked_like_every_other_address():
     base = {"name": "p", "url": "https://192.0.2.9:8006", "token_id_env": "CLAWOPS_P_ID", "token_secret_env": "CLAWOPS_P_SECRET"}  # privacy-ok
     with pytest.raises(ValidationError):
-        ClawOpsConfig.model_validate({"proxmox": [{**base, "canary_service_url": "http://user:pw@192.0.2.9/"}]})  # privacy-ok
+        ClawOpsConfig.model_validate({"proxmox_targets": [{**base, "canary_service_url": "http://user:pw@192.0.2.9/"}]})  # privacy-ok
 
 
 def test_setup_refuses_a_config_with_a_repeated_key(tmp_path, monkeypatch):

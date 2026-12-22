@@ -32,6 +32,7 @@ from clawops.probe.client import RemoteNodeAdapter
 from clawops.safe_which import which as safe_which
 from clawops.scrubber import redact_text, scrub_logs
 from clawops.store import StateStore
+from clawops.osinfo.textsafe import clean_text
 from clawops.triage.worker import Tier1TriageWorker, TriageBrief
 
 logger = logging.getLogger("clawops.collector")
@@ -71,9 +72,19 @@ MAX_METRIC_BYTES = 64 * 1024
 
 
 def _clean_text(value: object, limit: int = 300) -> str:
-    """Text from a device, made safe to store and print: no lone surrogates, no control characters, bounded."""
-    text = str(value).encode("utf-8", "replace").decode("utf-8")
-    return "".join(c if c.isprintable() else " " for c in text)[:limit]
+    """Text from a device, made safe to store and print (see clawops.osinfo.textsafe)."""
+    return clean_text(value, limit)
+
+
+def _adapter_key(adapter: object) -> str:
+    """Identity of one device for the in-flight guard: the adapter type plus everything in its configuration. Two targets
+    that merely share a name (a Proxmox host and its BMC) are different devices and must both be polled."""
+    target = getattr(adapter, "target", None)
+    try:
+        detail = target.model_dump_json()           # type: ignore[union-attr]
+    except Exception:
+        detail = repr(getattr(target, "name", ""))
+    return f"{type(adapter).__name__}:{hashlib.sha256(detail.encode('utf-8', 'replace')).hexdigest()[:16]}"
 
 
 class _Run(threading.Thread):
@@ -262,7 +273,7 @@ class CollectorEngine:
         started = time.monotonic()
         runs: dict[int, _Run | None] = {}
         for a in adapters:
-            key = str(getattr(getattr(a, "target", None), "name", type(a).__name__))
+            key = _adapter_key(a)
             earlier = self._inflight.get(key)
             if earlier is not None and earlier.is_alive():
                 runs[id(a)] = None
@@ -379,7 +390,11 @@ class CollectorEngine:
             now = time.monotonic()
             # The state includes how serious it is and whether it escalates, so a worse brief is never swallowed by an
             # earlier milder one; a prompt-injection alert is never held back at all.
-            state = f"{dedup_key}|{brief.severity}|{brief.escalate_to_tier2}"
+            # Digits are dropped from the summary so `peak 90.1C`, `90.2C`... is one alert, not a new one every poll.
+            steady = hashlib.sha256(
+                f"{health.target_id}:{health.status.value}:{re.sub(r'[0-9]+', '#', safe_summary)}".encode("utf-8")
+            ).hexdigest()[:12]
+            state = f"{steady}|{brief.severity}|{brief.escalate_to_tier2}"
             last = self._last_alert.get(health.target_id)
             if brief.injection_detected or last is None or last[0] != state or now - last[1] > ALERT_COOLDOWN_S:
                 if brief.escalate_to_tier2 or brief.injection_detected:       # only a post that was attempted starts a cooldown

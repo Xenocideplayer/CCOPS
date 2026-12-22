@@ -29,3 +29,5 @@
 /tests/test_audit_tools.py       @Xenocideplayer
 /tests/audit_repro_template.py.example @Xenocideplayer
 /pytest.ini                      @Xenocideplayer
+/tests/audit_hashes.json         @Xenocideplayer
+/.github/                        @Xenocideplayer
