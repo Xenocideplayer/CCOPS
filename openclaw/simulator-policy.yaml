@@ -16,6 +16,9 @@ filesystem_policy:
     - /etc/resolv.conf
     - /etc/nsswitch.conf
     - /etc/services
+    - /etc/profile
+    - /etc/profile.d
+    - /etc/bash.bashrc
     - /sys/fs/cgroup
   read_write:
     - /sandbox
