@@ -34,7 +34,7 @@ from clawops.store import StateStore
 from clawops import fleetview
 from clawops.approvals import ApprovalError, ApprovalQueue
 from clawops.fleetview import CHART_METRICS, HEALTH_ORDER, safe_text as clean
-from clawops.tui import HELP, Fleet, _number, answer
+from clawops.tui import HELP, Fleet, _metrics, _number, _stale, answer
 
 if TYPE_CHECKING:  # demo code is never imported by the live GUI at module level
     from clawops.demo.gui_feed import DemoFeed
@@ -180,22 +180,30 @@ class GuiState:
 # payload builders
 # ---------------------------------------------------------------------------
 
+def _current_ups_metrics(config: ClawOpsConfig, rows: list[dict], now: float) -> dict[str, Any]:
+    """The UPS's numbers, or nothing when they are old, flagged, or could belong to either of two UPSes."""
+    ups = [r for r in rows if r["source"] == "ups"]
+    if len(ups) != 1 or _stale(ups[0], now, config) or ups[0]["payload"].get("injection_detected"):
+        return {}
+    return _metrics(ups[0])
+
+
 def build_overview(state: GuiState) -> dict[str, Any]:
     config, store = state.config, state.store
     view = fleetview.read(config, store)
     latest_rows = store.latest_snapshots()
     unifi_row = next((r for r in latest_rows if r["source"] == "unifi"), None)
     unifi_metrics = (unifi_row["payload"].get("metrics") or {}) if unifi_row and isinstance(unifi_row.get("payload"), dict) else {}
-    ups_row = next((r for r in latest_rows if r["source"] == "ups"), None)
-    ups_metrics = (ups_row["payload"].get("metrics") or {}) if ups_row and isinstance(ups_row.get("payload"), dict) else {}
-    ups_watts = ups_metrics.get("power_watts") if _number(ups_metrics.get("power_watts"), 100000) else None
-    ups_load = ups_metrics.get("ups_load_pct") if _number(ups_metrics.get("ups_load_pct"), 200) else None
+    ups = _current_ups_metrics(config, latest_rows, view.now)
+    ups_watts = ups.get("power_watts") if _number(ups.get("power_watts"), 100000) else None
     dual_wan = bool(unifi_metrics.get("dual_wan", True)) if (config.unifi is not None or unifi_row is not None) else False
     site = {
         "wan": view.wan, "power": view.power, "battery": view.battery, "holds": view.holds,
         "battery_pct": view.battery_pct, "runtime_min": view.runtime_min,
         "ups_power_watts": ups_watts,
-        "ups_load_pct": ups_load,
+        "ups_power_estimated": ups_watts is not None and ups.get("power_watts_estimated") is True,
+        "ups_power_va": ups.get("apparent_power_va") if _number(ups.get("apparent_power_va"), 100000) else None,
+        "ups_load_pct": ups.get("ups_load_pct") if _number(ups.get("ups_load_pct"), 200) else None,
         "unifi_configured": config.unifi is not None,
         "dual_wan": dual_wan,
     }
@@ -420,6 +428,8 @@ def create_app(
     @app.post("/api/ask")
     def ask(body: AskRequest) -> dict[str, Any]:
         if body.use_llm and state.demo is None:
+            if not state.llm:
+                raise HTTPException(403, "The Console model mode is off. Start the GUI with --llm to allow it.")
             with gate_lock:
                 now = time.monotonic()
                 gate_times[:] = [t for t in gate_times if now - t < 10.0]
@@ -435,13 +445,13 @@ def create_app(
             ]
             raw_by_id = {r["target_id"]: r for r in store.latest_snapshots()}
             for v in view.nodes[:24]:
+                if v.injection:       # nothing the device worded, not even its facts: only our labels and its numbers
+                    snap_lines.append(f"Node {v.n}: health={v.health}, readings=[{', '.join(v.readings[:6])}], "
+                                      "text withheld (injection flagged)")
+                    continue
                 facts_str = "; ".join(f"{f['label']}={f['value']}" for f in v.facts[:8])
                 raw_row = raw_by_id.get(v.id)
-                raw_sum = (
-                    "withheld (injection flagged)"
-                    if v.injection
-                    else (clean(config, raw_row.get("summary", ""), 140) if raw_row else v.summary)
-                )
+                raw_sum = clean(config, raw_row.get("summary", ""), 140) if raw_row else v.summary
                 snap_lines.append(
                     f"Node {v.n} ({v.id}, {v.source}): health={v.health}, summary={raw_sum!r}, maint={v.maintenance}, "
                     f"readings=[{', '.join(v.readings[:6])}], faults=[{', '.join(v.faults[:4])}]"

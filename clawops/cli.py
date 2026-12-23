@@ -405,7 +405,7 @@ def _free_port(host: str, start: int) -> int:
 @click.option("--port", type=int, default=8765, show_default=True, help="First port to try.")
 @click.option("--demo", is_flag=True, help="Offline synthetic fleet. Reads no host config or credentials.")
 @click.option("--no-poll", is_flag=True, help="Only read the store. Let `clawops collect` do the polling.")
-@click.option("--llm", is_flag=True, help="Allow Tier-1 Ollama triage and the CPU gate judge.")
+@click.option("--llm", is_flag=True, help="Allow Tier-1 Ollama triage during polls and the Console's local model mode.")
 @click.option("--no-open", is_flag=True, help="Do not open a browser tab.")
 @click.option("--no-approvals", is_flag=True, help="Do not let this page approve blocked commands (Discord and the CLI still can).")
 @click.pass_context

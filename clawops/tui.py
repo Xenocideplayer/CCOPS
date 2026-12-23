@@ -421,7 +421,10 @@ def answer(config: ClawOpsConfig, store: PreviewSource, fleet: Fleet, request: s
             ]
             if not guest_facts:
                 continue
-            parts = []
+            if row["payload"].get("injection_detected"):      # the guest names may be the flagged text
+                lines.append(f"Node {n} · withheld, inspect locally")
+                continue
+            parts = ["STALE"] if _stale(row, fleet.now, config) else []
             for gf in guest_facts:
                 lbl = "VMs" if gf["key"] == "vms" else "LXCs"
                 val, _ = redact_text(str(gf["value"])[:100], config.redaction)

@@ -151,7 +151,8 @@ def read(config: ClawOpsConfig, store: StateStore, *, spark_window_s: int = 900)
             updates=updates if row["source"] in REVIEWABLE_SOURCES and health in ("healthy", "degraded", "critical") else None,
             injection=bool(row["payload"].get("injection_detected")),
             spark=sparks.get(row["target_id"], [])[-40:],
-            facts=clean_facts(config, row["payload"].get("facts")),
+            # Facts are free text the device chose, so they are withheld with the rest of a flagged node's text.
+            facts=[] if row["payload"].get("injection_detected") else clean_facts(config, row["payload"].get("facts")),
         ))
     ups = next((r for r in rows if r["source"] == "ups"), None)
     um = _metrics(ups) if ups else {}
