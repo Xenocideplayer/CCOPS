@@ -278,8 +278,9 @@ def test_gui_static_drawer_close_hardening_gauge_layout_and_host_grouping() -> N
     assert "{ id: 'vitals', el: vitalsPanel, label: 'Fleet vitals', x: 4, y: 6, w: 8, h: 5" in js
     assert "niceMax(fan * 1.15)" in js
 
-    # Host grouping in Nodes tab (combines e.g. pve + pve-node)
+    # Host grouping in Nodes tab (combines e.g. pve + pve-node) and top-level sw() switch helper
     assert "groupNodes" in js
+    assert "\nconst sw = (input, text) =>" in js
 
 
 def test_ups_adapter_parses_realpower_load_voltages_and_surfaces_in_overview(tmp_path) -> None:

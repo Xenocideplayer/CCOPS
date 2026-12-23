@@ -51,6 +51,7 @@ function add(el, kids) {
 }
 const h = (tag, attrs, ...kids) => { const el = document.createElement(tag); apply(el, attrs); return add(el, kids); };
 const s = (tag, attrs, ...kids) => { const el = document.createElementNS(NS, tag); apply(el, attrs); return add(el, kids); };
+const sw = (input, text) => h('label', { class: 'switch' }, input, h('span', { class: 'track' }), h('span', { text }));
 
 const ICONS = {
   overview: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
@@ -420,7 +421,7 @@ function donut(counts) {
 }
 
 /* ---------- shell ---------- */
-function setTheme(t) { setPref('theme', t, false); }
+function setTheme(t) { setPref('theme', t, true); }
 function buildNav() {
   const nav = $('#nav'); nav.replaceChildren();
   for (const [id, p] of Object.entries(PAGES)) {
@@ -1128,7 +1129,6 @@ MOUNT.gate = (root) => {
     allow: h('input', { id: 'g-allow', type: 'text', maxlength: 200, placeholder: 'nginx, postgresql', value: 'nginx' }),
     wan2: h('input', { type: 'checkbox' }), ups: h('input', { type: 'checkbox' }), llm: h('input', { type: 'checkbox' }),
   };
-  const sw = (input, text, dis) => h('label', { class: 'switch' }, input, h('span', { class: 'track' }), h('span', { text }));
   const go_ = h('button', { class: 'btn primary', type: 'submit' }, icon('gate', 17), 'Classify command');
   const result = h('div', { class: 'verdict pending' });
   const log = h('div', { class: 'list' });
