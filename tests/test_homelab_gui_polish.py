@@ -327,7 +327,8 @@ def test_workstation_adapter_extracts_max_fan_rpm_from_sensors_json(monkeypatch)
     sensors_payload = json.dumps(
         {
             "amdgpu-pci-0300": {
-                "edge": {"temp1_input": 48.0},
+                "edge": {"temp1_input": 63.0},
+                "junction": {"temp2_input": 108.0},
                 "fan1": {"fan1_input": 643.0},
             }
         }
@@ -340,7 +341,7 @@ def test_workstation_adapter_extracts_max_fan_rpm_from_sensors_json(monkeypatch)
 
     monkeypatch.setattr(ws, "_run_readonly", fake_run)
     res = ws.WorkstationAdapter(WorkstationTargetConfig(enabled=True, name="ws")).poll()
-    assert res.metrics["max_temp_c"] == 48.0
+    assert res.metrics["max_temp_c"] == 63.0
     assert res.metrics["max_fan_rpm"] == 643
 
 
@@ -362,9 +363,14 @@ def test_console_ask_with_use_llm_uses_fenced_fleet_context_and_never_in_demo(tm
 
     def fake_ollama_post(url: str, *, json: dict, timeout: float, **kw):
         seen_prompts.append(dict(json))
+        long_reply = (
+            "Node 1 (pve) uses the most memory at 53.4%. "
+            + ("It is degraded only because the read-only Proxmox API token lacks apt/update permission (HTTP 403). " * 3)
+            + "No actions were executed."
+        )
         return httpx.Response(
             200,
-            json={"response": "Node 1 (pve) uses the most memory at 53.4%. No actions were executed."},
+            json={"response": long_reply},
             request=httpx.Request("POST", url),
         )
 
@@ -372,7 +378,7 @@ def test_console_ask_with_use_llm_uses_fenced_fleet_context_and_never_in_demo(tm
 
     cfg = ClawOpsConfig(workstation={"enabled": False}, storage={"data_dir": tmp_path})
     store = StateStore(tmp_path)
-    store.record_snapshot("pve", "proxmox", "healthy", "ok", {"metrics": {"cpu_pct": 1.2, "mem_pct": 53.4}})
+    store.record_snapshot("pve", "proxmox", "degraded", "sub-check failed: apt/update HTTP 403", {"metrics": {"cpu_pct": 1.2, "mem_pct": 53.4}})
     tok = "test-gui-token-1234567890abcdef"  # privacy-ok
     app = create_app(cfg, store, demo=None, poll=False, llm=True, token=tok)
     c = TestClient(app, base_url="http://127.0.0.1")
@@ -383,8 +389,10 @@ def test_console_ask_with_use_llm_uses_fenced_fleet_context_and_never_in_demo(tm
     body = r.json()
     assert body["llm_used"] is True
     assert body["executed"] is False
-    assert "53.4%" in "\n".join(body["lines"])
+    full_text = "\n".join(body["lines"])
+    assert "53.4%" in full_text and "No actions were executed." in full_text
     assert seen_prompts and "<UNTRUSTED_TELEMETRY_" in seen_prompts[0]["prompt"]
+    assert "apt/update HTTP 403" in seen_prompts[0]["prompt"]
 
     ov = c.get("/api/overview", headers=hdrs).json()
     assert ov["llm_calls"] == 1

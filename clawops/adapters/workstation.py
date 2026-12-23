@@ -50,13 +50,16 @@ def _parse_sensors_readings(raw_json: str) -> tuple[float | None, int | None]:
     for chip in data.values():
         if not isinstance(chip, dict):
             continue
-        for feature in chip.values():
+        for feat_name, feature in chip.items():
             if not isinstance(feature, dict):
                 continue
+            # AMD GPU junction/hotspot sensors are rated up to 110C under normal GPU inference;
+            # use standard edge/Tctl/Composite temperatures for generic workstation thermal alerts.
+            is_hotspot = any(tok in str(feat_name).lower() for tok in ("junction", "hotspot"))
             for key, value in feature.items():
                 if not isinstance(value, (int, float)):
                     continue
-                if key.endswith("_input") and "temp" in key and float(value) > -50.0:
+                if key.endswith("_input") and "temp" in key and float(value) > -50.0 and not is_hotspot:
                     temps.append(float(value))
                 elif key.endswith("_input") and "fan" in key and float(value) > 0:
                     fans.append(int(round(float(value))))
