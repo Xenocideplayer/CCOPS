@@ -2,7 +2,6 @@
 
 > **Hackathon:** DEV Community × OpenClaw Clawmas Challenge (`A Clawmas Miracle` + `North Pole Security: NVIDIA OpenShell`)  
 > **Hard Deadline:** Thursday, **Dec 24, 2026 at 09:59 EET** (`Dec 23, 2026 11:59 PM PT`) — **7 days remaining**  
-> **Verified Baseline:** Core MVP built & tested in Chino's pre-hackathon scratch MVP (not in this repo) (`15/15` pytest passing, live CPU Ollama verified at `100% CPU / 0% VRAM`, live NVIDIA OpenShell `v0.1.12` `ALLOW + DENY + WAN2` hot-reload verified `9/9` with `0` iDRAC reset hits).
 
 ---
 
