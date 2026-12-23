@@ -22,8 +22,9 @@ from typing import Any, Callable
 
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from clawops.cleanup import (
     ALLOWED_CLEANUP_ACTIONS,
@@ -89,24 +90,33 @@ def _is_version_downgrade(installed: str | None, requested: str) -> bool:
 
 
 class RestartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     service: str
     dry_run: bool = False
 
 
 class UpgradeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     target: str
     to_version: str = "latest"
+    dry_run: bool = False
 
 
 class InstallRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     package: str
     dry_run: bool = False
 
 
 class CleanupRequest(BaseModel):
-    actions: list[str] = ["journal_vacuum", "pkg_cache", "tmp_prune"]
+    model_config = ConfigDict(extra="forbid")
+    actions: list[str] = Field(
+        default_factory=lambda: ["journal_vacuum", "pkg_cache", "tmp_prune"],
+        min_length=1,
+        max_length=16,
+    )
     dry_run: bool = True
-    max_age_days: int = 7
+    max_age_days: int = Field(default=7, ge=1, le=90)
 
 
 @dataclass
@@ -204,10 +214,13 @@ class PackageInstallerRunner:
         Audit #7 R3: for apk, extract actual version from `apk info -v` instead of package name.
         """
         if self.pkg_manager == "dnf":
-            rc, out = self._run(["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", package])
+            rc, out = self._run(["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}\n", package])
             text = out.strip()
             if rc == 0 and text:
-                return "installed", text
+                versions = {line.strip() for line in text.splitlines() if line.strip()}
+                if len(versions) == 1:
+                    return "installed", next(iter(versions))
+                return "unknown", None
             if rc == 1 and "not installed" in text.lower():
                 return "absent", None
             return "unknown", None
@@ -256,7 +269,7 @@ class PackageInstallerRunner:
             return ["dnf", "install", "-y", target]
         if self.pkg_manager == "apt-get":
             if pinned:
-                return ["apt-get", "install", "-y", "--allow-downgrades", f"{package}={pinned}"]
+                return ["apt-get", "install", "-y", f"{package}={pinned}"]
             return ["apt-get", "install", "-y", package]
         if self.pkg_manager == "apk":
             target = f"{package}={pinned}" if pinned else package
@@ -299,6 +312,7 @@ class PackageInstallerRunner:
         *,
         to_version: str | None = None,
         dry_run: bool = False,
+        refuse_downgrade: bool = False,
         verify_fn: Callable[[str], bool] | None = None,
     ) -> dict[str, Any]:
         """Run serialized PREFLIGHT -> RECORD_STATE -> APPLY -> VERIFY -> COMMIT or AUTO-ROLLBACK."""
@@ -317,6 +331,20 @@ class PackageInstallerRunner:
 
             timeline.append("RECORD_STATE")
             prev_state, prev_ver = self.query_package_state(package)
+            if refuse_downgrade and prev_state == "installed" and _is_version_downgrade(prev_ver, target_version):
+                return {
+                    "package": package,
+                    "to_version": target_version,
+                    "pkg_manager": self.pkg_manager,
+                    "previous_state": prev_state,
+                    "previous_version": prev_ver,
+                    "installed_version": prev_ver,
+                    "committed": False,
+                    "rolled_back": False,
+                    "downgrade_refused": True,
+                    "reason": f"refusing downgrade of '{package}' from {prev_ver} to {target_version}",
+                    "timeline": timeline,
+                }
 
             if dry_run:
                 return {
@@ -498,6 +526,11 @@ def create_node_agent_app(
         openapi_url=None,
     )
 
+    @app.exception_handler(RequestValidationError)
+    async def _bad_input(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+        # Never reflect offending input values/secrets in 422 responses.
+        return JSONResponse(status_code=422, content={"detail": "bad request"})
+
     def _is_authorized_header(authorization: str | None, *, require_maintenance: bool = False) -> bool:
         if not authorization:
             return False
@@ -528,7 +561,8 @@ def create_node_agent_app(
         try:
             # Audit #14 N8: verify Bearer token and cap body size BEFORE FastAPI parses bodies or
             # validates query params so unauthenticated callers never receive 422 schema reports.
-            is_maint_path = request.url.path.startswith("/v1/maintenance/")
+            norm_path = re.sub(r"/+", "/", request.url.path)
+            is_maint_path = norm_path.startswith("/v1/maintenance/") or request.method != "GET"
             if not _is_authorized_header(request.headers.get("authorization"), require_maintenance=is_maint_path):
                 return JSONResponse(status_code=401, content={"detail": "unauthorized"})
             content_length = request.headers.get("content-length")
@@ -561,7 +595,12 @@ def create_node_agent_app(
         if not _is_authorized_header(authorization, require_maintenance=require_maintenance):
             raise HTTPException(status_code=401, detail="unauthorized")
 
+    def _has_control_chars(raw: str) -> bool:
+        return any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+
     def _validate_unit(name: str, allowlist: set[str]) -> str:
+        if _has_control_chars(name):
+            raise HTTPException(status_code=400, detail="invalid service/target name")
         clean = name.strip().removesuffix(".service")
         if not _UNIT_NAME_RE.match(clean) or clean.startswith("-") or ".." in clean:
             raise HTTPException(status_code=400, detail="invalid service/target name")
@@ -573,6 +612,8 @@ def create_node_agent_app(
         return clean
 
     def _validate_package(name: str) -> str:
+        if _has_control_chars(name):
+            raise HTTPException(status_code=400, detail="invalid package name")
         clean = name.strip()
         if not _PKG_NAME_RE.match(clean):
             raise HTTPException(status_code=400, detail="invalid package name")
@@ -584,6 +625,8 @@ def create_node_agent_app(
         return clean
 
     def _validate_version(version: str) -> str:
+        if _has_control_chars(version):
+            raise HTTPException(status_code=400, detail="invalid version format")
         clean = version.strip()
         if not _VERSION_RE.match(clean) or ".." in clean:
             raise HTTPException(status_code=400, detail="invalid version format")
@@ -687,13 +730,25 @@ def create_node_agent_app(
         _check_auth(authorization, require_maintenance=True)
         clean_target = _validate_unit(req.target, cfg.allowlisted_upgrades)
         clean_ver = _validate_version(req.to_version)
+        dry_run = req.dry_run or cfg.dry_run_default
         logger.info(
-            "node=%s action=upgrade target=%s to_version=%s status=started",
+            "node=%s action=upgrade target=%s to_version=%s dry_run=%s status=started",
             cfg.node_name,
             clean_target,
             clean_ver,
+            dry_run,
         )
         if upgrade_fn is not None:
+            if dry_run:
+                return {
+                    "node": cfg.node_name,
+                    "target": clean_target,
+                    "to_version": clean_ver,
+                    "committed": False,
+                    "rolled_back": False,
+                    "dry_run": True,
+                    "reason": f"dry-run: would upgrade {clean_target} to {clean_ver}",
+                }
             res = upgrade_fn(clean_target, clean_ver)
             logger.info(
                 "node=%s action=upgrade target=%s to_version=%s result=%s",
@@ -704,19 +759,15 @@ def create_node_agent_app(
             )
             return res
         if clean_target in cfg.allowlisted_packages:
-            # Refuse package downgrade on /v1/maintenance/upgrade (rollback flow handles downgrades)
-            cur_state, cur_ver = pkg_runner.query_package_state(clean_target)
-            if cur_state == "installed" and _is_version_downgrade(cur_ver, clean_ver):
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"refusing downgrade of '{clean_target}' from {cur_ver} to {clean_ver}",
-                )
-            # Audit #7 R5: honor explicit to_version (pass pinned version to package manager)
+            # Atomic serialized downgrade check + upgrade under pkg_runner._lock (Audit #7 R4/R5)
             result = pkg_runner.install_or_upgrade(
                 clean_target,
                 to_version=clean_ver,
-                dry_run=cfg.dry_run_default,
+                dry_run=dry_run,
+                refuse_downgrade=True,
             )
+            if result.get("downgrade_refused"):
+                raise HTTPException(status_code=409, detail=result["reason"])
             logger.info(
                 "node=%s action=upgrade target=%s to_version=%s committed=%s rolled_back=%s",
                 cfg.node_name,
@@ -726,7 +777,7 @@ def create_node_agent_app(
                 result.get("rolled_back"),
             )
             payload = {"node": cfg.node_name, **result}
-            if not cfg.dry_run_default and not result.get("committed"):
+            if not dry_run and not result.get("committed"):
                 return JSONResponse(status_code=500, content=payload)
             return payload
         return {
