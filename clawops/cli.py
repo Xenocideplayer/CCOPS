@@ -400,6 +400,20 @@ def _free_port(host: str, start: int) -> int:
     raise click.ClickException(f"No free port between {start} and {start + 19}.")
 
 
+def _browser_redirect_page(url: str) -> Path:
+    """An owner-only HTML file that sends the browser to `url`, so the access token is not in the browser's arguments."""
+    import html
+
+    folder = Path(tempfile.mkdtemp(prefix="clawops-gui-"))       # created 0700
+    page = folder / "open.html"
+    fd = os.open(page, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write('<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
+                 f'<meta http-equiv="refresh" content="0;url={html.escape(url)}"><title>ClawCenterOPS</title>'
+                 f'<a href="{html.escape(url)}">Open ClawCenterOPS</a>')
+    return page
+
+
 @main.command()
 @click.option("--host", default="127.0.0.1", show_default=True, help="Loopback address only.")
 @click.option("--port", type=int, default=8765, show_default=True, help="First port to try.")
@@ -432,7 +446,8 @@ def gui(ctx: click.Context, host: str, port: int, demo: bool, no_poll: bool, llm
     port = _free_port(host, port)
     shown = f"[{host}]" if ":" in host else host
     # The access token rides in the #fragment: it is never sent over the network, and the page itself does not contain
-    # it, so another program on this machine cannot just fetch it. Open this exact address.
+    # it, so another program on this machine cannot just fetch it. Open this exact address. The browser is started on a
+    # private file that leads there, because every local account can read a program's arguments.
     url = f"http://{shown}:{port}/#t={app.state.gui.token}"
     click.echo(f"ClawCenterOPS GUI{' (offline demo)' if demo else ''} at {url}  (Ctrl+C to stop)")
     if demo:
@@ -440,7 +455,9 @@ def gui(ctx: click.Context, host: str, port: int, demo: bool, no_poll: bool, llm
     elif not no_approvals:
         click.echo(f"Approval key (type it in the page to approve or deny a blocked command): {app.state.gui.approval_key}")
     if not no_open:
-        webbrowser.open(url)
+        page = _browser_redirect_page(url)
+        atexit.register(shutil.rmtree, page.parent, True)
+        webbrowser.open(page.as_uri())
     uvicorn.run(app, host=host, port=port, log_level="warning")
 
 
@@ -478,7 +495,7 @@ def gate(
     # Do not persist operator text, scope, allowed targets or model explanations.
     _build_store(config).record_action("operator", "gate", verdict.verdict, {"stage": verdict.stage})
     click.echo(verdict.model_dump_json(indent=2))
-    if verdict.verdict != "safe":
+    if verdict.verdict != "safe" or verdict.requires_human_approval:
         if request_approval:
             from clawops.approvals import ApprovalError, ApprovalQueue
             try:

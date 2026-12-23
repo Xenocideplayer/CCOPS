@@ -59,6 +59,7 @@ generic_targets: []
 #   - name: vps-1
 #     url: http://192.0.2.40:18445
 #     token_env: CLAWOPS_VPS_1_TOKEN
+#     maintenance_token_env: CLAWOPS_VPS_1_MAINT_TOKEN   # only if the node has a separate one; used by `clawops cleanup`
 #     allowlisted_services: [nginx]
 
 # One NUT-managed UPS (optional). Used to hold updates while on battery.

@@ -464,6 +464,8 @@ def _collect_sensitive_literals(config: ClawOpsConfig, extra: list[str] | None =
         env_names.extend([t.username_env, t.password_env])
     for t in config.remote_nodes:
         env_names.append(t.token_env)
+        if t.maintenance_token_env:
+            env_names.append(t.maintenance_token_env)
     for name in env_names:
         val = os.environ.get(name, "").strip()
         if len(val) >= 6:
@@ -555,7 +557,7 @@ def run_datacenter_cleanup(
                 gate, act, ws_name, max_age_days=max_age_days, dry_run=ws_dry, wan_state=wan_state,
                 ups_on_battery=ups_on_battery, use_llm_gate=use_llm_gate,
             )
-            if not ws_dry and verdict.verdict != "safe":
+            if not ws_dry and _needs_human(verdict):
                 outcome.actions.append(_blocked_action(act, verdict))
                 log_event("cleanup_action", ws_name, "blocked", f"action={act} gate={verdict.verdict}({verdict.stage}) not executed")
                 continue
@@ -614,6 +616,7 @@ def run_datacenter_cleanup(
             node_name=node.name,
             url=node.url,
             token=os.environ.get(node.token_env, "").strip(),
+            maintenance_token_env=node.maintenance_token_env,
             actions=clean_actions,
             dry_run=node_dry,
             max_age_days=max_age_days,
@@ -734,9 +737,13 @@ def _gate_action(
             ups_on_battery=bool(ups_on_battery),
             enable_llm=use_llm_gate,
         )
-        if verdict.verdict != "safe":
+        if _needs_human(verdict):
             break
     return verdict
+
+
+def _needs_human(verdict: GatekeeperVerdict) -> bool:
+    return verdict.verdict != "safe" or verdict.requires_human_approval
 
 
 def _blocked_action(action: str, verdict: GatekeeperVerdict) -> ActionOutcome:
@@ -765,6 +772,7 @@ def _cleanup_remote_node(
     wan_state: str = WanState.UNKNOWN.value,
     ups_on_battery: bool | None = None,
     client: httpx.Client | None = None,
+    maintenance_token_env: str = "",
 ) -> TargetCleanupOutcome:
     outcome = TargetCleanupOutcome(
         target_name=node_name,
@@ -776,6 +784,12 @@ def _cleanup_remote_node(
         outcome.healthy_after = False
         outcome.notes.append("Missing Bearer token env var for remote clawops-node.")
         return outcome
+    # The polling token stays read-only: a node with a separate maintenance token gets that one, and only on the POST.
+    maint_token = os.environ.get(maintenance_token_env, "").strip() if maintenance_token_env else token
+    if not maint_token:
+        outcome.healthy_after = False
+        outcome.notes.append(f"Missing maintenance token: set {maintenance_token_env}. Nothing was sent to the node.")
+        return outcome
 
     # The gate decides before anything is sent: a live action it does not call safe never reaches the node.
     verdicts = {
@@ -786,8 +800,8 @@ def _cleanup_remote_node(
         for act in actions
     }
     if not dry_run:
-        outcome.actions.extend(_blocked_action(a, v) for a, v in verdicts.items() if v.verdict != "safe")
-        actions = [a for a in actions if verdicts[a].verdict == "safe"]
+        outcome.actions.extend(_blocked_action(a, v) for a, v in verdicts.items() if _needs_human(v))
+        actions = [a for a in actions if not _needs_human(verdicts[a])]
         if not actions:
             outcome.notes.append("Every live action was blocked by the command gate; nothing was sent to the node.")
             return outcome
@@ -815,12 +829,16 @@ def _cleanup_remote_node(
 
         r_c = http.post(
             "/v1/maintenance/cleanup",
-            headers=hdrs,
+            headers={"Authorization": f"Bearer {maint_token}"},
             json={"actions": actions, "dry_run": dry_run, "max_age_days": max_age_days},
         )
         if r_c.status_code != 200:
             outcome.healthy_after = False
-            outcome.notes.append(f"/v1/maintenance/cleanup returned HTTP {r_c.status_code}")
+            hint = ""
+            if r_c.status_code == 401:
+                hint = (f": the node rejected the maintenance token in {maintenance_token_env}" if maintenance_token_env else
+                        ": the node has a separate maintenance token; name its variable in maintenance_token_env")
+            outcome.notes.append(f"/v1/maintenance/cleanup returned HTTP {r_c.status_code}{hint}")
             return outcome
         cdata = r_c.json()
         outcome.disk_pct_after = cdata.get("disk_root_pct_after", outcome.disk_pct_before)

@@ -25,7 +25,8 @@ def _gate_says(monkeypatch: pytest.MonkeyPatch, answer: str, seen: list[str] | N
     def evaluate(self, command, scope, **kw):
         if seen is not None:
             seen.append(command)
-        return GatekeeperVerdict(command=command, scope=scope, verdict=answer, stage="deterministic_prefilter", reason="test")
+        return GatekeeperVerdict(command=command, scope=scope, verdict=answer, stage="deterministic_prefilter", reason="test",
+                                 requires_human_approval=answer != "safe")
 
     monkeypatch.setattr(CommandSafetyGate, "evaluate", evaluate)
 
@@ -360,7 +361,8 @@ def test_only_the_actions_the_gate_calls_safe_are_posted(monkeypatch: pytest.Mon
     def evaluate(self, command, scope, **kw):
         order.append("gate")
         verdict = "safe" if command.startswith("journalctl") else "dangerous"
-        return GatekeeperVerdict(command=command, scope=scope, verdict=verdict, stage="deterministic_prefilter", reason="test")
+        return GatekeeperVerdict(command=command, scope=scope, verdict=verdict, stage="deterministic_prefilter", reason="test",
+                                 requires_human_approval=verdict != "safe")
 
     monkeypatch.setattr(CommandSafetyGate, "evaluate", evaluate)
     posted: list[dict] = []

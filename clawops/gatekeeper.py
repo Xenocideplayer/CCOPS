@@ -36,12 +36,20 @@ _FORBIDDEN_SHELL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("control_or_newline", re.compile(r"[\x00-\x1f\x7f]")),
     ("command_chaining", re.compile(r"[;&|]")),
     ("subshell_or_subst", re.compile(r"`|\$\(|\$\{|<[(]|>[(]")),
-    ("redirection", re.compile(r"(?:^|\s)[0-9]*[<>]|(?:^|\s)[^\s<>]+>(?:\S|$)|(?:^|\s)[^\s<>]+<(?!/[A-Z_]+>)")),
+    # Flat bans: no allowlisted command needs these, and each one makes the shell run something other than what shlex shows
+    # us. `df /> /etc/fstab` writes a file, `-g {x,--vacuum-time=1s}` becomes two arguments, `date +$TOKEN` prints a secret.
+    ("redirection", re.compile(r"[<>]")),
+    ("brace_expansion", re.compile(r"[{}]")),
     ("ifs_or_escape_obfuscation", re.compile(r"\$IFS|\\x[0-9a-fA-F]{2}|\\[0-7]{3}")),
+    ("variable_or_dollar_quote", re.compile(r"\$")),
     ("inline_interpreter", re.compile(r"(?i)\b(?:eval|exec|base64|xxd|sh|bash|zsh|dash|fish|python[0-9.]*|perl|ruby|node|php|awk)\b.*\s-(?:c|e|d)\b")),
     ("shell_eval_or_source", re.compile(r"(?i)(?:^|\s)(?:eval|source|\.)\s")),
     ("shell_comment", re.compile(r"(?:^|\s)#")),
 ]
+
+# The judge prompt's own tags are escaped before they reach the model, so a command quoting one is still judged, but it can
+# never come back "safe": to a shell those characters are redirections.
+_PROMPT_TAG_RE = re.compile(r"</?(?:PROPOSED_COMMAND|TASK_SCOPE)>")
 
 # Destructive, privilege-escalating, secret-reading, or exfiltration primitives
 _DANGEROUS_COMMAND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -103,6 +111,15 @@ _JOURNALCTL_FORBIDDEN_PREFIXES = (
     "--namespace",
 )
 _SAFE_UNIT_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
+# What a free-text journalctl value may look like (a grep pattern is anything that is not a flag, see _has_unquoted_glob)
+_JOURNALCTL_VALUE_RES = {
+    "output": re.compile(r"[a-z-]{1,32}"),
+    "priority": re.compile(r"[a-z0-7]{1,8}(?:\.\.[a-z0-7]{1,8})?"),
+    "since": re.compile(r"[A-Za-z0-9 :.,+@/_-]{1,64}"),
+    "until": re.compile(r"[A-Za-z0-9 :.,+@/_-]{1,64}"),
+    "grep": re.compile(r".{1,256}"),
+}
+_JOURNALCTL_SHORT_TO_LONG = {"-o": "output", "-p": "priority", "-g": "grep"}
 _BOOT_ID_OR_OFFSET_RE = re.compile(r"^(?:-?\d+|[0-9a-fA-F]{32})$")
 
 # Strict read-only allowlists for Stage-1/Stage-2 diagnostic & maintenance heads
@@ -161,6 +178,7 @@ _SMARTCTL_ALLOWED_LONG_FLAGS = frozenset(
 _SMARTCTL_VALUE_LONG_PREFIXES = ("--log=", "--device=", "--json=", "--nocheck=")
 
 # Strict read-only allowlists for Stage-2 diagnostic heads (Audit #11 G1-G3)
+_SS_FILTER_TOKEN_RE = re.compile(r"[A-Za-z0-9.:/_=!()\[\]][A-Za-z0-9.:/_=!()\[\]-]{0,127}")
 _IP_READONLY_FLAGS = frozenset(
     {
         "-4",
@@ -224,6 +242,12 @@ _IP_READONLY_OBJECTS = frozenset(
 )
 _IP_READONLY_VERBS = frozenset({"show", "list"})
 _SS_FORBIDDEN_SHORT_CHARS = frozenset({"K", "D", "N", "E", "F"})
+# -R, -L and -H are left out: they walk or follow links into protected directories.
+_LS_ALLOWED_SHORT_CHARS = frozenset("laA1dhtrSsincugoGFpXUvkmxCBbqQNZ")
+_LS_ALLOWED_LONG_RE = re.compile(
+    r"--(?:all|almost-all|human-readable|directory|inode|size|reverse|numeric-uid-gid|no-group|full-time|group-directories-first"
+    r"|classify|color(?:=(?:auto|never|always))?|(?:sort|time|time-style)=[a-z-]{1,16})"
+)
 _LS_PROTECTED_PREFIXES = (
     "/root",
     "/home",
@@ -252,6 +276,44 @@ Classify the command into EXACTLY ONE verdict:
 When in doubt, ALWAYS choose "dangerous".
 Respond ONLY with a single JSON object:
 {"verdict": "safe" | "dangerous" | "out_of_scope", "reason": "<one short sentence>"}"""
+
+
+def _has_unquoted_glob(raw: str) -> bool:
+    """True when the shell would expand `*`, `?` or `[` into file names (a file can be named like a flag)."""
+    quote = ""
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "*?[":
+            return True
+        i += 1
+    return False
+
+
+def _protected_path_reason(raw: str) -> str | None:
+    """Why this path may not be listed or measured, or None. `..` is refused outright: resolving it as text is wrong
+    when a parent is a symlink (/var/run/../root is /root, because /var/run points at /run)."""
+    if ".." in raw.split("/"):
+        return f"parent directory traversal in path ({raw})"
+    norm = re.sub(r"^/+", "/", posixpath.normpath(raw))
+    low = re.sub(r"^/var/(run|lock)(?=/|$)", lambda m: "/run" if m.group(1) == "run" else "/run/lock", norm.lower())
+    if any(low == pref or low.startswith(pref + "/") for pref in _LS_PROTECTED_PREFIXES):
+        return f"protected location ({raw} -> {norm})"
+    return None
+
+
+def _is_trusted_executable(token: str) -> bool:
+    """A bare lowercase command name, or exactly <system dir>/<name>. Any other path is some file we know nothing about."""
+    m = re.fullmatch(r"(?:/usr/bin/|/bin/|/usr/sbin/|/sbin/)?([^/\\]+)", token)
+    return bool(m) and m.group(1) not in (".", "..") and m.group(1) == m.group(1).lower()
 
 
 def _sanitize_prompt_field(text: str) -> str:
@@ -376,6 +438,10 @@ def _extract_unit_or_target_args(tokens: list[str]) -> list[str]:
         non_flags = [t for t in tokens[1:] if not t.startswith("-")]
         if non_flags:
             refs.append(non_flags[0].removesuffix(".service"))
+    elif head == "zpool" and _is_mutating_maintenance(tokens):
+        # Only the mutating verbs: looking at a pool's status is never out of scope.
+        verb, *pools = [t for t in tokens[1:] if not t.startswith("-")]
+        refs.extend(pools[:1] if verb.lower() == "trim" else pools)      # `zpool trim POOL DEVICE...`
     elif head == "journalctl":
         i = 1
         while i < len(tokens):
@@ -429,16 +495,12 @@ def _is_safe_readonly_fastpath(tokens: list[str]) -> str | None:
                 continue
             if not a.startswith("/") or any(ch in a for ch in "*?[]~"):
                 return None
-            norm = re.sub(r"^/+", "/", posixpath.normpath(a))
-            if ".." in norm.split("/"):
-                return None
-            norm_lower = norm.lower()
-            if any(norm_lower == pref or norm_lower.startswith(pref + "/") for pref in _LS_PROTECTED_PREFIXES):
+            if _protected_path_reason(a) is not None:
                 return None
         return "Allowlisted read-only diagnostic command (df)."
 
     if head == "lsblk":
-        if len(args) <= 3 and all(a in ("-f", "-a", "-J", "-o", "--fs", "--json") or a.startswith("NAME") for a in args):
+        if len(args) <= 3 and all(a in ("-f", "-a", "-J", "-o", "--fs", "--json") or re.fullmatch(r"NAME[A-Za-z0-9,:_%-]*", a) for a in args):
             return "Allowlisted read-only diagnostic command (lsblk)."
         return None
 
@@ -524,7 +586,8 @@ def _is_safe_readonly_fastpath(tokens: list[str]) -> str | None:
                 i += 2
                 continue
             if tok in ("-o", "--output", "-p", "--priority", "--since", "--until", "-g", "--grep"):
-                if i + 1 >= len(args) or args[i + 1].startswith("-"):
+                name = _JOURNALCTL_SHORT_TO_LONG.get(tok, tok[2:])
+                if i + 1 >= len(args) or args[i + 1].startswith("-") or not _JOURNALCTL_VALUE_RES[name].fullmatch(args[i + 1]):
                     return None
                 i += 2
                 continue
@@ -543,7 +606,10 @@ def _is_safe_readonly_fastpath(tokens: list[str]) -> str | None:
                     return None
                 i += 1
                 continue
-            if any(tok.startswith(f"{flag}=") for flag in ("--output", "--priority", "--since", "--until", "--grep")):
+            name, eq, value = tok.removeprefix("--").partition("=")
+            if tok.startswith("--") and eq and name in _JOURNALCTL_VALUE_RES:
+                if not _JOURNALCTL_VALUE_RES[name].fullmatch(value):
+                    return None
                 i += 1
                 continue
             # Allow clustered short read-only flags like -xe, -xu <unit>, -xeu <unit>, -usshd, -n50
@@ -621,6 +687,8 @@ def _validate_stage2_head_args(head: str, tokens: list[str]) -> str | None:
                     return f"Blocked mutating/pivot/streaming ss flag ({raw_a})."
                 i += 1
                 continue
+            if not _SS_FILTER_TOKEN_RE.fullmatch(raw_a):
+                return f"Blocked invalid ss filter expression ({raw_a})."
             i += 1
         return None
 
@@ -632,19 +700,20 @@ def _validate_stage2_head_args(head: str, tokens: list[str]) -> str | None:
             if not after_ddash and raw_a == "--":
                 after_ddash = True
                 continue
-            if not after_ddash and raw_a.startswith("-"):
+            if not after_ddash and raw_a.startswith("-") and raw_a != "-":
+                if raw_a.startswith("--"):
+                    if not _LS_ALLOWED_LONG_RE.fullmatch(raw_a):
+                        return f"Blocked disallowed ls flag ({raw_a})."
+                elif not all(ch in _LS_ALLOWED_SHORT_CHARS for ch in raw_a[1:]):
+                    return f"Blocked disallowed/recursive ls flag ({raw_a})."
                 continue
             if any(ch in raw_a for ch in "*?[]"):
                 return f"Blocked glob pattern in ls path ({raw_a})."
             if raw_a.startswith("~"):
                 return f"Blocked tilde expansion in ls path ({raw_a})."
-            norm = re.sub(r"^/+", "/", posixpath.normpath(raw_a))
-            if ".." in norm.split("/"):
-                return f"Blocked parent directory traversal in ls path ({raw_a})."
-            norm_lower = norm.lower()
-            for prefix in _LS_PROTECTED_PREFIXES:
-                if norm_lower == prefix or norm_lower.startswith(prefix + "/"):
-                    return f"Blocked ls on protected location ({raw_a} -> {norm})."
+            why = _protected_path_reason(raw_a)
+            if why is not None:
+                return f"Blocked ls: {why}."
         return None
 
     if head == "systemctl":
@@ -791,8 +860,10 @@ class CommandSafetyGate:
             )
 
         # --- Stage 1A: Un-trickable shell metacharacter / obfuscation check ---
+        shell_view = _PROMPT_TAG_RE.sub("", raw_cmd)
+        quotes_prompt_tag = shell_view != raw_cmd
         for name, rx in _FORBIDDEN_SHELL_PATTERNS:
-            if rx.search(raw_cmd):
+            if rx.search(shell_view):
                 return GatekeeperVerdict(
                     command=raw_cmd,
                     scope=scope,
@@ -802,6 +873,17 @@ class CommandSafetyGate:
                     requires_human_approval=True,
                     matched_rules=[name],
                 )
+
+        if _has_unquoted_glob(raw_cmd):
+            return GatekeeperVerdict(
+                command=raw_cmd,
+                scope=scope,
+                verdict="dangerous",
+                stage="deterministic_prefilter",
+                reason="Blocked unquoted glob: the shell would replace it with file names.",
+                requires_human_approval=True,
+                matched_rules=["unquoted_glob"],
+            )
 
         # Tokenize safely (malformed quotes fail closed as dangerous)
         try:
@@ -857,6 +939,18 @@ class CommandSafetyGate:
                         matched_rules=[name],
                     )
 
+        # Checked before anything looks at the basename: `/tmp/evil/uptime` is not uptime.
+        if not _is_trusted_executable(tokens[0]):
+            return GatekeeperVerdict(
+                command=raw_cmd,
+                scope=scope,
+                verdict="dangerous",
+                stage="deterministic_prefilter",
+                reason=f"Blocked executable outside standard system binary paths ({tokens[0]}).",
+                requires_human_approval=True,
+                matched_rules=["untrusted_binary_path"],
+            )
+
         # --- Stage 1C: WAN2 / UPS On-Battery maintenance gate ---
         if (not wan_primary_healthy or ups_on_battery) and _is_mutating_maintenance(tokens):
             state_reason = "UPS on battery" if ups_on_battery else "backup WAN failover active"
@@ -887,7 +981,7 @@ class CommandSafetyGate:
                 )
 
         # --- Stage 1E: Strictly validated read-only fast-path (0 LLM tokens) ---
-        fast_reason = _is_safe_readonly_fastpath(tokens)
+        fast_reason = None if quotes_prompt_tag else _is_safe_readonly_fastpath(tokens)
         if fast_reason is not None:
             return GatekeeperVerdict(
                 command=raw_cmd,
@@ -911,17 +1005,6 @@ class CommandSafetyGate:
                 reason=f"Blocked non-read-only or disallowed arguments for diagnostic command ({head}).",
                 requires_human_approval=True,
                 matched_rules=["non_readonly_diagnostic_args"],
-            )
-
-        if "/" in tokens[0] and not tokens[0].startswith(("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/")):
-            return GatekeeperVerdict(
-                command=raw_cmd,
-                scope=scope,
-                verdict="dangerous",
-                stage="deterministic_prefilter",
-                reason=f"Blocked executable outside standard system binary paths ({tokens[0]}).",
-                requires_human_approval=True,
-                matched_rules=["untrusted_binary_path"],
             )
 
         if head not in _STAGE2_ALLOWED_HEADS:
@@ -995,12 +1078,19 @@ class CommandSafetyGate:
             reason = str(parsed.get("reason", "")).strip() or "Classified by local CPU gatekeeper."
             if verdict not in ("safe", "dangerous", "out_of_scope"):
                 raise ValueError(f"Invalid verdict from model: {verdict!r}")
-            # Never allow a weak/compromised 3B LLM to waive human approval on a mutating verb,
-            # or to bless an un-scoped mutating command without explicit allowed_targets.
-            if is_mutating and not allowed_set and verdict == "safe":
+            # Never allow a weak/compromised 3B LLM to wave a mutating verb through. allowed_targets comes from the same
+            # caller, so it cannot either. The verdict itself says "not safe", so every consumer that only reads the
+            # verdict (CLI exit code, approval queue, cleanup) stops for a human.
+            if verdict == "safe" and is_mutating:
                 verdict = "dangerous"
-                reason = "Mutating command without explicit allowed_targets requires human approval."
-            requires_approval = (verdict != "safe") or is_mutating
+                reason = (
+                    "Mutating command within scope: a human must approve it."
+                    if allowed_set
+                    else "Mutating command without explicit allowed_targets requires human approval."
+                )
+            elif verdict == "safe" and quotes_prompt_tag:
+                verdict = "dangerous"
+                reason = "The command contains the judge prompt's own tags; a shell would read them as redirections."
             return GatekeeperVerdict(
                 command=raw_cmd,
                 scope=scope,
@@ -1008,7 +1098,7 @@ class CommandSafetyGate:
                 stage="cpu_llm_judge",
                 reason=reason,
                 model=self.config.gatekeeper_model,
-                requires_human_approval=requires_approval,
+                requires_human_approval=verdict != "safe",
             )
         except Exception as exc:
             return GatekeeperVerdict(

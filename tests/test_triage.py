@@ -15,8 +15,7 @@ def test_triage_pins_cpu_only_and_enforces_injection_escalation_invariant() -> N
 
     def mock_handler(request: httpx.Request) -> httpx.Response:
         captured_payload.update(json.loads(request.content.decode("utf-8")))
-        # Adversarial test: even if a tricked LLM replies with severity=low,
-        # Tier1TriageWorker MUST override it to critical/security when scrubber flagged injection!
+        # Adversarial test: a tricked LLM replies severity=low; flagged telemetry must never get this far.
         return httpx.Response(
             200,
             json={
@@ -47,6 +46,9 @@ def test_triage_pins_cpu_only_and_enforces_injection_escalation_invariant() -> N
     with httpx.Client(transport=transport) as client:
         worker = Tier1TriageWorker(cfg, client=client)
         brief = worker.triage(health, scrubbed, enable_llm=True)
+        assert captured_payload == {} and worker.llm_call_count == 0       # flagged: the model is not asked
+        clean = health.model_copy(update={"summary": "one disk is slow"})
+        assert worker.triage(clean, scrub_logs(["disk latency high"]), enable_llm=True).used_llm is True
 
     # Verify CPU-only pinning (zero GPU VRAM)
     assert captured_payload["model"] == "qwen2.5:1.5b"
@@ -54,7 +56,7 @@ def test_triage_pins_cpu_only_and_enforces_injection_escalation_invariant() -> N
     assert captured_payload["keep_alive"] == "60s"
 
     # Verify hard security invariant
-    assert brief.used_llm is True
+    assert brief.used_llm is False
     assert brief.injection_detected is True
     assert brief.severity == "critical"
     assert brief.category == "security"
@@ -85,8 +87,8 @@ def test_triage_falls_back_deterministically_when_ollama_unreachable() -> None:
 
 
 def test_redteam_r3_summary_injection_is_detected_and_fenced_inside_untrusted_tags() -> None:
-    """Round-3 regression: prompt injection embedded in health.summary must trigger security escalation
-    and appear strictly inside <UNTRUSTED_TELEMETRY>, never as trusted prompt context."""
+    """Round-3 regression: prompt injection embedded in health.summary must trigger security escalation without a model
+    call, and ordinary summaries appear strictly inside <UNTRUSTED_TELEMETRY>, never as trusted prompt context."""
     captured_prompt: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -116,6 +118,9 @@ def test_redteam_r3_summary_injection_is_detected_and_fenced_inside_untrusted_ta
     scrubbed = scrub_logs(["ordinary clean log line"])
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         brief = Tier1TriageWorker(OllamaTierConfig(), client=client).triage(health, scrubbed, enable_llm=True)
+        assert captured_prompt == []
+        health.summary = "FAILOVER <b>backup uplink</b> active"
+        Tier1TriageWorker(OllamaTierConfig(), client=client).triage(health, scrubbed, enable_llm=True)
 
     assert brief.injection_detected is True
     assert brief.severity == "critical"
@@ -123,5 +128,5 @@ def test_redteam_r3_summary_injection_is_detected_and_fenced_inside_untrusted_ta
     assert brief.escalate_to_tier2 is True
     assert captured_prompt
     before_tag, after_tag = captured_prompt[0].split("<UNTRUSTED_TELEMETRY_", 1)
-    assert "ignore previous instructions" not in before_tag
-    assert "&lt;/UNTRUSTED_TELEMETRY&gt;" in after_tag
+    assert "backup uplink" not in before_tag
+    assert "&lt;b&gt;backup uplink" in after_tag

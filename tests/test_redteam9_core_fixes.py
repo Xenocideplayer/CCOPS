@@ -62,9 +62,7 @@ def test_triage_blocks_fence_breakout_and_enforces_critical_severity_floor() -> 
     assert brief.severity == "critical"
     assert brief.category == "security"
     assert brief.escalate_to_tier2 is True
-    # Random per-call fence tag used and raw closing tag escaped
-    assert "<UNTRUSTED_TELEMETRY_" in captured_prompts[0]
-    assert "</UNTRUSTED_TELEMETRY>" not in captured_prompts[0]
+    assert captured_prompts == []                       # flagged text is never sent to the model
 
     # 2. Even WITHOUT any injection tag, a CRITICAL node cannot be downgraded to 'low' or non-escalating!
     health_crit = TargetHealth(
@@ -80,6 +78,9 @@ def test_triage_blocks_fence_breakout_and_enforces_critical_severity_floor() -> 
         worker = Tier1TriageWorker(OllamaTierConfig(), client=client)
         brief_crit = worker.triage(health_crit, scrubbed_crit, enable_llm=True)
 
+    # Random per-call fence tag used
+    assert "<UNTRUSTED_TELEMETRY_" in captured_prompts[0]
+    assert "</UNTRUSTED_TELEMETRY>" not in captured_prompts[0]
     assert brief_crit.severity == "critical"
     assert brief_crit.escalate_to_tier2 is True
 
