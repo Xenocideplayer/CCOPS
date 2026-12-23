@@ -328,7 +328,7 @@ td.sub{color:var(--muted)}
   border-bottom:2.5px solid var(--accent);border-radius:0 0 4px 0}
 .pgrid.editing .panel:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .panel.dragging{z-index:20;cursor:grabbing!important;transition:none;opacity:.94;box-shadow:0 26px 50px -14px rgba(0,0,0,.6)}
-.ghost{border-radius:var(--radius);border:2px dashed var(--accent);background:var(--accent-soft);pointer-events:none;z-index:0}
+.pgrid .ghost{border-radius:var(--radius);border:2px dashed var(--accent);background:var(--accent-soft);pointer-events:none;z-index:0}
 @media (max-width:900px){
   .pbar{display:none}
   .pgrid{display:flex;flex-direction:column;gap:14px}
