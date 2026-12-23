@@ -274,6 +274,7 @@ def test_approved_dry_run_dispatch_requires_approval_forces_dry_run_true_and_rep
         r_ro = TestClient(app_ro, base_url="http://127.0.0.1").post("/api/cleanup/preview", headers=hdrs, json={"approval_id": aid})
         assert r_ro.status_code == 200, r_ro.text
         assert r_ro.json()["node_calls"][0]["http_status"] == 401
+        assert r_ro.json()["dry_run"] is False and r_ro.json()["node_calls"][0]["dry_run"] is None
         assert "401" in r_ro.json()["report"]
     finally:
         srv.should_exit = True
@@ -480,6 +481,7 @@ def test_console_ask_streams_live_progress_sse_events_without_adding_routes(tmp_
                 "action_type": "restart_service",
                 "target": "pve-node",
                 "description": "Dry-run restart of pveproxy on pve-node.",
+                "service": "pveproxy",
                 "packages": [],
                 "rollback_plan": "Verify pveproxy status via systemctl.",
             }
@@ -642,7 +644,7 @@ def test_console_passes_generous_num_ctx_and_full_gatekeeper_report_into_revisio
 def test_console_stops_fail_closed_on_user_requested_slopsquat_and_matches_multiple_targets(tmp_path, monkeypatch) -> None:
     """Verify two live-discovered invariants:
     1) When the operator explicitly asks for a non-existent/slopsquatted package and Stage-0 blocks it,
-       the self-revision loop MUST stop immediately (fail-closed) rather than letting the LLM pivot to
+       the request MUST be refused before any draft (fail-closed) rather than letting the LLM pivot to
        an unrelated cleanup plan to sneak past Gatekeeper.
     2) When the operator names multiple targets ('pve-node and nobara-workstation'), the planner prompt
        explicitly anchors BOTH targets (without falsely matching 'pve' inside 'pve-node').
@@ -704,8 +706,8 @@ def test_console_stops_fail_closed_on_user_requested_slopsquat_and_matches_multi
     body = r.json()
     assert body["ready_to_queue"] is False
     assert body["verdict"] == "rejected"
-    assert body["verification"]["attempts"] == 1, "Must stop fail-closed on Attempt 1 for user-requested non-existent package!"
-    assert len(calls) == 1
+    assert calls == [], "The requested package is checked before anything is drafted"
+    assert body["drafted_plan"] is None and body["verification"]["package_checks"][0]["status"] in ("nonexistent", "typosquat_suspect")
 
     # Part 2: multi-target prompt matches BOTH pve-node and nobara-workstation (and does NOT spuriously match 'pve')
     multi_prompts: list[str] = []

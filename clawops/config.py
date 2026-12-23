@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import re
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import ConfigDict, ValidationError, BaseModel, Field, field_validator, model_validator
 
 _SAFE_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ROOT = Path(__file__).resolve().parent.parent      # the install folder: default policy files are found here, never in the working directory
+_TAILNETS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))  # privacy-ok
 _SAFE_TEMPLATE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 
 
@@ -162,7 +165,6 @@ class HeadscaleTargetConfig(_Strict):
 
 def _checked_url(value: str, *, allow_empty: bool = False) -> str:
     """http(s) with a host and no user:password@ (credentials belong in the *_env variables, never in the address)."""
-    from urllib.parse import urlsplit
     clean = (value or "").strip()
     if allow_empty and not clean:
         return clean
@@ -206,6 +208,9 @@ class RemoteNodeConfig(_Strict):
     token_env: str = "CLAWOPS_NODE_TOKEN"
     maintenance_token_env: str | None = None
     verify_tls: bool = False
+    # The maintenance token can authorise live changes, so it is only sent over verified TLS or to a loopback or tailnet
+    # address. This lets it go over plain http or unverified https as well.
+    allow_insecure_maintenance: bool = False
     allowlisted_services: list[str] = Field(default_factory=list)
 
     @field_validator("name")
@@ -234,6 +239,28 @@ class RemoteNodeConfig(_Strict):
     @classmethod
     def _plain_http_url(cls, value: str) -> str:
         return _checked_url(value)
+
+    @model_validator(mode="after")
+    def _separate_tokens(self) -> RemoteNodeConfig:
+        # Windows ignores case in variable names, so two spellings are one variable there.
+        if self.maintenance_token_env is not None and self.maintenance_token_env.upper() == self.token_env.upper():
+            raise ValueError("maintenance_token_env must be a different variable from token_env")
+        return self
+
+    def maintenance_channel_is_private(self) -> bool:
+        """True when a token sent to this node cannot be read on the way: verified TLS, or a loopback or tailnet (100.64.0.0/10,
+        Tailscale IPv6) address. A tailnet *name* does not count, because nothing here proves where it resolves."""
+        parts = urlsplit(self.url)
+        if parts.scheme == "https" and self.verify_tls:
+            return True
+        host = (parts.hostname or "").lower()
+        if host == "localhost":
+            return True
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return addr.is_loopback or any(addr in net for net in _TAILNETS if net.version == addr.version)
 
 
 class WorkstationTargetConfig(_Strict):
@@ -470,6 +497,9 @@ class ClawOpsConfig(_Strict):
             if name in seen:
                 raise ValueError("two targets have the same name; every target needs its own (for example r730-pve and r730-bmc)")
             seen.add(name)
+        read_vars = {n.token_env.upper() for n in self.remote_nodes}
+        if any(n.maintenance_token_env and n.maintenance_token_env.upper() in read_vars for n in self.remote_nodes):
+            raise ValueError("a remote node's maintenance_token_env is another node's token_env; use a separate variable")
         return self
 
     @field_validator("mode", mode="before")

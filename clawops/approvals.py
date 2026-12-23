@@ -11,7 +11,11 @@ Flow
    only if a matching approval is granted, unexpired and unused, and it uses it up (single use).
 
 A verified plan is queued with `request_plan()`. Its command is a hash of the complete plan, and the complete rendered
-plan is stored next to it (`detail`) and shown by every front end.
+plan is stored next to it (`detail`) and shown by every front end. The plan itself is stored too (`plan`, the exact text the
+hash was made from), so a dry-run check reads its steps as data and never guesses them from wording.
+
+A dry-run check does not use an approval up. It asks `approved_action()`, which enforces the same time window as `consume()`,
+and is logged as `dry_run_checked`. Only `consume()` writes `used`.
 
 An approval is bound to a hash of the exact command, scope and target. Approving one command can never
 authorise a different one, and the stored text is never trusted for execution.
@@ -32,7 +36,9 @@ from typing import Any, Iterable
 
 from clawops.config import ClawOpsConfig, RedactionConfig
 from clawops.osinfo.textsafe import is_invisible
-from clawops.plan_verifier import PLAN_COMMAND_PREFIX, ExecutionPlan, plan_approval_command, render_human_plan
+from clawops.plan_verifier import (
+    PLAN_COMMAND_PREFIX, ExecutionPlan, canonical_plan_json, plan_approval_command, render_human_plan,
+)
 from clawops.scrubber import redact_text
 from clawops.store import StateStore
 
@@ -58,7 +64,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     decided_ts REAL,
     decided_via TEXT,
     used_ts REAL,
-    detail TEXT NOT NULL DEFAULT ''
+    detail TEXT NOT NULL DEFAULT '',
+    plan TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_state ON approvals(state, expires);
 CREATE INDEX IF NOT EXISTS idx_approvals_fp ON approvals(fingerprint);
@@ -126,15 +133,22 @@ def _strings(value: Any, path: str = "") -> list[tuple[str, str]]:
     return []
 
 
+def _hash_matches(command: str, plan: str) -> bool:
+    return command == PLAN_COMMAND_PREFIX + hashlib.sha256(plan.encode("utf-8")).hexdigest()
+
+
 class ApprovalQueue:
     def __init__(self, store: StateStore, config: ClawOpsConfig | None = None) -> None:
         self.store = store
         self.config = config
         with store._connect() as conn:
             conn.executescript(SCHEMA)
-            if "detail" not in {r["name"] for r in conn.execute("PRAGMA table_info(approvals)")}:   # made by an older version
-                try:
-                    conn.execute("ALTER TABLE approvals ADD COLUMN detail TEXT NOT NULL DEFAULT ''")
+            have = {r["name"] for r in conn.execute("PRAGMA table_info(approvals)")}
+            for column in ("detail", "plan"):
+                if column in have:
+                    continue
+                try:                                                # the table was made by an older version
+                    conn.execute(f"ALTER TABLE approvals ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
                 except sqlite3.OperationalError as exc:
                     if "duplicate column" not in str(exc):          # another process added it a moment ago
                         raise
@@ -144,8 +158,8 @@ class ApprovalQueue:
                 pass            # an older database that already holds two waiting copies: the lookup below still finds one
 
     # -- helpers
-    def _log(self, row: dict[str, Any], outcome: str, via: str | None = None) -> None:
-        details: dict[str, Any] = {"ref": row["id"], "verdict": row["verdict"]}
+    def _log(self, row: dict[str, Any], outcome: str, via: str | None = None, **extra: int) -> None:
+        details: dict[str, Any] = {"ref": row["id"], "verdict": row["verdict"], **extra}
         if via:
             details["via"] = via
         try:
@@ -172,8 +186,9 @@ class ApprovalQueue:
 
     # -- queue
     def request(self, command: str, scope: str, target: str, verdict: str, stage: str, reason: str = "",
-                ttl: int = DEFAULT_TTL_S, *, detail: str = "") -> dict[str, Any]:
-        """Queue a blocked command. `detail` is the complete plan behind a plan hash (see `request_plan`)."""
+                ttl: int = DEFAULT_TTL_S, *, detail: str = "", plan: str = "") -> dict[str, Any]:
+        """Queue a blocked command. `detail` and `plan` are the complete plan behind a plan hash, as shown and as data
+        (see `request_plan`)."""
         if verdict not in NEEDS_APPROVAL:
             raise ApprovalError("Only blocked commands need approval; safe commands never reach the queue.")
         if not command.strip() or len(command) > 500 or len(scope) > 200 or len(target) > 80:
@@ -187,8 +202,10 @@ class ApprovalQueue:
         for part, limit, kind in ((command, 500, "command"), (scope, 200, "scope"), (target, 80, "target")):
             if len(_plain(self.config, part, 10**6, show_addresses=True)) > limit:
                 raise ApprovalError(f"The {kind} would be shown cut short to the person approving it. Shorten it and ask again.")
-        if command.startswith(PLAN_COMMAND_PREFIX) != bool(detail):
+        if command.startswith(PLAN_COMMAND_PREFIX) != bool(detail) or bool(plan) != bool(detail):
             raise ApprovalError("A plan can only be queued together with its complete text.")
+        if plan and not _hash_matches(command, plan):
+            raise ApprovalError("The stored plan is not the plan this request names.")
         if len(detail) > MAX_DETAIL:
             raise ApprovalError("The plan is too long to show in full to the person approving it. Split it and ask again.")
         if any("\t" in line or _hidden_from_approver(self.config, line) for line in detail.split("\n")):
@@ -208,14 +225,14 @@ class ApprovalQueue:
                 "command": _plain(self.config, command, 500, show_addresses=True),
                 "scope": _plain(self.config, scope, 200, show_addresses=True),
                 "fingerprint": fp, "decided_ts": None, "decided_via": None, "used_ts": None,
-                "detail": detail,
+                "detail": detail, "plan": plan,
             }
             if not existing:
                 try:
                     conn.execute(
                         "INSERT INTO approvals (id, ts, expires, state, target_id, verdict, stage, reason, command, scope, "
-                        "fingerprint, decided_ts, decided_via, used_ts, detail) VALUES (:id,:ts,:expires,:state,:target_id,"
-                        ":verdict,:stage,:reason,:command,:scope,:fingerprint,:decided_ts,:decided_via,:used_ts,:detail)", row)
+                        "fingerprint, decided_ts, decided_via, used_ts, detail, plan) VALUES (:id,:ts,:expires,:state,:target_id,"
+                        ":verdict,:stage,:reason,:command,:scope,:fingerprint,:decided_ts,:decided_via,:used_ts,:detail,:plan)", row)
                 except sqlite3.IntegrityError:      # someone else queued the same command a moment ago: share that request
                     existing = conn.execute(
                         "SELECT * FROM approvals WHERE fingerprint=? AND state='pending' AND expires>?", (fp, now)).fetchone()
@@ -256,7 +273,7 @@ class ApprovalQueue:
         if len(target) > 80:
             target = f"{len(targets)} targets, all listed in the plan"
         return self.request(plan_approval_command(plan), user_request, target, "out_of_scope", "plan_verifier", reason, ttl,
-                            detail=detail)
+                            detail=detail, plan=canonical_plan_json(plan))
 
     def _stronger(self, conn: Any, row: dict[str, Any], verdict: str, stage: str, reason: str) -> dict[str, Any]:
         """A repeat request shares the pending row, but a stronger warning replaces a milder one so the approver sees it."""
@@ -337,6 +354,38 @@ class ApprovalQueue:
             self._log(r, "denied", via)
         self._log(row, row["state"], via)
         return self._public(row)
+
+    # -- dry-run check
+    def approved_action(self, approval_id: str) -> tuple[dict[str, Any], ExecutionPlan | None]:
+        """What a human approved and may still be acted on: the request, and for a plan its steps as data.
+
+        Refused unless the approval is granted, unused and inside the same window `consume()` enforces. It uses nothing up,
+        so it only authorises a dry-run; anything that changes a machine must call `consume()`."""
+        now = time.time()
+        with self.store._connect() as conn:
+            found = conn.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        if found is None:
+            raise ApprovalError("No such approval request.")
+        row = dict(found)
+        if row["state"] != "approved":
+            raise ApprovalError(f"This request must be approved by a human first (it is {row['state']}).")
+        if row["decided_ts"] is None or not now - VALID_AFTER_APPROVAL_S < row["decided_ts"] <= now + 60:
+            raise ApprovalError("This approval has expired. Queue the request again and have it approved again.")
+        if not row["command"].startswith(PLAN_COMMAND_PREFIX):
+            return self._public(row), None
+        if not _hash_matches(row["command"], row["plan"]):
+            raise ApprovalError("The steps of this plan were not stored with the approval. Queue the plan again.")
+        try:
+            return self._public(row), ExecutionPlan.model_validate_json(row["plan"])
+        except ValueError:
+            raise ApprovalError("The stored plan cannot be read. Queue the plan again.") from None
+
+    def record_dry_run(self, approval_id: str, via: str, *, sent: int, confirmed: int) -> None:
+        """Log one dry-run check. The approval stays unused, so this is never written as `used`."""
+        with self.store._connect() as conn:
+            row = conn.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        if row is not None:
+            self._log(dict(row), "dry_run_checked", via, sent=sent, confirmed=confirmed)
 
     # -- executor side
     def consume(self, command: str, scope: str, target: str) -> bool:

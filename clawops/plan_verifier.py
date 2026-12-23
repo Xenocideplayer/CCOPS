@@ -44,6 +44,7 @@ from typing import Any, Callable, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from clawops.cleanup import ALLOWED_CLEANUP_ACTIONS
 from clawops.config import OllamaTierConfig
 from clawops.scrubber import _strip_invisible_and_escapes, detect_prompt_injection, redact_text
 
@@ -62,6 +63,7 @@ MUTATING_PLAN_ACTIONS: frozenset[str] = frozenset(
 )
 
 _SAFE_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+._-]{0,63}$")
+_SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
 PLAN_COMMAND_PREFIX = "plan sha256:"
 _SAFE_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SHELL = r"(?:[^\s|;&]*/)?(?:ba|da|z|k|a|fi)?sh"
@@ -197,6 +199,9 @@ class PlanStep(BaseModel):
     target: str
     description: str
     packages: list[str] = Field(default_factory=list)
+    # What the step acts on, as data. Nothing may be read out of `description`: a step without these cannot be dry-run.
+    service: str = ""                                                   # restart_service: the exact unit name
+    cleanup_actions: list[str] = Field(default_factory=list)            # cleanup: names from ALLOWED_CLEANUP_ACTIONS
     connects_to: list[PlanConnection] = Field(default_factory=list)
     rollback_plan: str = ""
 
@@ -529,11 +534,15 @@ def _has_unsafe_recursive_delete(text: str) -> bool:
     return False
 
 
+def canonical_plan_json(plan: ExecutionPlan) -> str:
+    """The one exact text of a plan. The approval queue stores it and its hash is what an approval is bound to."""
+    return json.dumps(plan.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
 def plan_approval_command(plan: ExecutionPlan) -> str:
     """The text an approval of this plan is bound to: a hash of every field, so no two different plans share one.
     An executor rebuilds it from the plan it is about to run and passes it to `ApprovalQueue.consume`."""
-    canonical = json.dumps(plan.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return PLAN_COMMAND_PREFIX + hashlib.sha256(canonical.encode("ascii")).hexdigest()
+    return PLAN_COMMAND_PREFIX + hashlib.sha256(canonical_plan_json(plan).encode("ascii")).hexdigest()
 
 
 def render_human_plan(plan: ExecutionPlan, *, redact: bool = True) -> str:
@@ -559,6 +568,11 @@ def render_human_plan(plan: ExecutionPlan, *, redact: bool = True) -> str:
         lines.append(f"{idx}. **[{st.action_type}]** on `{st.target}` (step `{show(st.step_id)}`) — {desc}")
         if st.packages:
             lines.append(f"   - Packages: {', '.join(f'`{p}`' for p in st.packages)}")
+        if st.service or st.action_type == "restart_service":
+            lines.append("   - Service: " + (f"`{show(st.service)}`" if st.service else "not named, so this step cannot be dry-run"))
+        if st.cleanup_actions or st.action_type == "cleanup":
+            lines.append("   - Cleanup actions: " + (", ".join(f"`{show(a)}`" for a in st.cleanup_actions)
+                                                     or "not named, so this step cannot be dry-run"))
         for c in st.connects_to:
             lines.append(
                 f"   - Connectivity: `{show(c.source)}` → `{show(c.destination)}:{c.port}/{c.protocol}` ({show(c.purpose)})"
@@ -589,7 +603,7 @@ def _stage0_audit_plan(
     labels = [plan.author_model, *plan.all_packages()]
     for st in plan.steps:
         prose.extend([st.description, st.rollback_plan])
-        labels.extend([st.step_id, st.action_type, st.target])
+        labels.extend([st.step_id, st.action_type, st.target, st.service, *st.cleanup_actions])
     for c in plan.all_connections():
         prose.append(c.purpose)
         labels.extend([c.source, c.destination])
@@ -616,6 +630,10 @@ def _stage0_audit_plan(
             blockers.append(f"Step {st.step_id}: target '{st.target}' is outside allowed_targets.")
         if st.action_type == "install_package" and not st.packages:
             blockers.append(f"Step {st.step_id}: install_package has no package declared.")
+        if st.service and (st.action_type != "restart_service" or not _SAFE_SERVICE_RE.match(st.service) or ".." in st.service):
+            blockers.append(f"Step {st.step_id}: service is only for restart_service and must be one plain unit name.")
+        if st.cleanup_actions and (st.action_type != "cleanup" or any(a not in ALLOWED_CLEANUP_ACTIONS for a in st.cleanup_actions)):
+            blockers.append(f"Step {st.step_id}: cleanup_actions is only for cleanup and must name known cleanup actions.")
         if st.action_type in MUTATING_PLAN_ACTIONS and not st.rollback_plan.strip():
             warnings.append(f"Step {st.step_id} ({st.action_type} on {st.target}) does not specify a rollback plan.")
 

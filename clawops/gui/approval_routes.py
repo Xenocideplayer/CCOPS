@@ -19,7 +19,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from clawops.approvals import ApprovalError, ApprovalQueue
+from clawops.approvals import VALID_AFTER_APPROVAL_S, ApprovalError, ApprovalQueue
 from clawops.config import ClawOpsConfig
 from clawops.fleetview import safe_text
 
@@ -47,6 +47,8 @@ def _view(config: ClawOpsConfig, a: dict[str, Any]) -> dict[str, Any]:
         "reason": safe_text(config, a["reason"], 240), "command": a["command"],
         "scope": a["scope"], "fingerprint": a["fingerprint"], "detail": a["detail"],
         "decided_ts": a["decided_ts"], "via": a["decided_via"],
+        # Until when an approved request may be dry-run or used. The server checks it again.
+        "valid_until": a["decided_ts"] + VALID_AFTER_APPROVAL_S if a["state"] == "approved" and a["decided_ts"] else None,
     }
 
 

@@ -783,6 +783,17 @@ const decisionItem = (e) => h('div', { class: 'item' }, pill(e.outcome), h('div'
   h('div', { class: 't1', text: e.action.replace(/_/g, ' ') }), h('div', { class: 't2', text: e.stage ? `Stage · ${e.stage.replace(/_/g, ' ')}` : 'Recorded outcome' })),
   h('span', { class: 'when', text: ago(e.ts) }));
 
+/* What a dry-run answer may claim: green only for an action the node itself confirmed as a dry-run. */
+function dryRunView(r) {
+  const words = { confirmed: ['dry-run confirmed', 'healthy'], failed: ['would fail', 'degraded'], simulated: ['simulated', 'unknown'],
+    unconfirmed: ['unconfirmed', 'degraded'], not_run: ['did not run', 'degraded'], alert: ['MAY HAVE CHANGED', 'critical'] };
+  const rows = (r.node_calls || []).map((c) => {
+    const [word, health] = words[c.outcome] || words.unconfirmed;
+    return { word, health, title: `${c.target} · ${c.endpoint}`, detail: c.detail };
+  });
+  for (const s of (r.not_dry_run || [])) rows.push({ word: 'NOT dry-run', health: 'degraded', title: `${s.target} · ${s.step}`, detail: s.reason });
+  return { rows, tone: r.status === 'confirmed' ? 'ok' : r.status === 'alert' ? 'bad' : 'warn' };
+}
 /* Setup: find devices, choose, build config */
 MOUNT.approvals = (root) => {
   const st = { data: null, key: (S.system && S.system.approvals && S.system.approvals.key) || '', busy: false, timer: 0 };
@@ -795,22 +806,21 @@ MOUNT.approvals = (root) => {
   root.append(h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Waiting for a decision' })),
     h('div', { class: 'form' }, h('div', { class: 'field' }, h('label', { for: 'ap-key', text: 'Approval key' }), keyBox), note), list),
     h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Recently decided' }),
-      h('span', { class: 'sub', text: 'Approved items can run a strictly dry-run check against the node agent' })), recent, dryOut));
+      h('span', { class: 'sub', text: 'For 15 minutes after approval, an item can be dry-run against its node agent' })), recent, dryOut));
   async function runDryRun(a) {
     if (st.busy) return;
     st.busy = true;
     try {
       const r = await api('/api/cleanup/preview', { approval_id: a.id });
-      const rows = [
-        h('div', { class: 'callout' }, icon('check', 16), h('span', { text: r.report })),
-        ...(r.node_calls || []).map((nc) => h('div', { class: 'item' },
-          pill(nc.http_status === 200 ? 'dry-run 200' : `HTTP ${nc.http_status}`, nc.http_status === 200 ? 'healthy' : 'degraded', true),
-          h('div', { class: 'grow' }, h('div', { class: 't1', text: `${nc.target} · ${nc.endpoint}` }), h('div', { class: 't2', text: nc.detail })))),
-      ];
-      dryOut.replaceChildren(...rows);
-      S.replies.unshift({ title: `Dry-run report (${a.target})`, lines: [r.report], details: (r.node_calls || []).map((nc) => `${nc.target} ${nc.endpoint} -> ${nc.http_status}: ${nc.detail}`), q: `dry-run approval ${a.id}` });
+      const view = dryRunView(r);
+      dryOut.replaceChildren(
+        h('div', { class: view.tone === 'bad' ? 'callout bad' : 'callout', role: view.tone === 'bad' ? 'alert' : 'status' },
+          icon(view.tone === 'ok' ? 'check' : 'info', 16), h('span', { text: r.summary })),
+        ...view.rows.map((x) => h('div', { class: 'item' }, pill(x.word, x.health, true),
+          h('div', { class: 'grow' }, h('div', { class: 't1', text: x.title }), h('div', { class: 't2', text: x.detail })))));
+      S.replies.unshift({ title: `Dry-run report (${a.target})`, lines: [r.summary], details: view.rows.map((x) => `${x.word}: ${x.title}: ${x.detail}`), q: `dry-run approval ${a.id}` });
       S.replies = S.replies.slice(0, 10);
-      toast('Dry-run check complete (0 live mutations).');
+      toast(r.summary, view.tone === 'ok' ? undefined : view.tone);
     } catch (e) { toast(e.message, 'bad'); }
     st.busy = false;
   }
@@ -820,7 +830,7 @@ MOUNT.approvals = (root) => {
     st.busy = true;
     try {
       await api(`/api/approvals/${encodeURIComponent(a.id)}/decision`, { decision, key: st.key, fingerprint: a.fingerprint });
-      toast(decision === 'approve' ? 'Approved. Click "Run dry-run check" below to test safely.' : 'Denied.');
+      toast(decision === 'approve' ? 'Approved. Click "Run dry-run check" below to see what the node agent would do.' : 'Denied.');
     } catch (e) { toast(e.message, 'err'); }
     st.busy = false;
     load();
@@ -844,7 +854,7 @@ MOUNT.approvals = (root) => {
       h('div', {}, h('div', {}, pill(a.state), ' ', h('b', { raw: a.target })), h('div', { class: 'code', raw: a.command }),
         a.detail ? h('div', { class: 'sub', raw: `Scope: ${a.scope}` }) : null),
       h('div', { class: 'actions' },
-        a.state === 'approved' ? h('button', { class: 'btn small', type: 'button', text: 'Run dry-run check', onclick: () => runDryRun(a) }) : null,
+        a.state === 'approved' && a.valid_until > Date.now() / 1000 ? h('button', { class: 'btn small', type: 'button', text: 'Run dry-run check', onclick: () => runDryRun(a) }) : null,
         h('span', { class: 'sub', text: a.via ? `via ${a.via}` : '' }))))
       : [empty('No decisions yet', 'Approved, denied and expired requests are kept here.', 'info')]));
     if (!d.enabled) note.textContent = 'Approving from this page is turned off. Use Discord or `clawops approvals`.';
