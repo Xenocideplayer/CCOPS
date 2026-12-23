@@ -44,8 +44,9 @@ _MAX_CONCURRENT_TOTAL = 32
 _MAX_CONCURRENT_PER_CLIENT = 8
 _UNIT_NAME_RE = re.compile(r"^[a-zA-Z0-9._@-]{1,64}$")
 _PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,63}$")
-# Strict version token: cannot start with '-' or contain '..' or '@' (Audit #4 N3)
-_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+# Strict version token: optional numeric RPM/Debian epoch ('2:1.28.0-1.fc44');
+# missing epoch sorts as epoch 0. Cannot start with '-' or contain '..' or '@' (Audit #4 N3).
+_VERSION_RE = re.compile(r"^(?:[0-9]{1,6}:)?[A-Za-z0-9][A-Za-z0-9._+~-]{0,63}$")
 
 
 _VERSION_PARTS_RE = re.compile(r"^(?:([0-9]+):)?[vV]?([0-9][A-Za-z0-9.+~_^-]*)$")
@@ -193,6 +194,7 @@ class PackageInstallerRunner:
         service_verifiers: dict[str, list[str]] | None = None,
     ) -> None:
         self.pkg_manager = pkg_manager or detect_package_manager()
+        self._custom_run = run_fn
         self._run = run_fn or self._default_run
         self._service_verifiers = (
             dict(service_verifiers) if service_verifiers is not None else dict(DEFAULT_SERVICE_VERIFIERS)
@@ -209,15 +211,26 @@ class PackageInstallerRunner:
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
             return 127, str(exc)
 
-    def query_package_state(self, package: str) -> tuple[str, str | None]:
-        """Return tri-state ('installed', version) | ('absent', None) | ('unknown', None).
+    def _run_query(self, cmd: list[str]) -> tuple[int, str, str]:
+        """Run a read-only package query returning (rc, stdout, stderr) so stderr warnings don't pollute stdout."""
+        if self._custom_run is not None:
+            rc, out = self._custom_run(cmd)
+            return rc, out, out
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+            return proc.returncode, proc.stdout, proc.stderr
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            return 127, "", str(exc)
+
+    def _query_package_versions(self, package: str) -> tuple[str, set[str]]:
+        """Return ('installed', {v}) | ('multi_version', {v1, ...}) | ('absent', set()) | ('unknown', set()).
 
         Audit #7 R2: never confuse a failed query (rc 127, locked DB, timeout) with 'absent'.
         Audit #7 R3: for apk, extract actual version from `apk info -v` instead of package name.
         """
         if self.pkg_manager == "dnf":
-            rc, out = self._run(["rpm", "-q", "--qf", "%{EPOCH}:%{VERSION}-%{RELEASE}\n", package])
-            text = out.strip()
+            rc, stdout, stderr = self._run_query(["rpm", "-q", "--qf", "%{EPOCH}:%{VERSION}-%{RELEASE}\n", package])
+            text = stdout.strip()
             if rc == 0 and text:
                 versions: set[str] = set()
                 for line in text.splitlines():
@@ -229,15 +242,18 @@ class PackageInstallerRunner:
                     if entry:
                         versions.add(entry)
                 if len(versions) == 1:
-                    return "installed", next(iter(versions))
-                return "unknown", None
-            if rc == 1 and "not installed" in text.lower():
-                return "absent", None
-            return "unknown", None
+                    return "installed", versions
+                if len(versions) > 1:
+                    return "multi_version", versions
+                return "unknown", set()
+            combined = f"{stdout}\n{stderr}".lower()
+            if rc == 1 and "not installed" in combined:
+                return "absent", set()
+            return "unknown", set()
 
         if self.pkg_manager == "apt-get":
-            rc, out = self._run(["dpkg-query", "-W", "-f=${Status}|${Version}\n", package])
-            text = out.strip()
+            rc, stdout, stderr = self._run_query(["dpkg-query", "-W", "-f=${Status}|${Version}\n", package])
+            text = stdout.strip()
             if rc == 0 and text:
                 installed_vers: set[str] = set()
                 saw_absent = False
@@ -248,27 +264,27 @@ class PackageInstallerRunner:
                     if entry.startswith("install ok installed|"):
                         ver = entry.split("|", 1)[1].strip()
                         if not ver:
-                            return "unknown", None
+                            return "unknown", set()
                         installed_vers.add(ver)
                     elif entry.startswith(("deinstall ", "purge ", "unknown ")):
                         saw_absent = True
                     else:
-                        return "unknown", None
+                        return "unknown", set()
                 if len(installed_vers) == 1:
-                    return "installed", next(iter(installed_vers))
+                    return "installed", installed_vers
                 if len(installed_vers) > 1:
-                    return "unknown", None
+                    return "multi_version", installed_vers
                 if saw_absent:
-                    return "absent", None
-                return "unknown", None
-            lower = text.lower()
-            if rc == 1 and ("no packages found" in lower or "not installed" in lower):
-                return "absent", None
-            return "unknown", None
+                    return "absent", set()
+                return "unknown", set()
+            combined = f"{stdout}\n{stderr}".lower()
+            if rc == 1 and ("no packages found" in combined or "not installed" in combined):
+                return "absent", set()
+            return "unknown", set()
 
         if self.pkg_manager == "apk":
-            rc, out = self._run(["apk", "info", "-v", package])
-            text = out.strip()
+            rc, stdout, stderr = self._run_query(["apk", "info", "-v", package])
+            text = stdout.strip()
             if rc == 0 and text:
                 prefix = f"{package}-"
                 for line in text.splitlines():
@@ -276,14 +292,21 @@ class PackageInstallerRunner:
                     if entry.startswith(prefix):
                         ver = entry[len(prefix) :].split()[0].strip()
                         if ver and ver != package:
-                            return "installed", ver
-                return "unknown", None
-            lower = text.lower()
-            if rc == 1 and "error:" not in lower and "busy" not in lower and "lock" not in lower:
-                return "absent", None
-            return "unknown", None
+                            return "installed", {ver}
+                return "unknown", set()
+            combined = f"{stdout}\n{stderr}".lower()
+            if rc == 1 and "error:" not in combined and "busy" not in combined and "lock" not in combined:
+                return "absent", set()
+            return "unknown", set()
 
-        return "unknown", None
+        return "unknown", set()
+
+    def query_package_state(self, package: str) -> tuple[str, str | None]:
+        """Return ('installed', version) | ('multi_version', None) | ('absent', None) | ('unknown', None)."""
+        state, versions = self._query_package_versions(package)
+        if state == "installed" and len(versions) == 1:
+            return "installed", next(iter(versions))
+        return state, None
 
     def query_installed_version(self, package: str) -> str | None:
         """Return installed package version string or None if absent/unknown."""
@@ -375,6 +398,30 @@ class PackageInstallerRunner:
                 }
 
             if dry_run:
+                planned_cmd = " ".join(self._install_cmd(package, to_version=target_version))
+                if prev_state in ("unknown", "multi_version"):
+                    detail = (
+                        f"multiple versions of {package} are installed"
+                        if prev_state == "multi_version"
+                        else f"unable to determine prior package state for {package}"
+                    )
+                    return {
+                        "package": package,
+                        "to_version": target_version,
+                        "pkg_manager": self.pkg_manager,
+                        "previous_state": prev_state,
+                        "previous_version": None,
+                        "installed_version": None,
+                        "committed": False,
+                        "rolled_back": False,
+                        "dry_run": True,
+                        "would_refuse": True,
+                        "reason": (
+                            f"dry-run: live run would refuse ({detail}); "
+                            f"planned command would be {planned_cmd}"
+                        ),
+                        "timeline": timeline + ["DRY_RUN"],
+                    }
                 return {
                     "package": package,
                     "to_version": target_version,
@@ -385,15 +432,20 @@ class PackageInstallerRunner:
                     "committed": False,
                     "rolled_back": False,
                     "dry_run": True,
-                    "reason": (
-                        f"dry-run: would run "
-                        f"{' '.join(self._install_cmd(package, to_version=target_version))}"
-                    ),
+                    "would_refuse": False,
+                    "reason": f"dry-run: would run {planned_cmd}",
                     "timeline": timeline + ["DRY_RUN"],
                 }
 
-            # Audit #7 R2/R3: fail closed before mutating when prior package state is unknown
-            if prev_state == "unknown":
+            # Audit #7 R2/R3: fail closed before mutating when prior package state is unknown or multi-version
+            if prev_state in ("unknown", "multi_version"):
+                reason = (
+                    f"multiple versions of {package} are installed; "
+                    "refusing automated install/upgrade to avoid ambiguous rollback"
+                    if prev_state == "multi_version"
+                    else f"unable to determine prior package state for {package}; "
+                    "refusing install to avoid unsafe rollback"
+                )
                 return {
                     "package": package,
                     "to_version": target_version,
@@ -403,10 +455,7 @@ class PackageInstallerRunner:
                     "installed_version": None,
                     "committed": False,
                     "rolled_back": False,
-                    "reason": (
-                        f"unable to determine prior package state for {package}; "
-                        "refusing install to avoid unsafe rollback"
-                    ),
+                    "reason": reason,
                     "timeline": timeline,
                 }
 
@@ -434,9 +483,16 @@ class PackageInstallerRunner:
                 }
 
             timeline.append("VERIFY")
-            new_state, new_ver = self.query_package_state(package)
+            new_state, new_vers = self._query_package_versions(package)
+            new_ver: str | None = None
+            if new_state == "installed" and len(new_vers) == 1:
+                new_ver = next(iter(new_vers))
+            elif new_state == "multi_version" and prev_state == "installed" and prev_ver in new_vers:
+                added = sorted(new_vers - {prev_ver})
+                if added and (target_version == "latest" or target_version in added):
+                    new_ver = target_version if target_version in added else added[-1]
             verify_error = ""
-            if new_state == "installed" and new_ver is not None:
+            if new_ver is not None:
                 if verify_fn is not None:
                     verified = bool(verify_fn(package))
                 elif package in self._service_verifiers:

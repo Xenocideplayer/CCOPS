@@ -120,12 +120,12 @@ def test_rt4_rpm_multilib_query_does_not_glue_two_versions_together() -> None:
     assert state == "installed"
     assert ver == "1.56.1-2.fc44"
 
-    # Conflicting multilib versions must fail closed as 'unknown' rather than guessing
+    # Conflicting multilib versions must report distinct 'multi_version' state rather than guessing
     def fake_rpm_conflict(cmd: list[str]) -> tuple[int, str]:
         return 0, "1.56.1-2.fc44\n1.55.0-1.fc44\n"
 
     runner2 = PackageInstallerRunner(pkg_manager="dnf", run_fn=fake_rpm_conflict)
-    assert runner2.query_package_state("NetworkManager-libnm") == ("unknown", None)
+    assert runner2.query_package_state("NetworkManager-libnm") == ("multi_version", None)
 
 
 def test_rt5_cleanup_actions_list_is_bounded() -> None:
@@ -181,7 +181,7 @@ def test_rt9_dpkg_multiarch_query_does_not_glue_versions_and_fails_closed_on_con
         return 0, "install ok installed|2.39-0ubuntu8\ninstall ok installed|2.38-0ubuntu1\n"
 
     runner2 = PackageInstallerRunner(pkg_manager="apt-get", run_fn=fake_dpkg_conflict)
-    assert runner2.query_package_state("libc6") == ("unknown", None)
+    assert runner2.query_package_state("libc6") == ("multi_version", None)
 
 
 def test_rt10_rpm_query_preserves_epoch_when_present_and_strips_none_epoch() -> None:
@@ -312,6 +312,8 @@ def test_rt14_main_rejects_invalid_port_and_normalizes_service_suffix(monkeypatc
     import pytest
     import clawops.node_agent as na
 
+    # Patch uvicorn.run BEFORE invalid-port calls so a regression fails fast instead of hanging.
+    monkeypatch.setattr(na.uvicorn, "run", lambda *a, **k: pytest.fail("uvicorn.run called on invalid port"))
     monkeypatch.setenv("CLAWOPS_NODE_TOKEN", _READ_TOK)
     monkeypatch.setenv("CLAWOPS_NODE_BIND", "127.0.0.1")
     for bad_port in ("0", "70000", "notanumber"):
@@ -332,3 +334,172 @@ def test_rt14_main_rejects_invalid_port_and_normalizes_service_suffix(monkeypatc
     monkeypatch.setattr(na.uvicorn, "run", lambda *a, **k: None)
     na.main()
     assert captured and captured[0].allowlisted_services == {"nginx", "caddy"}
+
+
+def test_rt15_epoched_pinned_upgrades_work_for_dnf_and_apt_while_blocking_downgrades() -> None:
+    hdrs = {"Authorization": f"Bearer {_MAINT_TOK}"}
+
+    # --- DNF epoched upgrade ---
+    dnf_state = {"ver": "2:1.26.0-1.fc44"}
+    dnf_cmds: list[list[str]] = []
+
+    def fake_dnf(cmd: list[str]) -> tuple[int, str]:
+        dnf_cmds.append(list(cmd))
+        if cmd[0] == "rpm":
+            return 0, f"{dnf_state['ver']}\n"
+        if cmd[:3] == ["dnf", "install", "-y"]:
+            target = cmd[3]
+            dnf_state["ver"] = target.split("-", 1)[1]
+            return 0, "ok"
+        return 1, "unexpected"
+
+    pol_dnf = NodeAgentPolicy(
+        node_name="rt-node",
+        bearer_token=_READ_TOK,
+        maintenance_token=_MAINT_TOK,
+        allowlisted_packages={"mariadb"},
+        allowlisted_upgrades={"mariadb"},
+    )
+    c_dnf = TestClient(create_node_agent_app(pol_dnf, package_runner=PackageInstallerRunner(pkg_manager="dnf", run_fn=fake_dnf)))
+
+    # Missing epoch counts as epoch 0 < epoch 2 -> refused with 409 before dnf runs
+    r_no_epoch = c_dnf.post("/v1/maintenance/upgrade", headers=hdrs, json={"target": "mariadb", "to_version": "1.28.0-1.fc44"})
+    assert r_no_epoch.status_code == 409
+    assert all(c[0] != "dnf" for c in dnf_cmds)
+
+    # Explicit matching epoch upgrade succeeds
+    r_up = c_dnf.post("/v1/maintenance/upgrade", headers=hdrs, json={"target": "mariadb", "to_version": "2:1.28.0-1.fc44"})
+    assert r_up.status_code == 200, r_up.text
+    assert r_up.json()["committed"] is True
+    assert r_up.json()["installed_version"] == "2:1.28.0-1.fc44"
+    assert ["dnf", "install", "-y", "mariadb-2:1.28.0-1.fc44"] in dnf_cmds
+
+    # Higher epoch with smaller upstream succeeds
+    r_epoch_bump = c_dnf.post("/v1/maintenance/upgrade", headers=hdrs, json={"target": "mariadb", "to_version": "3:1.0.0-1.fc44"})
+    assert r_epoch_bump.status_code == 200, r_epoch_bump.text
+    assert r_epoch_bump.json()["installed_version"] == "3:1.0.0-1.fc44"
+
+    # Lower epoch is refused as downgrade
+    r_down = c_dnf.post("/v1/maintenance/upgrade", headers=hdrs, json={"target": "mariadb", "to_version": "2:9.9.9-1.fc44"})
+    assert r_down.status_code == 409
+
+    # Malformed epoch tokens are rejected with 400
+    for bad in (":1.0", "2:", "2:3:1.0", "a:1.0", "-1:1.0", "2:-rf", "2:1..0", "2:1.0@foo"):
+        assert c_dnf.post("/v1/maintenance/upgrade", headers=hdrs, json={"target": "mariadb", "to_version": bad}).status_code == 400, bad
+
+    # --- APT epoched upgrade ---
+    apt_state = {"ver": "2:9.1.0-1ubuntu1"}
+    apt_cmds: list[list[str]] = []
+
+    def fake_apt(cmd: list[str]) -> tuple[int, str]:
+        apt_cmds.append(list(cmd))
+        if cmd[0] == "dpkg-query":
+            return 0, f"install ok installed|{apt_state['ver']}\n"
+        if cmd[:3] == ["apt-get", "install", "-y"]:
+            apt_state["ver"] = cmd[3].split("=", 1)[1]
+            return 0, "ok"
+        return 1, "unexpected"
+
+    pol_apt = NodeAgentPolicy(
+        node_name="rt-node",
+        bearer_token=_READ_TOK,
+        maintenance_token=_MAINT_TOK,
+        allowlisted_packages={"vim"},
+        allowlisted_upgrades={"vim"},
+    )
+    c_apt = TestClient(create_node_agent_app(pol_apt, package_runner=PackageInstallerRunner(pkg_manager="apt-get", run_fn=fake_apt)))
+
+    assert c_apt.post("/v1/maintenance/upgrade", headers=hdrs, json={"target": "vim", "to_version": "9.2.0-1ubuntu1"}).status_code == 409
+    r_apt_up = c_apt.post("/v1/maintenance/upgrade", headers=hdrs, json={"target": "vim", "to_version": "2:9.1.2-1ubuntu1"})
+    assert r_apt_up.status_code == 200, r_apt_up.text
+    assert r_apt_up.json()["committed"] is True
+    assert ["apt-get", "install", "-y", "vim=2:9.1.2-1ubuntu1"] in apt_cmds
+
+
+def test_rt16_package_queries_parse_stdout_only_and_ignore_stderr_warnings(monkeypatch) -> None:
+    import subprocess
+    import clawops.node_agent as na
+
+    def fake_rpm_warn(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, stdout="(none):1.8.1-3.fc44\n", stderr="warning: rpmdb lock note\n")
+
+    monkeypatch.setattr(na.subprocess, "run", fake_rpm_warn)
+    assert PackageInstallerRunner(pkg_manager="dnf").query_package_state("jq") == ("installed", "1.8.1-3.fc44")
+
+    def fake_dpkg_warn(cmd, **kw):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="install ok installed|2.39-0ubuntu8\n",
+            stderr="dpkg-query: warning: parsing file '/var/lib/dpkg/status'\n",
+        )
+
+    monkeypatch.setattr(na.subprocess, "run", fake_dpkg_warn)
+    assert PackageInstallerRunner(pkg_manager="apt-get").query_package_state("libc6") == ("installed", "2.39-0ubuntu8")
+
+    def fake_dpkg_absent(cmd, **kw):
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="",
+            stderr="dpkg-query: no packages found matching nonexistent\n",
+        )
+
+    monkeypatch.setattr(na.subprocess, "run", fake_dpkg_absent)
+    assert PackageInstallerRunner(pkg_manager="apt-get").query_package_state("nonexistent") == ("absent", None)
+
+
+def test_rt17_multi_version_refuses_before_apply_and_installonly_added_version_commits() -> None:
+    # Case 1: Multiple versions already installed (e.g. 2 kernels) -> refuse cleanly before APPLY
+    calls_pre: list[list[str]] = []
+
+    def fake_two_kernels(cmd: list[str]) -> tuple[int, str]:
+        calls_pre.append(list(cmd))
+        if cmd[0] == "rpm":
+            return 0, "(none):6.12.1-200.fc44\n(none):6.12.5-200.fc44\n"
+        return 0, "SHOULD NOT RUN"
+
+    r_pre = PackageInstallerRunner(pkg_manager="dnf", run_fn=fake_two_kernels).install_or_upgrade("kernel")
+    assert r_pre["committed"] is False
+    assert r_pre["previous_state"] == "multi_version"
+    assert "APPLY" not in r_pre["timeline"]
+    assert all(c[0] != "dnf" for c in calls_pre)
+
+    # Case 2: Single version installed before APPLY; dnf install adds a second version (installonly) -> commit, no downgrade!
+    versions = ["(none):6.12.5-200.fc44"]
+    calls_add: list[list[str]] = []
+
+    def fake_installonly(cmd: list[str]) -> tuple[int, str]:
+        calls_add.append(list(cmd))
+        if cmd[0] == "rpm":
+            return 0, "\n".join(versions) + "\n"
+        if cmd[:3] == ["dnf", "install", "-y"]:
+            versions.append("(none):6.12.8-200.fc44")
+            return 0, "installed"
+        return 0, "unexpected"
+
+    r_add = PackageInstallerRunner(pkg_manager="dnf", run_fn=fake_installonly).install_or_upgrade("kernel")
+    assert r_add["committed"] is True
+    assert r_add["rolled_back"] is False
+    assert r_add["installed_version"] == "6.12.8-200.fc44"
+    assert all(c[:2] != ["dnf", "downgrade"] for c in calls_add)
+
+
+def test_rt18_dry_run_flags_would_refuse_when_prior_state_is_unknown_or_multi_version() -> None:
+    r_unk = PackageInstallerRunner(
+        pkg_manager="dnf",
+        run_fn=lambda cmd: (127, "rpm missing"),
+    ).install_or_upgrade("jq", dry_run=True)
+    assert r_unk["dry_run"] is True
+    assert r_unk["previous_state"] == "unknown"
+    assert r_unk["would_refuse"] is True
+    assert "would refuse" in r_unk["reason"].lower()
+
+    r_multi = PackageInstallerRunner(
+        pkg_manager="dnf",
+        run_fn=lambda cmd: (0, "(none):6.12.1-200.fc44\n(none):6.12.5-200.fc44\n"),
+    ).install_or_upgrade("kernel", dry_run=True)
+    assert r_multi["dry_run"] is True
+    assert r_multi["previous_state"] == "multi_version"
+    assert r_multi["would_refuse"] is True
+    assert "would refuse" in r_multi["reason"].lower()
