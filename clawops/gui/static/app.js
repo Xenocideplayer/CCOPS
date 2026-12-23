@@ -765,19 +765,39 @@ MOUNT.approvals = (root) => {
   const st = { data: null, key: (S.system && S.system.approvals && S.system.approvals.key) || '', busy: false, timer: 0 };
   const keyBox = h('input', { type: 'password', class: 'input', id: 'ap-key', maxlength: '64', autocomplete: 'off', spellcheck: 'false',
     placeholder: 'Approval key from the terminal', 'aria-label': 'Approval key', value: st.key, oninput: (e) => { st.key = e.target.value; } });
-  const note = h('p', { class: 'sub', text: 'A decision is only recorded here. This page never runs a command. The first answer from the GUI, Discord or the terminal wins.' });
+  const note = h('p', { class: 'sub', text: 'A decision is only recorded here. Approving never runs live changes; you can trigger an explicit dry-run check below to see what the node agent would do.' });
   const list = h('div', { class: 'list' });
   const recent = h('div', { class: 'list' });
+  const dryOut = h('div', { class: 'list', style: { marginTop: '10px' } });
   root.append(h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Waiting for a decision' })),
     h('div', { class: 'form' }, h('div', { class: 'field' }, h('label', { for: 'ap-key', text: 'Approval key' }), keyBox), note), list),
-    h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Recently decided' })), recent));
+    h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Recently decided' }),
+      h('span', { class: 'sub', text: 'Approved items can run a strictly dry-run check against the node agent' })), recent, dryOut));
+  async function runDryRun(a) {
+    if (st.busy) return;
+    st.busy = true;
+    try {
+      const r = await api('/api/cleanup/preview', { approval_id: a.id });
+      const rows = [
+        h('div', { class: 'callout' }, icon('check', 16), h('span', { text: r.report })),
+        ...(r.node_calls || []).map((nc) => h('div', { class: 'item' },
+          pill(nc.http_status === 200 ? 'dry-run 200' : `HTTP ${nc.http_status}`, nc.http_status === 200 ? 'healthy' : 'degraded', true),
+          h('div', { class: 'grow' }, h('div', { class: 't1', text: `${nc.target} · ${nc.endpoint}` }), h('div', { class: 't2', text: nc.detail })))),
+      ];
+      dryOut.replaceChildren(...rows);
+      S.replies.unshift({ title: `Dry-run report (${a.target})`, lines: [r.report], details: (r.node_calls || []).map((nc) => `${nc.target} ${nc.endpoint} -> ${nc.http_status}: ${nc.detail}`), q: `dry-run approval ${a.id}` });
+      S.replies = S.replies.slice(0, 10);
+      toast('Dry-run check complete (0 live mutations).');
+    } catch (e) { toast(e.message, 'bad'); }
+    st.busy = false;
+  }
   async function decide(a, decision) {
     if (st.busy) return;
     if (!st.key) { toast('Type the approval key first. It is printed in the terminal that started the GUI.', 'err'); keyBox.focus(); return; }
     st.busy = true;
     try {
       await api(`/api/approvals/${encodeURIComponent(a.id)}/decision`, { decision, key: st.key, fingerprint: a.fingerprint });
-      toast(decision === 'approve' ? 'Approved. The command was not run.' : 'Denied.');
+      toast(decision === 'approve' ? 'Approved. Click "Run dry-run check" below to test safely.' : 'Denied.');
     } catch (e) { toast(e.message, 'err'); }
     st.busy = false;
     load();
@@ -798,7 +818,9 @@ MOUNT.approvals = (root) => {
       : [empty('Nothing waiting', 'Blocked commands that need a human show up here.', 'check')]));
     recent.replaceChildren(...(d.recent.length ? d.recent.map((a) => h('div', { class: 'row-item' },
       h('div', {}, h('div', {}, pill(a.state), ' ', h('b', { raw: a.target })), h('div', { class: 'code', raw: a.command })),
-      h('div', { class: 'sub', text: a.via ? `via ${a.via}` : '' })))
+      h('div', { class: 'actions' },
+        a.state === 'approved' ? h('button', { class: 'btn small', type: 'button', text: 'Run dry-run check', onclick: () => runDryRun(a) }) : null,
+        h('span', { class: 'sub', text: a.via ? `via ${a.via}` : '' }))))
       : [empty('No decisions yet', 'Approved, denied and expired requests are kept here.', 'info')]));
     if (!d.enabled) note.textContent = 'Approving from this page is turned off. Use Discord or `clawops approvals`.';
   }
@@ -1183,6 +1205,13 @@ MOUNT.gate = (root) => {
   const pLlm = h('input', { type: 'checkbox' });
   const pOut = h('div', { class: 'list', style: { marginTop: '12px' } });
   const pBtn = h('button', { class: 'btn primary', type: 'button', onclick: () => runPlan() }, 'Verify plan');
+  if (S.pendingPlan) {
+    pReq.value = S.pendingPlan.req || '';
+    pTxt.value = S.pendingPlan.plan || '';
+    pExt.checked = Boolean(S.pendingPlan.ext);
+    if (S.system && S.system.llm && !(S.data && S.data.demo)) pLlm.checked = true;
+    S.pendingPlan = null;
+  }
   async function runPlan(requestApproval = false) {
     if (!pReq.value.trim() || !pTxt.value.trim()) { toast('Enter both user request and plan YAML/JSON.', 'warn'); return; }
     pBtn.disabled = true;
@@ -1321,8 +1350,9 @@ MOUNT.gate = (root) => {
 
 /* Console */
 MOUNT.console = (root) => {
-  const input = h('input', { type: 'text', maxlength: 160, placeholder: 'status · why are my nodes degraded? · check pve · show vms', 'aria-label': 'Ask the fleet', autocomplete: 'off' });
+  const input = h('input', { type: 'text', maxlength: 160, placeholder: 'status · why are my nodes degraded? · install jq on pve-node', 'aria-label': 'Ask the fleet', autocomplete: 'off' });
   const askBtn = h('button', { class: 'btn primary', type: 'submit', text: 'Ask' });
+  const planBtn = h('button', { class: 'btn', type: 'button', text: 'Draft plan', onclick: () => ask(input.value, cLlm.checked, true) });
   const cLlm = h('input', { type: 'checkbox', checked: Boolean(S.system && S.system.llm && !(S.data && S.data.demo)) });
   const modeSub = h('span', { class: 'sub' });
   const updateModeLabel = () => { modeSub.textContent = cLlm.checked ? 'Local 14B model (read-only, nonce-fenced)' : 'Deterministic local parser (0 LLM calls)'; };
@@ -1330,16 +1360,16 @@ MOUNT.console = (root) => {
   updateModeLabel();
   const feed = h('div'), picker = h('div', { class: 'nodepick' });
   const quick = ['status', 'why are my nodes degraded?', 'show vms', 'show offline nodes', 'show pending updates', 'show storage', 'show power', 'history', 'review', 'help'];
-  const form = h('form', { class: 'form', onsubmit: (e) => { e.preventDefault(); ask(input.value, cLlm.checked); } },
-    h('div', { class: 'field' }, h('label', { for: 'c-in', text: 'Ask' }),
-      h('div', { class: 'row', style: { gap: '8px' } }, input, askBtn)),
+  const form = h('form', { class: 'form', onsubmit: (e) => { e.preventDefault(); ask(input.value, cLlm.checked, false); } },
+    h('div', { class: 'field' }, h('label', { for: 'c-in', text: 'Ask or draft a plan' }),
+      h('div', { class: 'row', style: { gap: '8px' } }, input, askBtn, planBtn)),
     h('div', { class: 'row' }, sw(cLlm, 'Use local 14B model (read-only, fenced)')),
-    h('div', { class: 'chips' }, quick.map((q) => h('button', { class: 'chip', type: 'button', text: q, onclick: () => ask(q, false) }))));
+    h('div', { class: 'chips' }, quick.map((q) => h('button', { class: 'chip', type: 'button', text: q, onclick: () => ask(q, false, false) }))));
   input.id = 'c-in';
   const previewBtn = h('button', { class: 'btn', type: 'button', onclick: () => {
     const nums = [...S.picked].sort((a, b) => a - b);
     if (!nums.length) { toast('Pick at least one node.', 'warn'); return; }
-    ask(`update nodes ${ranges(nums)}`, false);
+    ask(`update nodes ${ranges(nums)}`, false, false);
   } }, 'Preview update');
   root.append(h('div', { class: 'split' },
     h('div', { class: 'grid', style: { alignContent: 'start' } },
@@ -1353,20 +1383,28 @@ MOUNT.console = (root) => {
   function drawFeed() {
     feed.replaceChildren(...(S.replies.length ? S.replies.map((r) => h('div', { class: 'reply' },
       h('h3', {}, r.error ? pill('error', 'critical', true) : null, r.title || 'Not understood', r.verdict ? pill(r.verdict) : null),
-      ...(r.lines || []).map((l) => h('p', { text: l })), ...(r.details || []).map((l) => h('p', { class: 'mono', text: l })),
+      ...(r.lines || []).map((l) => h('p', { text: l })),
+      r.drafted_plan ? h('pre', { class: 'codebox', text: r.drafted_plan }) : null,
+      r.drafted_plan ? h('div', { class: 'row', style: { marginTop: '8px' } },
+        h('button', { class: 'btn primary small', type: 'button', text: 'Send plan to Gatekeeper →', onclick: () => {
+          S.pendingPlan = { req: r.draft_request || r.q, plan: r.drafted_plan, ext: Boolean(r.llm_used) };
+          go('gate');
+        } })) : null,
+      ...(r.details || []).map((l) => h('p', { class: 'mono', text: l })),
       h('div', { class: 'q', text: `> ${r.q}` }))) : [empty('Ask something', 'Answers appear here. All of them are previews.', 'console')]));
   }
-  async function ask(q, useLlm = false) {
-    q = (q || '').trim(); if (!q) return;
-    askBtn.disabled = true;
-    askBtn.textContent = useLlm ? 'Thinking…' : 'Ask';
+  async function ask(q, useLlm = false, draftPlan = false) {
+    q = (q || '').trim(); if (!q) { toast('Enter a request first.', 'warn'); return; }
+    askBtn.disabled = true; planBtn.disabled = true;
+    askBtn.textContent = !draftPlan && useLlm ? 'Thinking…' : 'Ask';
+    planBtn.textContent = draftPlan ? 'Drafting…' : 'Draft plan';
     try {
-      const r = await api('/api/ask', { request: q, use_llm: Boolean(useLlm) });
+      const r = await api('/api/ask', { request: q, use_llm: Boolean(useLlm), draft_plan: Boolean(draftPlan) });
       S.replies.unshift({ ...r, q });
       if (useLlm) refresh();
     } catch (e) { S.replies.unshift({ error: true, title: 'Not understood', lines: [e.message], q }); }
-    askBtn.disabled = false;
-    askBtn.textContent = 'Ask';
+    askBtn.disabled = false; planBtn.disabled = false;
+    askBtn.textContent = 'Ask'; planBtn.textContent = 'Draft plan';
     S.replies = S.replies.slice(0, 10); input.value = ''; drawFeed();
   }
   drawFeed();
