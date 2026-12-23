@@ -25,6 +25,10 @@ def _show(a: dict) -> None:
     click.echo(f"{a['id']}  [{a['state']}]  {a['verdict']}  target={a['target_id']}  expires in {left}s")
     click.echo(f"  scope:   {a['scope']}")
     click.echo(f"  command: {a['command']}")
+    if a["detail"]:
+        click.echo("  complete plan:")
+        for line in a["detail"].split("\n"):
+            click.echo(f"    | {line}")
     if "[REDACTED" in a["command"]:
         click.echo("  warning: part of this command was redacted for display. Check the full command on the host before approving.")
     if a["reason"]:

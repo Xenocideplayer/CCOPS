@@ -76,7 +76,7 @@ class GateRequest(BaseModel):
     ups_battery: bool = False
     use_llm: bool = False
     request_approval: bool = False
-    target: str = Field(default="operator", min_length=1, max_length=80)
+    target: str | None = Field(default=None, max_length=80)      # required with request_approval
 
 
 class ScenarioRequest(BaseModel):
@@ -188,6 +188,13 @@ def _current_ups_metrics(config: ClawOpsConfig, rows: list[dict], now: float) ->
     return _metrics(ups[0])
 
 
+def _approval_targets(config: ClawOpsConfig, rows: list[dict]) -> list[str]:
+    """Targets the Gatekeeper page may queue a command for. A name that cleaning would change is left out: the approval
+    would be bound to the changed name, which no executor uses."""
+    names = {*(config.configured_target_names() or ()), *config.gating.allowlisted_mutable_targets, *(r["target_id"] for r in rows)}
+    return sorted(n for n in names if n and clean(config, n, 80) == n)
+
+
 def build_overview(state: GuiState) -> dict[str, Any]:
     config, store = state.config, state.store
     view = fleetview.read(config, store)
@@ -240,6 +247,7 @@ def build_overview(state: GuiState) -> dict[str, Any]:
         } for v in view.nodes],
         "incidents": incidents,
         "decisions": fleetview.decisions(store, 20),
+        "approval_targets": _approval_targets(config, latest_rows),
         "approvals_pending": len(state.approvals.pending()),
         "deployments": deployments,
     }
@@ -524,6 +532,9 @@ def create_app(
 
     @app.post("/api/gate")
     def gate(body: GateRequest) -> dict[str, Any]:
+        target = (body.target or "").strip()
+        if body.request_approval and not target:      # an approval is bound to its target, so a guess would be wrong or unusable
+            raise HTTPException(400, "Choose the target this command is for before queuing it for approval.")
         with gate_lock:                                   # each call writes a row (and may call a model): cap the rate
             now = time.monotonic()
             gate_times[:] = [t for t in gate_times if now - t < 10.0]
@@ -544,7 +555,7 @@ def create_app(
                 raise HTTPException(403, "Approvals are disabled for this session.")
             try:
                 queued = state.approvals.request(
-                    body.command, body.scope, body.target, verdict.verdict, verdict.stage, verdict.reason,
+                    body.command, body.scope, target, verdict.verdict, verdict.stage, verdict.reason,
                 )
                 approval_id = queued["id"]
             except ApprovalError as exc:
@@ -588,6 +599,7 @@ def create_app(
             plan,
             user_request=body.user_request,
             ollama_cfg=config.ollama,
+            allowed_targets=config.configured_target_names(),
             enable_llm=body.use_llm and state.demo is None,
         )
         store.record_action(
@@ -609,21 +621,11 @@ def create_app(
         ):
             if not state.approvals_enabled:
                 raise HTTPException(403, "Approvals are disabled for this session.")
-            targets = sorted({s.target for s in plan.steps if s.target})[:4]
-            pkgs = sorted({p for s in plan.steps for p in s.packages})[:6]
-            first_target = targets[0] if targets else "operator"
-            plan_summary = (
-                f"plan: {plan.goal[:180]} | steps={len(plan.steps)}"
-                + (f" | targets={','.join(targets)}" if targets else "")
-                + (f" | packages={','.join(pkgs)}" if pkgs else "")
-            )[:480]
             try:
-                queued = state.approvals.request(
-                    plan_summary,
-                    body.user_request[:190],
-                    first_target[:75],
-                    "out_of_scope",
-                    "plan_verifier",
+                queued = state.approvals.request_plan(
+                    plan,
+                    body.user_request,
+                    [*res.stage0_warnings, *(f"Unforeseen dependency: {d}" for d in res.unforeseen_dependencies)],
                     f"Verified plan ({res.verdict}) awaiting human approval",
                 )
                 approval_id = queued["id"]

@@ -477,6 +477,16 @@ class ClawOpsConfig(_Strict):
             raise ValueError("poll_interval_seconds must be between 2 and 86400")
         return value
 
+    def configured_target_names(self) -> list[str] | None:
+        """Names a plan may target. None when nothing is configured (the plan verifier then says `targets_unverified`)."""
+        names = [t.name for t in (*self.proxmox_targets, *self.idrac_targets, *self.generic_targets, *self.remote_nodes)]
+        names += [t.node for t in self.proxmox_targets]
+        names += [t.name for t in (self.unifi, self.headscale) if t is not None]
+        names += [t.name for t in (self.workstation, self.os_info, self.ups, self.storage_probe) if t.enabled]
+        if not names:
+            return None
+        return [n.strip() for n in names] + list(self.gating.allowlisted_mutable_targets)
+
     def is_mutable_allowed(self, target_id: str) -> bool:
         """Return True only if target_id is explicitly allowlisted for mutations."""
         return target_id in set(self.gating.allowlisted_mutable_targets)
