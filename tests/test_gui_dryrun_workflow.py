@@ -278,3 +278,123 @@ def test_approved_dry_run_dispatch_requires_approval_forces_dry_run_true_and_rep
     finally:
         srv.should_exit = True
         th.join(timeout=5)
+
+
+def test_console_decision_tree_gathers_readonly_and_self_corrects_until_gatekeeper_green(tmp_path, monkeypatch) -> None:
+    """Verify Console classifies intent (info/diagnose/fix), gathers read-only node capabilities,
+    runs Gatekeeper automatically, and revises a rejected Attempt 1 plan until GREEN (capped at 3 attempts)."""
+    import clawops.gui as gui_mod
+
+    monkeypatch.setenv("CLAWOPS_PVE_DT_READ", _READ_TOK)
+    node_policy = NodeAgentPolicy(
+        node_name="pve",
+        bearer_token=_READ_TOK,
+        maintenance_token=_MAINT_TOK,
+        allowlisted_services={"pveproxy", "sshd"},
+        allowlisted_packages={"jq", "htop"},
+        allowlisted_cleanups={"journal_vacuum", "pkg_cache", "tmp_prune"},
+    )
+    node_app = create_node_agent_app(
+        node_policy,
+        diagnose_fn=lambda unit: [f"{unit}.service - Proxmox VE API Proxy Server (active running)"],
+    )
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    srv = uvicorn.Server(uvicorn.Config(node_app, host="127.0.0.1", port=port, log_level="error"))
+    th = threading.Thread(target=srv.run, daemon=True)
+    th.start()
+    for _ in range(50):
+        if srv.started:
+            break
+        time.sleep(0.05)
+
+    try:
+        # Attempt 1 produces the EXACT buggy plan Chino saw (disallowed action_type + 'package-name');
+        # Attempt 2 sees the Gatekeeper blockers in its prompt and fixes it to a clean install_package of 'jq'.
+        draft_calls: list[str] = []
+        bad_attempt_1 = {
+            "goal": "Install jq on pve-node",
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "action_type": "install_package",
+                    "target": "pve-node",
+                    "description": "Install package-name",
+                    "packages": ["package-name"],
+                    "rollback_plan": "Remove package-name",
+                },
+                {
+                    "step_id": "s2",
+                    "action_type": "service_restart",
+                    "target": "pve-node",
+                    "description": "Restart pveproxy",
+                    "packages": [],
+                    "rollback_plan": "Check pveproxy",
+                },
+            ],
+        }
+        good_attempt_2 = {
+            "goal": "Install jq on pve-node",
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "action_type": "install_package",
+                    "target": "pve-node",
+                    "description": "Install jq from official apt repository on pve-node.",
+                    "packages": ["jq"],
+                    "rollback_plan": "Remove jq via apt-get remove -y jq.",
+                }
+            ],
+        }
+
+        def fake_ollama_post(url: str, *, json: dict, timeout: float, **kw):
+            prompt = str(json.get("prompt", ""))
+            draft_calls.append(prompt)
+            payload = bad_attempt_1 if len(draft_calls) == 1 else good_attempt_2
+            return httpx.Response(
+                200,
+                json={"response": __import__("json").dumps(payload)},
+                request=httpx.Request("POST", url),
+            )
+
+        monkeypatch.setattr(gui_mod.httpx, "post", fake_ollama_post)
+
+        cfg = ClawOpsConfig(
+            workstation={"enabled": False},
+            storage={"data_dir": tmp_path},
+            remote_nodes=[
+                RemoteNodeConfig(
+                    name="pve-node",
+                    url=f"http://127.0.0.1:{port}",
+                    token_env="CLAWOPS_PVE_DT_READ",
+                    allowlisted_services=["pveproxy", "sshd"],
+                )
+            ],
+        )
+        store = StateStore(tmp_path)
+        store.record_snapshot("pve-node", "remote_node", "healthy", "reachable", {"metrics": {"disk_root_pct": 64.0}})
+        app = create_app(cfg, store, demo=None, poll=False, llm=True, token=_GUI_TOK)
+        c = TestClient(app, base_url="http://127.0.0.1")
+        hdrs = {"X-ClawOps-Token": _GUI_TOK}
+
+        approved_rev = ModelReview(model="qwen2.5:3b", role="primary_scope", ran=True, verdict="approve", rationale="ok")
+        with patch("clawops.plan_verifier._call_ollama_reviewer", return_value=approved_rev):
+            r = c.post(
+                "/api/ask",
+                headers=hdrs,
+                json={"request": "install jq on pve-node", "use_llm": True, "draft_plan": True},
+            )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["intent"] == "fix"
+        assert body["verification"]["verdict"] == "ready_for_human_approval"
+        assert body["verification"]["attempts"] == 2
+        assert len(draft_calls) == 2
+        assert "package-name" in draft_calls[1] and "service_restart" in draft_calls[1]
+        assert any("read-only gather" in step.lower() for step in body["decision_tree"])
+        assert json.loads(body["drafted_plan"])["steps"][0]["packages"] == ["jq"]
+    finally:
+        srv.should_exit = True
+        th.join(timeout=5)

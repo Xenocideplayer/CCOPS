@@ -1352,7 +1352,7 @@ MOUNT.gate = (root) => {
 MOUNT.console = (root) => {
   const input = h('input', { type: 'text', maxlength: 160, placeholder: 'status · why are my nodes degraded? · install jq on pve-node', 'aria-label': 'Ask the fleet', autocomplete: 'off' });
   const askBtn = h('button', { class: 'btn primary', type: 'submit', text: 'Ask' });
-  const planBtn = h('button', { class: 'btn', type: 'button', text: 'Draft plan', onclick: () => ask(input.value, cLlm.checked, true) });
+  const planBtn = h('button', { class: 'btn', type: 'button', text: 'Plan & verify', onclick: () => ask(input.value, cLlm.checked, true) });
   const cLlm = h('input', { type: 'checkbox', checked: Boolean(S.system && S.system.llm && !(S.data && S.data.demo)) });
   const modeSub = h('span', { class: 'sub' });
   const updateModeLabel = () => { modeSub.textContent = cLlm.checked ? 'Local 14B model (read-only, nonce-fenced)' : 'Deterministic local parser (0 LLM calls)'; };
@@ -1380,13 +1380,44 @@ MOUNT.console = (root) => {
   const ranges = (nums) => { const out = []; let a = nums[0], b = a;
     for (const n of nums.slice(1).concat([null])) { if (n === b + 1) { b = n; continue; } out.push(a === b ? `${a}` : `${a}-${b}`); a = b = n; }
     return out.join(','); };
+  async function queueFromConsole(r) {
+    try {
+      const qr = await api('/api/verify-plan', {
+        user_request: r.draft_request || r.q,
+        plan_text: r.drafted_plan,
+        external_ai: false,
+        use_llm: Boolean(r.llm_used),
+        request_approval: true,
+      });
+      if (qr.approval_id) {
+        r.approval_id = qr.approval_id;
+        toast(`Queued verified plan for human approval (ref ${qr.approval_id}).`);
+        refresh();
+        drawFeed();
+      } else {
+        toast(`Plan held by Gatekeeper (${qr.verdict}) — cannot queue.`, 'warn');
+      }
+    } catch (e) { toast(e.message, 'bad'); }
+  }
   function drawFeed() {
     feed.replaceChildren(...(S.replies.length ? S.replies.map((r) => h('div', { class: 'reply' },
-      h('h3', {}, r.error ? pill('error', 'critical', true) : null, r.title || 'Not understood', r.verdict ? pill(r.verdict) : null),
+      h('h3', {},
+        r.error ? pill('error', 'critical', true) : null,
+        r.intent ? pill(r.intent, r.intent === 'fix' ? 'degraded' : 'unknown', true) : null,
+        r.title || 'Not understood',
+        r.verdict ? pill(r.verdict, r.verdict === 'ready_for_human_approval' ? 'healthy' : r.verdict === 'needs_revision' ? 'degraded' : 'critical', true) : null),
       ...(r.lines || []).map((l) => h('p', { text: l })),
+      r.verification && (r.verification.stage0_blockers || []).length
+        ? h('div', { class: 'list' }, r.verification.stage0_blockers.map((b) => h('div', { class: 'callout bad', text: b })))
+        : null,
       r.drafted_plan ? h('pre', { class: 'codebox', text: r.drafted_plan }) : null,
-      r.drafted_plan ? h('div', { class: 'row', style: { marginTop: '8px' } },
-        h('button', { class: 'btn primary small', type: 'button', text: 'Send plan to Gatekeeper →', onclick: () => {
+      r.drafted_plan ? h('div', { class: 'row', style: { marginTop: '8px', gap: '8px', flexWrap: 'wrap' } },
+        r.approval_id
+          ? h('button', { class: 'btn primary small', type: 'button', text: `Open Approvals (ref ${r.approval_id}) →`, onclick: () => go('approvals') })
+          : r.ready_to_queue
+            ? h('button', { class: 'btn primary small', type: 'button', text: 'Queue for human approval', onclick: () => queueFromConsole(r) })
+            : null,
+        h('button', { class: 'btn small', type: 'button', text: 'Send plan to Gatekeeper →', onclick: () => {
           S.pendingPlan = { req: r.draft_request || r.q, plan: r.drafted_plan, ext: Boolean(r.llm_used) };
           go('gate');
         } })) : null,
@@ -1397,14 +1428,14 @@ MOUNT.console = (root) => {
     q = (q || '').trim(); if (!q) { toast('Enter a request first.', 'warn'); return; }
     askBtn.disabled = true; planBtn.disabled = true;
     askBtn.textContent = !draftPlan && useLlm ? 'Thinking…' : 'Ask';
-    planBtn.textContent = draftPlan ? 'Drafting…' : 'Draft plan';
+    planBtn.textContent = draftPlan ? 'Planning & verifying…' : 'Plan & verify';
     try {
       const r = await api('/api/ask', { request: q, use_llm: Boolean(useLlm), draft_plan: Boolean(draftPlan) });
       S.replies.unshift({ ...r, q });
       if (useLlm) refresh();
     } catch (e) { S.replies.unshift({ error: true, title: 'Not understood', lines: [e.message], q }); }
     askBtn.disabled = false; planBtn.disabled = false;
-    askBtn.textContent = 'Ask'; planBtn.textContent = 'Draft plan';
+    askBtn.textContent = 'Ask'; planBtn.textContent = 'Plan & verify';
     S.replies = S.replies.slice(0, 10); input.value = ''; drawFeed();
   }
   drawFeed();
