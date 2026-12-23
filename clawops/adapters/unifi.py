@@ -112,23 +112,28 @@ class UnifiAdapter:
             )
 
             wan1_up = bool(wan1_up_raw) if wan1_up_raw is not None else (unifi_status == "ok")
+            # True or False on evidence about the link right now, "unknown" when there is none. Only `is True` counts as up.
+            wan2_up: bool | str
             if wan2_up_raw is not None:
                 wan2_up = bool(wan2_up_raw)
             elif wan2_entry is not None:
                 wan2_up = str(wan2_entry.get("status", "")).lower() == "ok"
             elif wan2_stats is not None:
+                # `availability` covers a whole period, so a link that died an hour ago still has some. Running uptime
+                # with no downtime is the only current evidence here.
                 try:
-                    wan2_avail = float(wan2_stats.get("availability", 0.0) or 0.0)
+                    uptime_s = float(wan2_stats.get("uptime") or 0.0)
+                    downtime_s = float(wan2_stats.get("downtime") or 0.0)
                 except (TypeError, ValueError):
-                    wan2_avail = 0.0
-                wan2_up = wan2_avail > 0.0
+                    uptime_s, downtime_s = 0.0, 0.0
+                wan2_up = True if uptime_s > 0.0 and downtime_s == 0.0 else "unknown"
             else:
                 wan2_up = False
 
             dual_wan_present = bool(wan2_entry is not None or wan2_up_raw is not None or wan2_stats is not None)
             if active_wan_raw is not None:
                 active_wan = str(active_wan_raw)
-            elif not wan1_up and wan2_up:
+            elif not wan1_up and wan2_up is True:
                 active_wan = self.target.wan2_name
             else:
                 active_wan = self.target.wan1_name
@@ -155,11 +160,12 @@ class UnifiAdapter:
             # Audit #6 D6b: traffic on WAN2 (even if wan1_up is True) is BACKUP_FAILOVER, not PRIMARY_HEALTHY
             on_backup_wan = active_wan.upper() != self.target.wan1_name.upper()
 
-            if not wan1_up and not wan2_up:
+            if not wan1_up and wan2_up is not True:
                 wan_state = WanState.DEGRADED
                 status = HealthStatus.CRITICAL
-                summary = "BOTH WAN uplinks down"
-            elif (not wan1_up and wan2_up) or on_backup_wan:
+                summary = ("primary WAN down, backup WAN not confirmed up" if wan2_up == "unknown"
+                           else "BOTH WAN uplinks down")
+            elif not wan1_up or on_backup_wan:
                 wan_state = WanState.BACKUP_FAILOVER
                 status = HealthStatus.DEGRADED
                 summary = (

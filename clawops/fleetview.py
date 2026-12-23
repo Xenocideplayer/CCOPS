@@ -29,7 +29,7 @@ from clawops.tui import (
 HEALTH_ORDER = ("healthy", "degraded", "critical", "unknown")
 # Numeric readings a front end may chart, with sane upper bounds. Anything else is not exposed as a number.
 CHART_METRICS: dict[str, float] = {
-    "cpu_pct": 100, "mem_pct": 100, "disk_root_pct": 100, "max_temp_c": 250,
+    "cpu_pct": 100, "mem_pct": 100, "disk_root_pct": 100, "max_temp_c": 250, "hotspot_c": 250,
     "power_watts": 100000, "max_fan_rpm": 100000, "temp_c": 250, "percentage_used": 255,
     "battery_charge_pct": 100, "battery_runtime_s": 10**7, "online_nodes": 10**6,
     "total_nodes": 10**6, "expired_key_count": 10**6, "latency_ms": 60000,

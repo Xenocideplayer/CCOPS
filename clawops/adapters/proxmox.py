@@ -126,7 +126,8 @@ class ProxmoxAdapter:
                         return
                     items = [x for x in body_g.get("data", []) if isinstance(x, dict)]
                     if not items:
-                        facts.append({"key": key, "label": label, "kind": "text", "value": "0 configured"})
+                        # Proxmox lists only what the token may audit, so an empty list does not prove there are none.
+                        facts.append({"key": key, "label": label, "kind": "text", "value": "none visible to this token"})
                         return
                     running = [x for x in items if str(x.get("status", "")).lower() == "running"]
                     stopped = len(items) - len(running)
