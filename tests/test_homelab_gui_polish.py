@@ -253,3 +253,74 @@ def test_gui_static_drawer_close_hardening_gauge_layout_and_host_grouping() -> N
 
     # Host grouping in Nodes tab (combines e.g. pve + pve-node)
     assert "groupNodes" in js
+
+
+def test_ups_adapter_parses_realpower_load_voltages_and_surfaces_in_overview(tmp_path) -> None:
+    from clawops.adapters.storage_power import UpsAdapter, parse_upsc_output
+    from clawops.config import UpsTargetConfig
+
+    raw = (
+        "ups.status: OL\n"
+        "ups.model: Dell UPS Rack 1000W HV\n"
+        "ups.realpower: 238\n"
+        "ups.power: 249\n"
+        "ups.load: 24\n"
+        "battery.charge: 99\n"
+        "battery.runtime: 2014\n"
+        "input.voltage: 229.0\n"
+        "output.voltage: 231.0\n"
+    )
+    parsed = parse_upsc_output(raw)
+    assert parsed["power_watts"] == 238.0
+    assert parsed["ups_load_pct"] == 24.0
+    assert parsed["input_voltage"] == 229.0
+    assert parsed["output_voltage"] == 231.0
+
+    ad = UpsAdapter(UpsTargetConfig(enabled=True, name="rack-ups", ups_spec="dellups@127.0.0.1"), run_fn=lambda _: (0, raw))
+    th = ad.poll()
+    assert th.metrics["power_watts"] == 238.0
+    assert th.metrics["ups_load_pct"] == 24.0
+
+    cfg = ClawOpsConfig(workstation={"enabled": False}, storage={"data_dir": tmp_path})
+    store = StateStore(tmp_path)
+    store.record_snapshot(th.target_id, th.source, th.status.value, th.summary, {"metrics": th.metrics})
+    tok = "test-gui-token-1234567890abcdef"  # privacy-ok
+    app = create_app(cfg, store, demo=None, poll=False, token=tok)
+    ov = TestClient(app, base_url="http://127.0.0.1").get("/api/overview", headers={"X-ClawOps-Token": tok}).json()
+    assert ov["site"]["ups_power_watts"] == 238.0
+    assert ov["site"]["ups_load_pct"] == 24.0
+
+
+def test_workstation_adapter_extracts_max_fan_rpm_from_sensors_json(monkeypatch) -> None:
+    import json
+    import clawops.adapters.workstation as ws
+    from clawops.config import WorkstationTargetConfig
+
+    sensors_payload = json.dumps(
+        {
+            "amdgpu-pci-0300": {
+                "edge": {"temp1_input": 48.0},
+                "fan1": {"fan1_input": 643.0},
+            }
+        }
+    )
+
+    def fake_run(cmd: list[str], timeout: float = 4.0) -> tuple[int, str]:
+        if cmd[0] == "sensors":
+            return 0, sensors_payload
+        return 0, ""
+
+    monkeypatch.setattr(ws, "_run_readonly", fake_run)
+    res = ws.WorkstationAdapter(WorkstationTargetConfig(enabled=True, name="ws")).poll()
+    assert res.metrics["max_temp_c"] == 48.0
+    assert res.metrics["max_fan_rpm"] == 643
+
+
+def test_gui_startup_polls_immediately_and_uses_ups_power_fallback() -> None:
+    import inspect
+    from clawops.gui import GuiState
+
+    src = inspect.getsource(GuiState._loop)
+    assert src.index("poll_once") < src.index("stop.wait"), "GuiState._loop should run an initial poll immediately"
+    js = (_ROOT / "clawops" / "gui" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "st.ups_power_watts" in js

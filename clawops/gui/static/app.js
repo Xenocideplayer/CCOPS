@@ -676,7 +676,7 @@ MOUNT.overview = (root) => {
   const decPanel = h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Gatekeeper decisions' }),
     h('button', { class: 'btn small ghost', type: 'button', text: 'Open gatekeeper', onclick: () => go('gate') })), decisions);
   fleetChart.classList.add('p-fill'); loadChart.classList.add('p-fill');
-  const { bar, grid } = snapGrid('clawops-layout-overview-v1', [
+  const { bar, grid } = snapGrid('clawops-layout-overview-v2', [
     { id: 'fleet', el: k.fleet, label: 'Fleet health', x: 0, y: 0, w: 4, h: 2, minW: 3, minH: 2 },
     { id: 'wan', el: k.wan, label: 'Uplink', x: 4, y: 0, w: 2, h: 2, minW: 2, minH: 2 },
     { id: 'pwr', el: k.pwr, label: 'Site power', x: 6, y: 0, w: 2, h: 2, minW: 2, minH: 2 },
@@ -728,8 +728,10 @@ MOUNT.overview = (root) => {
           ? 'Running on backup link'
           : (st.unifi_configured === false ? 'No dual-WAN gateway configured' : 'Awaiting a trusted reading');
       setK(k.wan, st.wan === 'WAN1' ? 'ok' : st.wan === 'WAN2' || st.wan === 'degraded' ? 'warn' : '', wanLabel, wanNote);
+      const upsExtra = [st.battery, st.ups_power_watts != null ? `${Math.round(st.ups_power_watts)} W` : '',
+        st.ups_load_pct != null ? `${Math.round(st.ups_load_pct)}% load` : ''].filter(Boolean).join(' · ');
       setK(k.pwr, st.power === 'mains' ? 'ok' : st.power === 'battery' ? 'warn' : st.power === 'low battery' ? 'bad' : '',
-        st.power.charAt(0).toUpperCase() + st.power.slice(1), st.battery || (st.holds.length ? `Hold · ${st.holds.join(', ')}` : 'No UPS reading'));
+        st.power.charAt(0).toUpperCase() + st.power.slice(1), upsExtra || (st.holds.length ? `Hold · ${st.holds.join(', ')}` : 'No UPS reading'));
       const open = d.incidents.filter((i) => !i.resolved), high = open.filter((i) => ['high', 'critical'].includes(i.severity)).length;
       setK(k.inc, high ? 'bad' : open.length ? 'warn' : 'ok', String(open.length), `${high} high severity · last ${d.incidents.length} recorded`);
       setK(k.llm, 'ok', String(d.llm_calls), d.llm_calls ? 'Tier-1 triage was needed' : 'Zero-LLM idle path');
@@ -738,7 +740,7 @@ MOUNT.overview = (root) => {
       const maxOf = (...keys) => { const v = nm.flatMap((m) => keys.map((key) => m[key])).filter((x) => x !== undefined); return v.length ? Math.max(...v) : null; };
       const sum = (key) => { const v = nm.map((m) => m[key]).filter((x) => x !== undefined); return v.length ? v.reduce((a, b) => a + b, 0) : null; };
       gauges.cpu.set(avg('cpu_pct')); gauges.mem.set(avg('mem_pct')); gauges.temp.set(maxOf('max_temp_c', 'temp_c'));
-      const pw = sum('power_watts'); gauges.pwr.set(pw, pw && pw > 600 ? niceMax(pw * 1.2) : 600);
+      const pw = sum('power_watts') ?? st.ups_power_watts ?? null; gauges.pwr.set(pw, pw && pw > 600 ? niceMax(pw * 1.2) : 600);
       const fan = maxOf('max_fan_rpm'); gauges.fan.set(fan, fan && fan > 8000 ? niceMax(fan * 1.15) : 8000); gauges.bat.set(st.battery_pct);
       const bad = d.nodes.filter((n) => n.health !== 'healthy').sort((a, b) => (RANK[a.health] ?? 4) - (RANK[b.health] ?? 4));
       attention.replaceChildren(...(bad.length ? bad.map((n) => h('button', { class: 'item', type: 'button', 'data-node': n.id, onclick: () => openNode(n.id) },

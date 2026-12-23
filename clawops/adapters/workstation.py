@@ -38,14 +38,15 @@ def _run_readonly(cmd: list[str], timeout: float = 4.0) -> tuple[int, str]:
         return 127, ""
 
 
-def _parse_sensors_max_temp(raw_json: str) -> float | None:
+def _parse_sensors_readings(raw_json: str) -> tuple[float | None, int | None]:
     if not raw_json:
-        return None
+        return None, None
     try:
         data: dict[str, Any] = json.loads(raw_json)
     except ValueError:
-        return None
+        return None, None
     temps: list[float] = []
+    fans: list[int] = []
     for chip in data.values():
         if not isinstance(chip, dict):
             continue
@@ -53,10 +54,17 @@ def _parse_sensors_max_temp(raw_json: str) -> float | None:
             if not isinstance(feature, dict):
                 continue
             for key, value in feature.items():
-                if key.endswith("_input") and "temp" in key and isinstance(value, (int, float)):
-                    if float(value) > -50.0:
-                        temps.append(float(value))
-    return round(max(temps), 1) if temps else None
+                if not isinstance(value, (int, float)):
+                    continue
+                if key.endswith("_input") and "temp" in key and float(value) > -50.0:
+                    temps.append(float(value))
+                elif key.endswith("_input") and "fan" in key and float(value) > 0:
+                    fans.append(int(round(float(value))))
+    return (round(max(temps), 1) if temps else None), (max(fans) if fans else None)
+
+
+def _parse_sensors_max_temp(raw_json: str) -> float | None:
+    return _parse_sensors_readings(raw_json)[0]
 
 
 def _parse_failed_units(output: str) -> list[str]:
@@ -89,7 +97,7 @@ class WorkstationAdapter:
         disk_pct = round((usage.used / usage.total) * 100.0, 1) if usage.total else 0.0
 
         rc_sensors, sensors_out = _run_readonly(["sensors", "-j"])
-        max_temp = _parse_sensors_max_temp(sensors_out) if rc_sensors == 0 else None
+        max_temp, max_fan_rpm = _parse_sensors_readings(sensors_out) if rc_sensors == 0 else (None, None)
 
         rc_sys, sys_failed_out = _run_readonly(
             ["systemctl", "--failed", "--plain", "--no-legend"]
@@ -161,6 +169,8 @@ class WorkstationAdapter:
         }
         if max_temp is not None:
             metrics["max_temp_c"] = max_temp
+        if max_fan_rpm is not None:
+            metrics["max_fan_rpm"] = max_fan_rpm
 
         temp_str = f" max_temp={max_temp}C" if max_temp is not None else ""
         summary = (

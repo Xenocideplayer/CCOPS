@@ -156,6 +156,7 @@ class GuiState:
         return result
 
     def _loop(self) -> None:
+        self.poll_once()
         while not self.stop.wait(self.interval):
             self.poll_once()
 
@@ -177,12 +178,19 @@ class GuiState:
 def build_overview(state: GuiState) -> dict[str, Any]:
     config, store = state.config, state.store
     view = fleetview.read(config, store)
-    unifi_row = next((r for r in store.latest_snapshots() if r["source"] == "unifi"), None)
+    latest_rows = store.latest_snapshots()
+    unifi_row = next((r for r in latest_rows if r["source"] == "unifi"), None)
     unifi_metrics = (unifi_row["payload"].get("metrics") or {}) if unifi_row and isinstance(unifi_row.get("payload"), dict) else {}
+    ups_row = next((r for r in latest_rows if r["source"] == "ups"), None)
+    ups_metrics = (ups_row["payload"].get("metrics") or {}) if ups_row and isinstance(ups_row.get("payload"), dict) else {}
+    ups_watts = ups_metrics.get("power_watts") if _number(ups_metrics.get("power_watts"), 100000) else None
+    ups_load = ups_metrics.get("ups_load_pct") if _number(ups_metrics.get("ups_load_pct"), 200) else None
     dual_wan = bool(unifi_metrics.get("dual_wan", True)) if (config.unifi is not None or unifi_row is not None) else False
     site = {
         "wan": view.wan, "power": view.power, "battery": view.battery, "holds": view.holds,
         "battery_pct": view.battery_pct, "runtime_min": view.runtime_min,
+        "ups_power_watts": ups_watts,
+        "ups_load_pct": ups_load,
         "unifi_configured": config.unifi is not None,
         "dual_wan": dual_wan,
     }
