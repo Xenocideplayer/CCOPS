@@ -100,15 +100,32 @@ class UnifiAdapter:
                     metrics={"wan_state": WanState.UNKNOWN.value},
                 )
 
+            uptime_stats = wan_entry.get("uptime_stats") if isinstance(wan_entry.get("uptime_stats"), dict) else {}
+            wan2_key_upper = self.target.wan2_name.upper()
+            wan2_stats = next(
+                (
+                    v
+                    for k, v in uptime_stats.items()
+                    if isinstance(k, str) and k.upper() in (wan2_key_upper, "WAN2") and isinstance(v, dict)
+                ),
+                None,
+            )
+
             wan1_up = bool(wan1_up_raw) if wan1_up_raw is not None else (unifi_status == "ok")
             if wan2_up_raw is not None:
                 wan2_up = bool(wan2_up_raw)
             elif wan2_entry is not None:
                 wan2_up = str(wan2_entry.get("status", "")).lower() == "ok"
+            elif wan2_stats is not None:
+                try:
+                    wan2_avail = float(wan2_stats.get("availability", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    wan2_avail = 0.0
+                wan2_up = wan2_avail > 0.0
             else:
                 wan2_up = False
 
-            dual_wan_present = bool(wan2_entry is not None or wan2_up_raw is not None)
+            dual_wan_present = bool(wan2_entry is not None or wan2_up_raw is not None or wan2_stats is not None)
             if active_wan_raw is not None:
                 active_wan = str(active_wan_raw)
             elif not wan1_up and wan2_up:
@@ -117,12 +134,10 @@ class UnifiAdapter:
                 active_wan = self.target.wan1_name
 
             raw_latency = wan_entry.get("latency_ms")
-            if raw_latency is None:
-                uptime_stats = wan_entry.get("uptime_stats")
-                if isinstance(uptime_stats, dict):
-                    wan_stats = uptime_stats.get("WAN") or uptime_stats.get("wan") or {}
-                    if isinstance(wan_stats, dict):
-                        raw_latency = wan_stats.get("latency_average")
+            if raw_latency is None and uptime_stats:
+                wan_stats = uptime_stats.get("WAN") or uptime_stats.get("wan") or {}
+                if isinstance(wan_stats, dict):
+                    raw_latency = wan_stats.get("latency_average")
             try:
                 latency_ms = float(raw_latency or 0.0)
             except (TypeError, ValueError):

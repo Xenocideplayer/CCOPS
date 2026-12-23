@@ -218,14 +218,41 @@ def test_console_answer_understands_degraded_questions_and_target_names(tmp_path
 
 
 def test_single_isp_unifi_and_no_unifi_overview_metadata(tmp_path) -> None:
-    # Single-ISP UniFi gateway (only 'wan' subsystem, no 'wan2')
+    # Single-ISP UniFi gateway (only 'wan' subsystem, no 'wan2' and only 'WAN' in uptime_stats)
     def handler(req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"data": [{"subsystem": "wan", "status": "ok", "latency_ms": 11.2}]})
+        return httpx.Response(
+            200,
+            json={"data": [{"subsystem": "wan", "status": "ok", "uptime_stats": {"WAN": {"availability": 100.0, "latency_average": 11.2}}}]},
+        )
 
     client = httpx.Client(transport=httpx.MockTransport(handler), base_url="https://unifi.local")
     res = UnifiAdapter(UnifiTargetConfig(url="https://unifi.local"), client=client).poll()
     assert res.metrics["wan_state"] == WanState.PRIMARY_HEALTHY.value
     assert res.metrics["dual_wan"] is False
+
+    # Real UniFi OS Dual-WAN gateway exposes WAN2 inside wan.uptime_stats['WAN2'] (not a separate subsystem)
+    def dual_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "subsystem": "wan",
+                        "status": "ok",
+                        "uptime_stats": {
+                            "WAN": {"availability": 100.0, "uptime": 756965, "latency_average": 2},
+                            "WAN2": {"availability": 99.86, "uptime": 756488, "latency_average": 18},
+                        },
+                    }
+                ]
+            },
+        )
+
+    dual_client = httpx.Client(transport=httpx.MockTransport(dual_handler), base_url="https://unifi.local")
+    res_dual = UnifiAdapter(UnifiTargetConfig(url="https://unifi.local"), client=dual_client).poll()
+    assert res_dual.metrics["wan_state"] == WanState.PRIMARY_HEALTHY.value
+    assert res_dual.metrics["dual_wan"] is True
+    assert res_dual.metrics["wan2_up"] is True
 
     # No UniFi configured at all -> overview preserves wan='unknown' contract AND sets unifi_configured=False
     cfg = ClawOpsConfig(workstation={"enabled": False}, storage={"data_dir": tmp_path})
