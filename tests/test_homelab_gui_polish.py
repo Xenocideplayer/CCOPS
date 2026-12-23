@@ -351,3 +351,48 @@ def test_gui_startup_polls_immediately_and_uses_ups_power_fallback() -> None:
     assert src.index("poll_once") < src.index("stop.wait"), "GuiState._loop should run an initial poll immediately"
     js = (_ROOT / "clawops" / "gui" / "static" / "app.js").read_text(encoding="utf-8")
     assert "st.ups_power_watts" in js
+
+
+def test_console_ask_with_use_llm_uses_fenced_fleet_context_and_never_in_demo(tmp_path, monkeypatch) -> None:
+    import clawops.gui as gui_mod
+    from clawops.demo.gui_feed import DemoFeed
+
+    seen_prompts: list[dict] = []
+
+    def fake_ollama_post(url: str, *, json: dict, timeout: float, **kw):
+        seen_prompts.append(dict(json))
+        return httpx.Response(
+            200,
+            json={"response": "Node 1 (pve) uses the most memory at 53.4%. No actions were executed."},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(gui_mod.httpx, "post", fake_ollama_post)
+
+    cfg = ClawOpsConfig(workstation={"enabled": False}, storage={"data_dir": tmp_path})
+    store = StateStore(tmp_path)
+    store.record_snapshot("pve", "proxmox", "healthy", "ok", {"metrics": {"cpu_pct": 1.2, "mem_pct": 53.4}})
+    tok = "test-gui-token-1234567890abcdef"  # privacy-ok
+    app = create_app(cfg, store, demo=None, poll=False, llm=True, token=tok)
+    c = TestClient(app, base_url="http://127.0.0.1")
+    hdrs = {"X-ClawOps-Token": tok}
+
+    r = c.post("/api/ask", headers=hdrs, json={"request": "which node uses the most memory?", "use_llm": True})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["llm_used"] is True
+    assert body["executed"] is False
+    assert "53.4%" in "\n".join(body["lines"])
+    assert seen_prompts and "<UNTRUSTED_TELEMETRY_" in seen_prompts[0]["prompt"]
+
+    ov = c.get("/api/overview", headers=hdrs).json()
+    assert ov["llm_calls"] == 1
+
+    # Demo mode must NEVER call Ollama even if use_llm=True
+    seen_prompts.clear()
+    demo_cfg, demo_store, demo_feed, _ = DemoFeed.create()
+    demo_app = create_app(demo_cfg, demo_store, demo=demo_feed, poll=False, llm=True, token=tok)
+    dc = TestClient(demo_app, base_url="http://127.0.0.1")
+    dr = dc.post("/api/ask", headers=hdrs, json={"request": "status", "use_llm": True})
+    assert dr.status_code == 200
+    assert seen_prompts == []

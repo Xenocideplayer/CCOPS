@@ -1299,20 +1299,28 @@ MOUNT.gate = (root) => {
 /* Console */
 MOUNT.console = (root) => {
   const input = h('input', { type: 'text', maxlength: 160, placeholder: 'status · why are my nodes degraded? · check pve · show vms', 'aria-label': 'Ask the fleet', autocomplete: 'off' });
+  const askBtn = h('button', { class: 'btn primary', type: 'submit', text: 'Ask' });
+  const cLlm = h('input', { type: 'checkbox', checked: Boolean(S.system && S.system.llm && !(S.data && S.data.demo)) });
+  const modeSub = h('span', { class: 'sub' });
+  const updateModeLabel = () => { modeSub.textContent = cLlm.checked ? 'Local 14B model (read-only, nonce-fenced)' : 'Deterministic local parser (0 LLM calls)'; };
+  cLlm.addEventListener('change', updateModeLabel);
+  updateModeLabel();
   const feed = h('div'), picker = h('div', { class: 'nodepick' });
   const quick = ['status', 'why are my nodes degraded?', 'show vms', 'show offline nodes', 'show pending updates', 'show storage', 'show power', 'history', 'review', 'help'];
-  const form = h('form', { class: 'form', onsubmit: (e) => { e.preventDefault(); ask(input.value); } },
-    h('div', { class: 'field' }, h('label', { for: 'c-in', text: 'Ask' }), input),
-    h('div', { class: 'chips' }, quick.map((q) => h('button', { class: 'chip', type: 'button', text: q, onclick: () => ask(q) }))));
+  const form = h('form', { class: 'form', onsubmit: (e) => { e.preventDefault(); ask(input.value, cLlm.checked); } },
+    h('div', { class: 'field' }, h('label', { for: 'c-in', text: 'Ask' }),
+      h('div', { class: 'row', style: { gap: '8px' } }, input, askBtn)),
+    h('div', { class: 'row' }, sw(cLlm, 'Use local 14B model (read-only, fenced)')),
+    h('div', { class: 'chips' }, quick.map((q) => h('button', { class: 'chip', type: 'button', text: q, onclick: () => ask(q, false) }))));
   input.id = 'c-in';
   const previewBtn = h('button', { class: 'btn', type: 'button', onclick: () => {
     const nums = [...S.picked].sort((a, b) => a - b);
     if (!nums.length) { toast('Pick at least one node.', 'warn'); return; }
-    ask(`update nodes ${ranges(nums)}`);
+    ask(`update nodes ${ranges(nums)}`, false);
   } }, 'Preview update');
   root.append(h('div', { class: 'split' },
     h('div', { class: 'grid', style: { alignContent: 'start' } },
-      h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Operator prompt' }), h('span', { class: 'sub', text: 'Deterministic local parser (0 LLM calls)' })), form),
+      h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Operator prompt' }), modeSub), form),
       h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Update preview' }), h('span', { class: 'sub', text: 'Pick nodes, then preview. Nothing is queued.' })),
         h('div', { class: 'form' }, picker, h('div', {}, previewBtn)))),
     h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Responses' })), feed)));
@@ -1325,15 +1333,24 @@ MOUNT.console = (root) => {
       ...(r.lines || []).map((l) => h('p', { text: l })), ...(r.details || []).map((l) => h('p', { class: 'mono', text: l })),
       h('div', { class: 'q', text: `> ${r.q}` }))) : [empty('Ask something', 'Answers appear here. All of them are previews.', 'console')]));
   }
-  async function ask(q) {
+  async function ask(q, useLlm = false) {
     q = (q || '').trim(); if (!q) return;
-    try { const r = await api('/api/ask', { request: q }); S.replies.unshift({ ...r, q }); }
-    catch (e) { S.replies.unshift({ error: true, title: 'Not understood', lines: [e.message], q }); }
+    askBtn.disabled = true;
+    askBtn.textContent = useLlm ? 'Thinking…' : 'Ask';
+    try {
+      const r = await api('/api/ask', { request: q, use_llm: Boolean(useLlm) });
+      S.replies.unshift({ ...r, q });
+      if (useLlm) refresh();
+    } catch (e) { S.replies.unshift({ error: true, title: 'Not understood', lines: [e.message], q }); }
+    askBtn.disabled = false;
+    askBtn.textContent = 'Ask';
     S.replies = S.replies.slice(0, 10); input.value = ''; drawFeed();
   }
   drawFeed();
-  let known = -1;
+  let known = -1, initLlm = false;
   return { update(d) {
+    if (d.demo) { cLlm.checked = false; cLlm.disabled = true; updateModeLabel(); }
+    else if (!initLlm && S.system) { initLlm = true; cLlm.disabled = false; cLlm.checked = Boolean(S.system.llm); updateModeLabel(); }
     if (known === d.nodes.length) return; known = d.nodes.length;
     picker.replaceChildren(h('button', { class: 'chip', type: 'button', text: 'All', onclick: () => { d.nodes.forEach((n) => S.picked.add(n.n)); known = -1; this.update(d); } }),
       h('button', { class: 'chip', type: 'button', text: 'None', onclick: () => { S.picked.clear(); known = -1; this.update(d); } }),
