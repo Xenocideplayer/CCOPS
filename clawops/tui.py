@@ -398,14 +398,59 @@ def answer(config: ClawOpsConfig, store: PreviewSource, fleet: Fleet, request: s
         ] or ["No recorded decisions."]}
     if line == "help":
         return {"title": "Operator help", "lines": [
-            HELP, "why is node 7 critical? · show offline nodes · show pending updates",
-            "show storage · show power · update nodes 1,3-5",
+            HELP, "why are my nodes degraded? · why is node 7 critical? · check pve",
+            "show offline nodes · show pending updates · show vms · show storage · show power · update nodes 1,3-5",
         ]}
     if line in ("show power", "power"):
         return {"title": "Site power", "lines": [f"UPS · {fleet.power}"],
                 "details": [fleet.battery] if fleet.battery else []}
     if not fleet.rows:
         raise ValueError("No stored node readings. Run the simulator or wait for the collector.")
+    if line in ("show vms", "show containers", "show guests", "vms", "guests", "containers"):
+        lines, details = [], []
+        for n, row in enumerate(fleet.rows, 1):
+            facts = row["payload"].get("facts")
+            if not isinstance(facts, list):
+                continue
+            guest_facts = [
+                f for f in facts
+                if isinstance(f, dict) and f.get("key") in ("vms", "lxcs") and isinstance(f.get("value"), str)
+            ]
+            if not guest_facts:
+                continue
+            parts = []
+            for gf in guest_facts:
+                lbl = "VMs" if gf["key"] == "vms" else "LXCs"
+                val, _ = redact_text(str(gf["value"])[:100], config.redaction)
+                val = "".join(c if c.isprintable() else " " for c in val)
+                parts.append(f"{lbl}: {val}")
+            lines.append(f"Node {n} · " + " · ".join(parts))
+        return {"title": "VMs & LXC containers", "lines": lines or ["No Proxmox VM or LXC inventory recorded yet."], "details": details}
+    if re.fullmatch(
+        r"(?:why (?:are|is) (?:my |the |all )?(?:nodes?|fleet|servers?|hosts?|anything) "
+        r"(?:degraded|critical|offline|stale|unhealthy|down|failing)|"
+        r"what(?:'s| is) (?:wrong|degraded|critical|down|unhealthy|failing)|"
+        r"what needs attention)[?]?",
+        line,
+    ):
+        lines, details = [], []
+        groups: dict[str, list[int]] = {}
+        for n, row in enumerate(fleet.rows, 1):
+            health = _health(config, fleet, row)
+            if health == "healthy":
+                continue
+            groups.setdefault(health, []).append(n)
+            issues = _faults(row)
+            if not issues and health == "unknown":
+                miss = _missing_evidence(row)
+                if miss:
+                    issues = [miss]
+            cause = " · ".join(issues) if issues else "check local incidents or sub-check permissions"
+            lines.append(f"Node {n} · {health.upper()} · {cause}")
+            details.append(f"Node {n} · Maintenance: {_node_reason(config, fleet, row)}")
+        if not lines:
+            return {"title": "Needs attention", "lines": ["All monitored nodes currently report healthy."], "groups": {}}
+        return {"title": "Degraded & attention nodes", "lines": lines, "details": details, "groups": groups}
     if line in ("show offline nodes", "offline nodes", "offline"):
         return _inventory(config, fleet, pending=False)
     if line in ("show pending updates", "pending updates", "updates"):
@@ -436,13 +481,29 @@ def answer(config: ClawOpsConfig, store: PreviewSource, fleet: Fleet, request: s
                 details.append(" · ".join([f"Node {n}", *readings]))
         return {"title": "Storage health", "lines": lines or ["No storage readings available."],
                 "details": details}
-    why = re.fullmatch(r"why (?:is )?node ([0-9]{1,5})(?: (?:critical|degraded|offline|stale|unhealthy))?[?]?", line)
+
+    def _resolve_node_name(raw_name: str) -> int | None:
+        want = raw_name.strip().lower()
+        for idx, row in enumerate(fleet.rows, 1):
+            if str(row.get("target_id", "")).strip().lower() == want:
+                return idx
+        return None
+
+    why = re.fullmatch(r"why (?:is )?(?:node )?([a-z0-9._-]{1,64})(?: (?:critical|degraded|offline|stale|unhealthy))?[?]?", line)
     if why:
-        return _inspect(config, fleet, _targets(why[1], len(fleet.rows))[0])
+        token = why[1]
+        if token.isdigit():
+            return _inspect(config, fleet, _targets(token, len(fleet.rows))[0])
+        named = _resolve_node_name(token)
+        if named is not None:
+            return _inspect(config, fleet, named)
+        raise ValueError("Use a node number (e.g. node 1) or an exact monitored target name.")
     match = re.fullmatch(r"(status|check|health|update)(?: (?:nodes? )?(.+))?", line)
     if not match or (match[1] == "update" and not match[2]):
         raise ValueError(HELP)
-    indexes = _targets(match[2] or "all", len(fleet.rows))
+    scope_arg = (match[2] or "all").strip()
+    named_idx = _resolve_node_name(scope_arg) if scope_arg != "all" else None
+    indexes = [named_idx] if named_idx is not None else _targets(scope_arg, len(fleet.rows))
     if match[1] == "check" and len(indexes) == 1:
         return _inspect(config, fleet, indexes[0])
     groups: dict[str, list[int]] = {}

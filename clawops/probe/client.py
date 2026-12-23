@@ -133,6 +133,20 @@ class RemoteNodeAdapter:
             if f and f["key"] not in seen:
                 seen.add(f["key"])
                 facts.append(f)
+        usb_ups = doc.get("usb_ups_devices")
+        if isinstance(usb_ups, list) and usb_ups and "usb_ups" not in seen:
+            labels = []
+            for dev in usb_ups[:4]:
+                if not isinstance(dev, dict):
+                    continue
+                prod = str(dev.get("product") or dev.get("vendor_name") or "USB UPS").strip()[:48]
+                drv = str(dev.get("suggested_nut_driver") or "").strip()[:20]
+                labels.append(f"{prod} ({drv})" if drv else prod)
+            if labels:
+                f = check_fact({"key": "usb_ups", "label": "USB UPS", "kind": "text", "value": ", ".join(labels)[:80]})
+                if f:
+                    seen.add("usb_ups")
+                    facts.append(f)
         problems = [plain(p, 80) for p in (doc.get("problems") if isinstance(doc.get("problems"), list) else [])[:8] if isinstance(p, str)]
         if status == HealthStatus.HEALTHY:
             summary = "reachable"          # a healthy node's own words stay in its facts, never in the summary

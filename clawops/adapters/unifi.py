@@ -108,6 +108,7 @@ class UnifiAdapter:
             else:
                 wan2_up = False
 
+            dual_wan_present = bool(wan2_entry is not None or wan2_up_raw is not None)
             if active_wan_raw is not None:
                 active_wan = str(active_wan_raw)
             elif not wan1_up and wan2_up:
@@ -172,6 +173,7 @@ class UnifiAdapter:
                     "active_wan": active_wan,
                     "wan1_up": wan1_up,
                     "wan2_up": wan2_up,
+                    "dual_wan": dual_wan_present,
                     "latency_ms": round(latency_ms, 1),
                     "packet_loss_pct": round(packet_loss, 2),
                 },

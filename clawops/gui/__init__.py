@@ -177,9 +177,14 @@ class GuiState:
 def build_overview(state: GuiState) -> dict[str, Any]:
     config, store = state.config, state.store
     view = fleetview.read(config, store)
+    unifi_row = next((r for r in store.latest_snapshots() if r["source"] == "unifi"), None)
+    unifi_metrics = (unifi_row["payload"].get("metrics") or {}) if unifi_row and isinstance(unifi_row.get("payload"), dict) else {}
+    dual_wan = bool(unifi_metrics.get("dual_wan", True)) if (config.unifi is not None or unifi_row is not None) else False
     site = {
         "wan": view.wan, "power": view.power, "battery": view.battery, "holds": view.holds,
         "battery_pct": view.battery_pct, "runtime_min": view.runtime_min,
+        "unifi_configured": config.unifi is not None,
+        "dual_wan": dual_wan,
     }
     incidents = []
     for inc in store.recent_incidents(limit=30):

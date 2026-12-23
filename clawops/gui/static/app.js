@@ -684,10 +684,10 @@ MOUNT.overview = (root) => {
     { id: 'llm', el: k.llm, label: 'LLM calls', x: 10, y: 0, w: 2, h: 2, minW: 2, minH: 2 },
     { id: 'health', el: healthPanel, label: 'Fleet health over time', x: 0, y: 2, w: 6, h: 4, minW: 4, minH: 3 },
     { id: 'load', el: loadPanel, label: 'Average load', x: 6, y: 2, w: 6, h: 4, minW: 4, minH: 3 },
-    { id: 'attn', el: attnPanel, label: 'Needs attention', x: 0, y: 6, w: 4, h: 6, minW: 3, minH: 3 },
-    { id: 'vitals', el: vitalsPanel, label: 'Fleet vitals', x: 4, y: 6, w: 8, h: 6, minW: 4, minH: 3 },
-    { id: 'inc-list', el: incPanel, label: 'Recent incidents', x: 0, y: 12, w: 6, h: 4, minW: 3, minH: 3 },
-    { id: 'gate-list', el: decPanel, label: 'Gatekeeper decisions', x: 6, y: 12, w: 6, h: 4, minW: 3, minH: 3 },
+    { id: 'attn', el: attnPanel, label: 'Needs attention', x: 0, y: 6, w: 4, h: 5, minW: 3, minH: 3 },
+    { id: 'vitals', el: vitalsPanel, label: 'Fleet vitals', x: 4, y: 6, w: 8, h: 5, minW: 4, minH: 3 },
+    { id: 'inc-list', el: incPanel, label: 'Recent incidents', x: 0, y: 11, w: 6, h: 4, minW: 3, minH: 3 },
+    { id: 'gate-list', el: decPanel, label: 'Gatekeeper decisions', x: 6, y: 11, w: 6, h: 4, minW: 3, minH: 3 },
   ]);
   root.append(bar, grid);
 
@@ -720,8 +720,14 @@ MOUNT.overview = (root) => {
         $('.value', el).textContent = value; $('.note', el).textContent = note;
       };
       const st = d.site;
-      setK(k.wan, st.wan === 'WAN1' ? 'ok' : st.wan === 'WAN2' || st.wan === 'degraded' ? 'warn' : '', st.wan,
-        st.wan === 'WAN1' ? 'Primary link carrying traffic' : st.wan === 'WAN2' ? 'Running on backup link' : 'Awaiting a trusted reading');
+      const singleIsp = st.unifi_configured === false || (st.wan === 'WAN1' && st.dual_wan === false);
+      const wanLabel = singleIsp && (st.wan === 'WAN1' || st.wan === 'unknown') ? 'Single ISP' : st.wan;
+      const wanNote = st.wan === 'WAN1'
+        ? (st.dual_wan === false ? 'Primary uplink healthy (single ISP)' : 'Primary link carrying traffic')
+        : st.wan === 'WAN2'
+          ? 'Running on backup link'
+          : (st.unifi_configured === false ? 'No dual-WAN gateway configured' : 'Awaiting a trusted reading');
+      setK(k.wan, st.wan === 'WAN1' ? 'ok' : st.wan === 'WAN2' || st.wan === 'degraded' ? 'warn' : '', wanLabel, wanNote);
       setK(k.pwr, st.power === 'mains' ? 'ok' : st.power === 'battery' ? 'warn' : st.power === 'low battery' ? 'bad' : '',
         st.power.charAt(0).toUpperCase() + st.power.slice(1), st.battery || (st.holds.length ? `Hold · ${st.holds.join(', ')}` : 'No UPS reading'));
       const open = d.incidents.filter((i) => !i.resolved), high = open.filter((i) => ['high', 'critical'].includes(i.severity)).length;
@@ -733,7 +739,7 @@ MOUNT.overview = (root) => {
       const sum = (key) => { const v = nm.map((m) => m[key]).filter((x) => x !== undefined); return v.length ? v.reduce((a, b) => a + b, 0) : null; };
       gauges.cpu.set(avg('cpu_pct')); gauges.mem.set(avg('mem_pct')); gauges.temp.set(maxOf('max_temp_c', 'temp_c'));
       const pw = sum('power_watts'); gauges.pwr.set(pw, pw && pw > 600 ? niceMax(pw * 1.2) : 600);
-      gauges.fan.set(maxOf('max_fan_rpm')); gauges.bat.set(st.battery_pct);
+      const fan = maxOf('max_fan_rpm'); gauges.fan.set(fan, fan && fan > 8000 ? niceMax(fan * 1.15) : 8000); gauges.bat.set(st.battery_pct);
       const bad = d.nodes.filter((n) => n.health !== 'healthy').sort((a, b) => (RANK[a.health] ?? 4) - (RANK[b.health] ?? 4));
       attention.replaceChildren(...(bad.length ? bad.map((n) => h('button', { class: 'item', type: 'button', 'data-node': n.id, onclick: () => openNode(n.id) },
         pill(n.health), h('div', { class: 'grow' }, h('div', { class: 't1', text: `${n.n}. ${n.id}` }), h('div', { class: 't2', text: disp(n.summary) })),
@@ -1005,6 +1011,41 @@ MOUNT.setup = (root) => {
   return { update() { /* the page polls its own endpoint */ }, destroy() { st.gone = true; clearTimeout(st.timer); } };
 };
 
+/* Group sibling targets for the same physical host (e.g. pve + pve-node) in the Nodes tab. */
+const _HOST_SUFFIX_RE = /-(?:node|agent|probe|edge)$/i;
+function hostGroupKey(id, allIds) {
+  const m = _HOST_SUFFIX_RE.exec(id);
+  if (m) {
+    const base = id.slice(0, m.index);
+    if (base && allIds.has(base.toLowerCase())) return base.toLowerCase();
+  }
+  return id.toLowerCase();
+}
+function groupNodes(nodes) {
+  const allIds = new Set(nodes.map((n) => n.id.toLowerCase()));
+  const byKey = new Map();
+  for (const n of nodes) {
+    const k = hostGroupKey(n.id, allIds);
+    if (!byKey.has(k)) byKey.set(k, []);
+    byKey.get(k).push(n);
+  }
+  return [...byKey.values()].map((members) => {
+    const ordered = [...members].sort((a, b) => (a.id.length - b.id.length) || a.n - b.n);
+    const primary = ordered[0];
+    const worst = [...ordered].sort((a, b) => (RANK[a.health] ?? 4) - (RANK[b.health] ?? 4))[0];
+    const sources = [...new Set(ordered.map((m) => m.source))];
+    const extraReadings = ordered.slice(1).flatMap((m) => m.readings || []).slice(0, 2);
+    const summary = extraReadings.length ? `${primary.summary} · ${extraReadings.join(' · ')}` : primary.summary;
+    return { primary, members: ordered, health: worst.health, sources, summary, age_s: Math.min(...ordered.map((m) => m.age_s)) };
+  });
+}
+function linkedSiblings(nodes, node) {
+  if (!nodes || !node) return [node];
+  const allIds = new Set(nodes.map((n) => n.id.toLowerCase()));
+  const key = hostGroupKey(node.id, allIds);
+  return nodes.filter((n) => hostGroupKey(n.id, allIds) === key);
+}
+
 /* Nodes */
 MOUNT.nodes = (root) => {
   const search = h('input', { type: 'search', placeholder: 'Search nodes (press /)', 'aria-label': 'Search nodes', value: S.filter.q,
@@ -1017,22 +1058,27 @@ MOUNT.nodes = (root) => {
     h('label', { class: 'select-wrap' }, h('span', { class: 'sr', text: 'Sort' }), sort)), grid);
   function paint(d) {
     const groups = ['all', 'healthy', 'degraded', 'critical', 'unknown'];
-    const label = (n) => n.health === 'stale' || n.health === 'security alert' || n.health === 'offline' ? (n.health === 'stale' ? 'unknown' : 'critical') : n.health;
+    const label = (h_) => h_ === 'stale' || h_ === 'security alert' || h_ === 'offline' ? (h_ === 'stale' ? 'unknown' : 'critical') : h_;
+    const cards = groupNodes(d.nodes);
     chips.replaceChildren(...groups.map((g) => h('button', { class: 'chip', type: 'button', 'aria-pressed': String(S.filter.health === g),
       onclick: () => { S.filter.health = g; paint(S.data); } }, g === 'all' ? 'All' : g.charAt(0).toUpperCase() + g.slice(1),
-      h('span', { class: 'n', text: g === 'all' ? d.nodes.length : d.nodes.filter((n) => label(n) === g).length }))));
+      h('span', { class: 'n', text: g === 'all' ? cards.length : cards.filter((c) => label(c.health) === g).length }))));
     const q = S.filter.q.trim().toLowerCase();
-    let list = d.nodes.filter((n) => (S.filter.health === 'all' || label(n) === S.filter.health)
-      && (!q || `${n.id} ${n.source} ${n.summary}`.toLowerCase().includes(q)));
-    if (S.filter.sort === 'health') list = [...list].sort((a, b) => (RANK[a.health] ?? 4) - (RANK[b.health] ?? 4) || a.n - b.n);
-    if (S.filter.sort === 'name') list = [...list].sort((a, b) => a.id.localeCompare(b.id));
+    let list = cards.filter((c) => (S.filter.health === 'all' || label(c.health) === S.filter.health)
+      && (!q || c.members.some((n) => `${n.id} ${n.source} ${n.summary}`.toLowerCase().includes(q))));
+    if (S.filter.sort === 'health') list = [...list].sort((a, b) => (RANK[a.health] ?? 4) - (RANK[b.health] ?? 4) || a.primary.n - b.primary.n);
+    if (S.filter.sort === 'name') list = [...list].sort((a, b) => a.primary.id.localeCompare(b.primary.id));
     if (!list.length) { grid.replaceChildren(h('div', { class: 'card', style: { gridColumn: '1/-1' } }, empty('No nodes match', 'Clear the search or choose another filter.', 'search'))); return; }
-    grid.replaceChildren(...list.map((n) => h('button', { class: `node ${cls(n.health)}`, type: 'button', 'data-node': n.id, onclick: () => openNode(n.id),
-      'aria-label': `${n.id}, ${n.health}. ${n.summary}. ${n.source}, updated ${n.age_s} seconds ago` },
-      h('div', { class: 'top' }, h('div', { class: 'name' }, h('span', { class: 'idx', text: n.n }), n.id), pill(n.health)),
-      h('div', { class: 'sum', text: disp(n.summary) }),
-      sparkline(n.spark, HEALTH_COLOR[label(n)] || 'var(--accent)'),
-      h('div', { class: 'foot' }, h('span', { class: 'tag', text: n.source }), h('span', { text: `${n.age_s}s ago` })))));
+    grid.replaceChildren(...list.map((c) => {
+      const n = c.primary;
+      const idxText = c.members.length > 1 ? c.members.map((m) => m.n).join('+') : String(n.n);
+      return h('button', { class: `node ${cls(c.health)}`, type: 'button', 'data-node': n.id, onclick: () => openNode(n.id),
+        'aria-label': `${n.id}, ${c.health}. ${c.summary}. ${c.sources.join(', ')}, updated ${c.age_s} seconds ago` },
+        h('div', { class: 'top' }, h('div', { class: 'name' }, h('span', { class: 'idx', text: idxText }), n.id), pill(c.health)),
+        h('div', { class: 'sum', text: disp(c.summary) }),
+        sparkline(n.spark, HEALTH_COLOR[label(c.health)] || 'var(--accent)'),
+        h('div', { class: 'foot' }, h('span', { class: 'tags' }, ...c.sources.map((src) => h('span', { class: 'tag', text: src }))), h('span', { text: `${c.age_s}s ago` })));
+    }));
   }
   return { update: paint };
 };
@@ -1250,9 +1296,9 @@ MOUNT.gate = (root) => {
 
 /* Console */
 MOUNT.console = (root) => {
-  const input = h('input', { type: 'text', maxlength: 160, placeholder: 'status · check node 2 · why is node 7 critical?', 'aria-label': 'Ask the fleet', autocomplete: 'off' });
+  const input = h('input', { type: 'text', maxlength: 160, placeholder: 'status · why are my nodes degraded? · check pve · show vms', 'aria-label': 'Ask the fleet', autocomplete: 'off' });
   const feed = h('div'), picker = h('div', { class: 'nodepick' });
-  const quick = ['status', 'show offline nodes', 'show pending updates', 'show storage', 'show power', 'history', 'review', 'help'];
+  const quick = ['status', 'why are my nodes degraded?', 'show vms', 'show offline nodes', 'show pending updates', 'show storage', 'show power', 'history', 'review', 'help'];
   const form = h('form', { class: 'form', onsubmit: (e) => { e.preventDefault(); ask(input.value); } },
     h('div', { class: 'field' }, h('label', { for: 'c-in', text: 'Ask' }), input),
     h('div', { class: 'chips' }, quick.map((q) => h('button', { class: 'chip', type: 'button', text: q, onclick: () => ask(q) }))));
@@ -1264,7 +1310,7 @@ MOUNT.console = (root) => {
   } }, 'Preview update');
   root.append(h('div', { class: 'split' },
     h('div', { class: 'grid', style: { alignContent: 'start' } },
-      h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Operator prompt' })), form),
+      h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Operator prompt' }), h('span', { class: 'sub', text: 'Deterministic local parser (0 LLM calls)' })), form),
       h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Update preview' }), h('span', { class: 'sub', text: 'Pick nodes, then preview. Nothing is queued.' })),
         h('div', { class: 'form' }, picker, h('div', {}, previewBtn)))),
     h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Responses' })), feed)));
@@ -1334,16 +1380,21 @@ function openNode(id) {
   dr.focus?.();
 }
 function closeNode() {
-  S.sel = null; $('#scrim').hidden = true;
-  const dr = $('#drawer'); dr.classList.remove('open'); dr.setAttribute('aria-hidden', 'true');
+  S.sel = null;
+  drawerBuilt = null;
+  $('#scrim').hidden = true;
+  const dr = $('#drawer');
   const back = drawerOpener && document.querySelector(`[data-node="${CSS.escape(drawerOpener)}"]`);
   (back || $('#view')).focus({ preventScroll: true });
+  dr.classList.remove('open');
+  dr.setAttribute('aria-hidden', 'true');
   drawerOpener = null;
 }
 let drawerBuilt = null;
 async function updateDrawer(force) {
   const dr = $('#drawer'), node = S.data && S.data.nodes.find((n) => n.id === S.sel);
   if (!node) { if (S.data) closeNode(); return; }
+  const siblings = linkedSiblings(S.data.nodes, node);
   if (drawerBuilt !== S.sel || force) {
     drawerBuilt = S.sel;
     const g = {};
@@ -1352,10 +1403,19 @@ async function updateDrawer(force) {
     const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Graph range' }, [[5, '5m'], [15, '15m'], [60, '1h'], [360, '6h'], [1440, '24h']].map(([m, l]) =>
       h('button', { type: 'button', text: l, 'data-r': m, 'aria-pressed': String(S.histRange === m),
         onclick: () => { S.histRange = m; S.histAt = 0; seg.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(+b.dataset.r === m))); loadHist(); } })));
+    const sibSwitcher = siblings.length > 1
+      ? h('div', { class: 'seg', role: 'group', 'aria-label': 'Linked targets on this host', style: { marginTop: '8px' } },
+        siblings.map((m) => h('button', {
+          type: 'button', text: `${m.id} (${m.source})`, 'aria-pressed': String(m.id === node.id),
+          onclick: () => { S.sel = m.id; S.hist = null; S.histAt = 0; S.inspect = null; updateDrawer(true); },
+        })))
+      : null;
     const refs = { head: h('div'), facts: h('div', { class: 'facts' }), sys: h('div', { class: 'card' }), faults: h('div'), gauges: g, charts: h('div', { class: 'grid g-2' }), inspect: h('div') };
     drawerRefs = refs;
     dr.replaceChildren(
-      h('div', { class: 'drawer-h' }, refs.head, h('button', { class: 'btn ghost icon-only', type: 'button', 'aria-label': 'Close', onclick: closeNode }, icon('x', 20))),
+      h('div', { class: 'drawer-h' }, h('div', { class: 'grow' }, refs.head, sibSwitcher),
+        h('button', { class: 'btn ghost icon-only', type: 'button', 'aria-label': 'Close', 'data-close-drawer': '1',
+          onclick: (e) => { e.stopPropagation(); closeNode(); } }, icon('x', 20))),
       h('div', { class: 'drawer-b' }, refs.facts, refs.faults, refs.sys,
         Object.keys(g).length ? h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Live readings' })), gaugeBox) : null,
         h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'History' }), seg), refs.charts),
@@ -1368,9 +1428,17 @@ async function updateDrawer(force) {
   r.head.replaceChildren(h('h2', {}, node.id, pill(node.health)), h('p', { class: 'sub', style: { color: 'var(--muted)', marginTop: '4px' }, text: `${node.source} · node ${node.n} · seen ${node.age_s}s ago` }));
   r.facts.replaceChildren(...[['Maintenance', node.maintenance], ['Pending updates', node.updates === null ? '—' : String(node.updates)], ['Source', node.source]]
     .map(([k, v]) => h('div', { class: 'fact' }, h('span', { text: k }), h('b', { text: v }))));
-  r.sys.hidden = !(node.facts && node.facts.length);
-  r.sys.replaceChildren(...(r.sys.hidden ? [] : [h('div', { class: 'card-h' }, h('div', {}, h('h2', { text: 'System details' }), h('p', { class: 'sub', text: 'From the operating system plugin. Shown in the units chosen in Settings.' }))),
-    h('dl', { class: 'sysfacts' }, node.facts.flatMap((f) => [h('dt', { text: f.label }), h('dd', { text: CS.fact(f, S.prefs) })]))]));
+  const combinedFacts = [...(node.facts || [])];
+  const seenKeys = new Set(combinedFacts.map((f) => f.key));
+  for (const sib of siblings) {
+    if (sib.id === node.id) continue;
+    for (const f of (sib.facts || [])) {
+      if (!seenKeys.has(f.key)) { seenKeys.add(f.key); combinedFacts.push(f); }
+    }
+  }
+  r.sys.hidden = !combinedFacts.length;
+  r.sys.replaceChildren(...(r.sys.hidden ? [] : [h('div', { class: 'card-h' }, h('div', {}, h('h2', { text: 'System details' }), h('p', { class: 'sub', text: 'Live host, VM/LXC, storage and hardware facts. Shown in the units chosen in Settings.' }))),
+    h('dl', { class: 'sysfacts' }, combinedFacts.flatMap((f) => [h('dt', { text: f.label }), h('dd', { text: CS.fact(f, S.prefs) })]))]));
   r.faults.replaceChildren(...(node.faults.length ? node.faults.map((x) => h('div', { class: 'fault' }, icon('alert', 17), x))
     : node.health === 'healthy' ? [] : [h('div', { class: 'callout' }, icon('info', 16), node.summary)]));
   for (const [key, gg] of Object.entries(r.gauges)) gg.set(node.metrics[key] ?? null, key === 'power_watts' && node.metrics[key] > 600 ? niceMax(node.metrics[key] * 1.25) : undefined);
@@ -1424,6 +1492,9 @@ document.addEventListener('keydown', (e) => {
 });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 $('#scrim').addEventListener('click', closeNode);
+$('#drawer').addEventListener('click', (e) => {
+  if (e.target && e.target.closest && e.target.closest('[data-close-drawer]')) closeNode();
+});
 $('#poll').addEventListener('click', pollNow);
 $('#poll-ic').append(icon('refresh', 17));
 $('#theme').addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
