@@ -30,7 +30,7 @@ from clawops.generic import GenericAdapter
 from clawops.osinfo.adapter import OsInfoAdapter
 from clawops.probe.client import RemoteNodeAdapter
 from clawops.safe_which import which as safe_which
-from clawops.scrubber import redact_text, scrub_logs
+from clawops.scrubber import redact_log_lines, redact_text, scrub_logs
 from clawops.store import StateStore
 from clawops.osinfo.textsafe import clean_text
 from clawops.triage.worker import Tier1TriageWorker, TriageBrief
@@ -243,8 +243,12 @@ class CollectorEngine:
         ):
             logger.warning("Refusing non-Discord webhook URL for %s notification", target_id)
             return
-        safe_cause, _ = redact_text(brief.root_cause_hypothesis[:400], self.config.redaction)
-        safe_action, _ = redact_text(brief.recommended_action[:400], self.config.redaction)
+        cause, action = brief.root_cause_hypothesis, brief.recommended_action
+        if brief.injection_detected:             # never repeat words an attacker may have steered (the GUI and TUI hide them too)
+            cause = "This device's data contained text that looks like instructions to an AI. Its content is withheld."
+            action = "Review the device and its logs locally before acting on anything they say."
+        safe_cause, _ = redact_text(cause[:400], self.config.redaction)
+        safe_action, _ = redact_text(action[:400], self.config.redaction)
         # Text that came from a device or a model is shown as plain text: no links, formatting or quoting tricks.
         safe_cause, safe_action = _plain_markdown(safe_cause), _plain_markdown(safe_action)
         target_id = _plain_markdown(str(target_id)[:80])
@@ -290,7 +294,7 @@ class CollectorEngine:
         health.source = _clean_text(health.source, 40) or "unknown"
         health.summary = redact_text(_clean_text(health.summary, 2000), cfg)[0][:1000]
         raw_logs = [_clean_text(x, 600) for x in list(health.logs)[:MAX_SCANNED_LOG_LINES]]
-        health.logs = [redact_text(x, cfg)[0][:300] for x in raw_logs[:40]]
+        health.logs = [text[:300] for text, _ in redact_log_lines(raw_logs[:40], cfg)]
         texts = [health.summary, *raw_logs]             # every line is checked, not only the ones that are kept
         metrics: dict = {}
         for key, value in list(health.metrics.items())[:100]:

@@ -204,6 +204,7 @@ class RemoteNodeConfig(_Strict):
     name: str
     url: str
     token_env: str = "CLAWOPS_NODE_TOKEN"
+    maintenance_token_env: str = ""        # only for `clawops cleanup`, when the node has a separate maintenance token
     verify_tls: bool = False
     allowlisted_services: list[str] = Field(default_factory=list)
 
@@ -221,6 +222,11 @@ class RemoteNodeConfig(_Strict):
         # CLAWOPS_NODE_TOKEN stays valid because it is the documented default for a single node you set up by hand;
         # discovery never generates it.
         return _credential_variable(value, allow_shared=True)
+
+    @field_validator("maintenance_token_env")
+    @classmethod
+    def _own_maintenance_variable(cls, value: str) -> str:
+        return _credential_variable(value) if value.strip() else ""
 
     @field_validator("url")
     @classmethod

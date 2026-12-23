@@ -32,7 +32,7 @@ from clawops.cleanup import (
     execute_local_cleanup_action,
     validate_cleanup_actions,
 )
-from clawops.scrubber import redact_text
+from clawops.scrubber import redact_log_lines, redact_text
 from clawops.usb_ups import scan_sysfs_usb_ups
 
 logger = logging.getLogger("clawops.node_agent")
@@ -756,7 +756,7 @@ def create_node_agent_app(
         except Exception as exc:  # noqa: BLE001
             logger.error("node=%s action=diagnose unit=%s err=%s", cfg.node_name, clean_unit, redact_text(str(exc))[0])
             raise HTTPException(status_code=500, detail="diagnose failed") from None
-        redacted_lines = [redact_text(line)[0] for line in raw_lines[:40]]
+        redacted_lines = [text for text, _ in redact_log_lines(raw_lines[:40])]
         return {
             "node": cfg.node_name,
             "unit": clean_unit,

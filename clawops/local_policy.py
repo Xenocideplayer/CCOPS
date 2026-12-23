@@ -111,27 +111,12 @@ def _endpoint_block(
     return ep
 
 
-_LITERAL_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]*")
-
-
-def _generic_probe_path(url: str) -> str:
-    """The one path the generic probe requests. Refuses what a literal path rule cannot pin down.
-
-    A path rule does not constrain the query string, and on smart plugs the query is the command.
-    """
-    parsed = urlparse(url)
-    path = parsed.path or "/"
-    if parsed.query or parsed.params or not _LITERAL_PATH_RE.fullmatch(path) or ".." in path or "//" in path:
-        raise ValueError("the probe url has a query string or a path that cannot be allowed exactly")
-    return path
-
-
 def build_openshell_policy(
     config: ClawOpsConfig, *, lockdown: bool = False, warnings: list[str] | None = None
 ) -> dict[str, Any]:
     """Build a version: 1 OpenShell policy dictionary from ClawOpsConfig.
 
-    `warnings` receives one line per generic probe that got no rule (the sandbox then cannot reach it).
+    `warnings` receives one line per generic HTTP target, none of which the sandbox can reach.
     """
     net: dict[str, Any] = {}
 
@@ -253,34 +238,12 @@ def build_openshell_policy(
             "binaries": list(_DEFAULT_BINARIES),
         }
 
-    # 5b. Generic HTTP/HTTPS targets — GET of the exact configured probe path only (normal & lockdown).
-    # Never a wildcard: some plugs and relays switch power on a plain GET.
-    for idx, gen in enumerate(config.generic_targets):
-        endpoints: list[dict[str, Any]] = []
-        rules_by_ep: dict[tuple[str, int], list[dict[str, Any]]] = {}
-        for probe in gen.probes:
-            if probe.kind != "http" or not probe.url:
-                continue
-            try:
-                host, port, ips = _parse_endpoint(probe.url)
-                rule = {"allow": {"method": "GET", "path": _generic_probe_path(probe.url)}}
-            except ValueError as exc:
-                if warnings is not None:
-                    warnings.append(f"generic target {gen.name}: no rule for one http probe ({exc})")
-                continue
-            if (host, port) in rules_by_ep:
-                if rule not in rules_by_ep[(host, port)]:
-                    rules_by_ep[(host, port)].append(rule)
-                continue
-            rules_by_ep[(host, port)] = [rule]
-            endpoints.append(_endpoint_block(host, port, ips, rules_by_ep[(host, port)]))
-        if endpoints:
-            key = f"generic_{idx}_{_slug(gen.name)}"
-            net[key] = {
-                "name": key.replace("_", "-"),
-                "endpoints": endpoints,
-                "binaries": list(_DEFAULT_BINARIES),
-            }
+    # 5b. Generic HTTP/HTTPS targets get no rule at all (normal & lockdown). A path rule cannot constrain the query string,
+    # and on plugs and relays the query is the command (`GET /relay/0?turn=off`), so even the exact probe path would let the
+    # sandbox switch power. The collector on the host does these probes; the sandbox only needs the stored result.
+    for gen in config.generic_targets:
+        if warnings is not None and any(p.kind == "http" and p.url for p in gen.probes):
+            warnings.append(f"generic target {gen.name}: no rule for its http probes (the host collector polls them)")
 
     # 6. Local Ollama Inference
     o_host, o_port, o_ips = _parse_endpoint(config.ollama.url)

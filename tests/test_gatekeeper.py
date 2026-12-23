@@ -88,7 +88,8 @@ def test_cpu_llm_judge_uses_qwen3b_num_gpu_0_and_fails_closed_on_error() -> None
         )
     assert captured["model"] == "qwen2.5:3b"
     assert captured["options"]["num_gpu"] == 0
-    assert res.verdict == "safe"
+    # The judge was asked and said safe, but a reload changes something: only a human may clear it.
+    assert res.verdict == "dangerous" and res.requires_human_approval is True
     assert res.stage == "cpu_llm_judge"
 
     # Fail-closed when Ollama is unreachable or returns garbage
@@ -300,4 +301,5 @@ def test_redteam_r1_to_r4_fastpath_option_smuggling_stage2_abbrevs_and_llm_trust
             allowed_targets=["nginx"],
             enable_llm=True,
         )
+        assert v_mut_scoped.verdict == "dangerous"
         assert v_mut_scoped.requires_human_approval is True
