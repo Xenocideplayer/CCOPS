@@ -56,7 +56,8 @@ SENSITIVE_INTERNAL_PORTS: frozenset[int] = frozenset(
     }
 )
 
-UNTRUSTED_ZONES: frozenset[str] = frozenset({"wan", "guest", "iot"})
+VALID_ZONES: frozenset[str] = frozenset({"wan", "guest", "iot", "dmz", "apps", "data", "lan", "mgmt"})
+UNTRUSTED_ZONES: frozenset[str] = frozenset({"wan", "guest", "iot", "dmz"})
 PRIVILEGED_ZONES: frozenset[str] = frozenset({"mgmt", "data"})
 VALID_ACTIONS: frozenset[str] = frozenset({"allow", "deny", "drop", "reject"})
 VALID_PROTOCOLS: frozenset[str] = frozenset({"tcp", "udp", "icmp", "any"})
@@ -69,6 +70,10 @@ class VlanDefinition:
     name: str
     zone: ZoneTrust
     subnet_label: str  # symbolic label (e.g. "vlan-20-apps") — no real private IPs needed
+
+    def __post_init__(self) -> None:
+        if self.zone not in VALID_ZONES:
+            raise ValueError(f"Unknown VLAN zone {self.zone!r}; expected one of {sorted(VALID_ZONES)}")
 
 
 @dataclass
@@ -136,6 +141,12 @@ class MockNetworkController:
 
         src = self.vlans[rule.source_vlan]
         dst = self.vlans[rule.dest_vlan]
+        if src.zone not in VALID_ZONES or dst.zone not in VALID_ZONES:
+            return PolicyDecision(
+                rule_id=plain(rule.rule_id, 48),
+                verdict="out_of_scope",
+                reasons=[f"Unrecognized VLAN zone(s): src={src.zone!r}, dst={dst.zone!r} (fail-closed)."],
+            )
 
         if action == "allow":
             # Invariant 1: Untrusted zones (WAN, IoT, Guest) can NEVER reach Management or Data VLANs

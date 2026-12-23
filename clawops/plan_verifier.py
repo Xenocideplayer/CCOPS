@@ -780,10 +780,22 @@ def _call_ollama_reviewer(
             http.close()
 
 
+_LOCAL_AUTHORS = frozenset({"operator", "local-operator", "human"})
+
+
+def _declares_external_author(plan: ExecutionPlan) -> bool:
+    """True when the plan itself names an author other than the local operator. A plan that names nobody relies on
+    the caller's external-AI option; a plan that claims a local author never switches that option off."""
+    return "author_model" in plan.model_fields_set and plan.author_model.strip().lower() not in _LOCAL_AUTHORS
+
+
 def _missing_approvals(primary: ModelReview | None, second: ModelReview | None, needs_14b: bool) -> list[str]:
     """Why the model layers do not add up to an approval (empty when every required layer approved)."""
     if primary is None:
-        return ["Model review was skipped; only the deterministic Stage-0 checks ran."]
+        skipped = ["Model review was skipped; only the deterministic Stage-0 checks ran."]
+        if needs_14b:
+            skipped.append("This plan requires a 14B second opinion, and none ran.")
+        return skipped
     out: list[str] = []
     if not primary.ran:
         out.append(f"3B plan reviewer was unavailable ({primary.rationale}); the plan was not reviewed by it.")
@@ -824,12 +836,13 @@ def verify_execution_plan(
     )
 
     # Determine whether 14B secondary opinion is required:
-    # - Always when a user brings their own external AI (external_ai_author=True)
+    # - Always when a user brings their own external AI (external_ai_author=True, or the plan names such an author)
     # - Always when provisioning VMs/LXCs or wiring multi-service connectivity
     # - Always when forced or requested by 3B
     needs_14b = (
         force_second_opinion
         or plan.external_ai_author
+        or _declares_external_author(plan)
         or any(st.action_type == "clone_template" for st in plan.steps)
         or bool(plan.all_connections())
     )

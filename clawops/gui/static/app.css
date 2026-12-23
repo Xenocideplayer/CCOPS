@@ -131,7 +131,7 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
 .kpi .label{color:var(--muted);font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.6px}
 .kpi .value{font-size:30px;font-weight:720;letter-spacing:-.5px;line-height:1.1}
 .kpi .note{color:var(--muted);font-size:12.5px}
-.kpi .row{display:flex;align-items:center;gap:14px}
+.kpi .row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .kpi .accent-bar{position:absolute;inset:0 auto 0 0;width:4px;background:var(--unk)}
 .kpi.ok .accent-bar{background:var(--ok)}.kpi.warn .accent-bar{background:var(--warn)}.kpi.bad .accent-bar{background:var(--bad)}
 .legend{display:flex;flex-direction:column;gap:4px;font-size:12.5px}
@@ -202,9 +202,9 @@ input::placeholder,textarea::placeholder{color:var(--faint)}
 
 /* lists and tables */
 .list{display:flex;flex-direction:column}
-.item{display:flex;align-items:flex-start;gap:12px;padding:11px 0;border-bottom:1px solid var(--border)}
+.item{display:flex;align-items:flex-start;gap:8px 12px;flex-wrap:wrap;padding:11px 0;border-bottom:1px solid var(--border)}
 .item:last-child{border-bottom:0}
-.item .grow{flex:1;min-width:0}
+.item .grow{flex:1 1 140px;min-width:0}
 .item .t1{font-weight:620;overflow:hidden;text-overflow:ellipsis}
 .item .t2{color:var(--muted);font-size:12.5px;margin-top:1px;overflow-wrap:anywhere}
 .item .when{color:var(--faint);font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
