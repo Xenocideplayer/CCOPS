@@ -32,7 +32,7 @@ from clawops.gatekeeper import CommandSafetyGate
 from clawops.scrubber import redact_text
 from clawops.store import StateStore
 from clawops import fleetview
-from clawops.approvals import ApprovalQueue
+from clawops.approvals import ApprovalError, ApprovalQueue
 from clawops.fleetview import CHART_METRICS, HEALTH_ORDER, safe_text as clean
 from clawops.tui import HELP, Fleet, _number, answer
 
@@ -75,6 +75,8 @@ class GateRequest(BaseModel):
     wan2: bool = False
     ups_battery: bool = False
     use_llm: bool = False
+    request_approval: bool = False
+    target: str = Field(default="operator", min_length=1, max_length=80)
 
 
 class ScenarioRequest(BaseModel):
@@ -88,6 +90,7 @@ class PlanVerifyRequest(BaseModel):
     user_request: str = Field(min_length=1, max_length=500)
     external_ai: bool = True
     use_llm: bool = False
+    request_approval: bool = False
 
 
 class CleanupDryRunRequest(BaseModel):
@@ -523,11 +526,23 @@ def create_app(
         )
         # Same rule as the CLI: never persist operator text, scope or model prose.
         store.record_action("operator", "gate", verdict.verdict, {"stage": verdict.stage})
+        approval_id: str | None = None
+        if body.request_approval and verdict.verdict in ("dangerous", "out_of_scope"):
+            if not state.approvals_enabled:
+                raise HTTPException(403, "Approvals are disabled for this session.")
+            try:
+                queued = state.approvals.request(
+                    body.command, body.scope, body.target, verdict.verdict, verdict.stage, verdict.reason,
+                )
+                approval_id = queued["id"]
+            except ApprovalError as exc:
+                raise HTTPException(400, clean(config, exc, 240)) from None
         return {
             "verdict": verdict.verdict, "stage": verdict.stage,
             "reason": clean(config, verdict.reason, 300), "model": clean(config, verdict.model, 60),
             "matched_rules": [clean(config, r, 60) for r in verdict.matched_rules],
             "requires_human_approval": verdict.requires_human_approval,
+            "approval_id": approval_id,
             "llm_used": body.use_llm and state.demo is None,
             "executed": False,
         }
@@ -574,6 +589,35 @@ def create_app(
             },
         )
         data = asdict(res)
+        approval_id: str | None = None
+        if (
+            body.request_approval
+            and res.verdict == "ready_for_human_approval"
+            and not res.stage0_blockers
+        ):
+            if not state.approvals_enabled:
+                raise HTTPException(403, "Approvals are disabled for this session.")
+            targets = sorted({s.target for s in plan.steps if s.target})[:4]
+            pkgs = sorted({p for s in plan.steps for p in s.packages})[:6]
+            first_target = targets[0] if targets else "operator"
+            plan_summary = (
+                f"plan: {plan.goal[:180]} | steps={len(plan.steps)}"
+                + (f" | targets={','.join(targets)}" if targets else "")
+                + (f" | packages={','.join(pkgs)}" if pkgs else "")
+            )[:480]
+            try:
+                queued = state.approvals.request(
+                    plan_summary,
+                    body.user_request[:190],
+                    first_target[:75],
+                    "out_of_scope",
+                    "plan_verifier",
+                    f"Verified plan ({res.verdict}) awaiting human approval",
+                )
+                approval_id = queued["id"]
+            except ApprovalError as exc:
+                raise HTTPException(400, clean(config, exc, 240)) from None
+        data["approval_id"] = approval_id
         data["executed"] = False
         return data
 

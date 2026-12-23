@@ -1183,12 +1183,15 @@ MOUNT.gate = (root) => {
   const pLlm = h('input', { type: 'checkbox' });
   const pOut = h('div', { class: 'list', style: { marginTop: '12px' } });
   const pBtn = h('button', { class: 'btn primary', type: 'button', onclick: () => runPlan() }, 'Verify plan');
-  async function runPlan() {
+  async function runPlan(requestApproval = false) {
     if (!pReq.value.trim() || !pTxt.value.trim()) { toast('Enter both user request and plan YAML/JSON.', 'warn'); return; }
     pBtn.disabled = true;
     pBtn.textContent = pLlm.checked ? 'Verifying (3B + 14B)…' : 'Verifying…';
     try {
-      const r = await api('/api/verify-plan', { user_request: pReq.value.trim(), plan_text: pTxt.value, external_ai: pExt.checked, use_llm: pLlm.checked });
+      const r = await api('/api/verify-plan', {
+        user_request: pReq.value.trim(), plan_text: pTxt.value,
+        external_ai: pExt.checked, use_llm: pLlm.checked, request_approval: Boolean(requestApproval),
+      });
       const tone = r.verdict === 'ready_for_human_approval' ? 'healthy' : r.verdict === 'needs_revision' ? 'degraded' : 'critical';
       const rows = [
         h('div', { class: 'item' }, pill(r.verdict, tone, true), h('div', { class: 'grow' },
@@ -1205,6 +1208,15 @@ MOUNT.gate = (root) => {
       for (const d of (r.unforeseen_dependencies || [])) rows.push(h('div', { class: 'callout', text: `Unforeseen dependency: ${d}` }));
       if (r.primary_review) rows.push(h('div', { class: 'sub', text: `3B (${r.primary_review.model}): ${r.primary_review.verdict} — ${r.primary_review.rationale}` }));
       if (r.second_opinion_review) rows.push(h('div', { class: 'sub', text: `14B (${r.second_opinion_review.model}): ${r.second_opinion_review.verdict} — ${r.second_opinion_review.rationale}` }));
+      if (r.approval_id) {
+        rows.push(h('div', { class: 'callout' }, icon('check', 16),
+          h('span', { text: `Queued for human approval (ref ${r.approval_id}). Open Approvals to approve or deny.` }),
+          h('button', { class: 'btn small', type: 'button', text: 'Open Approvals', onclick: () => go('approvals') })));
+        toast(`Plan queued for human approval (ref ${r.approval_id}).`);
+      } else if (r.verdict === 'ready_for_human_approval' && !(r.stage0_blockers || []).length) {
+        rows.push(h('div', { class: 'row', style: { marginTop: '8px' } },
+          h('button', { class: 'btn', type: 'button', text: 'Queue plan for human approval', onclick: () => runPlan(true) })));
+      }
       pOut.replaceChildren(...rows);
       refresh();
     } catch (e) { toast(e.message, 'bad'); }
@@ -1266,17 +1278,27 @@ MOUNT.gate = (root) => {
     result.replaceChildren(h('div', { class: 'big' }, h('div', { class: 'ic' }, icon('gate', 24)), h('div', {},
       h('h3', { text: 'Awaiting a command' }), h('p', { text: 'Enter a command on the left. The gate only classifies it.' }))), stageRow(null));
   }
-  async function submit() {
+  async function submit(requestApproval = false) {
     const command = f.command.value.trim();
     if (!command) { toast('Enter a command first.', 'warn'); f.command.focus(); return; }
     go_.disabled = true;
     try {
       const r = await api('/api/gate', { command, scope: f.scope.value.trim() || 'unspecified',
         allow_targets: f.allow.value.split(',').map((x) => x.trim()).filter(Boolean),
-        wan2: f.wan2.checked, ups_battery: f.ups.checked, use_llm: f.llm.checked });
+        wan2: f.wan2.checked, ups_battery: f.ups.checked, use_llm: f.llm.checked,
+        request_approval: Boolean(requestApproval) });
       result.className = 'verdict';
       const word = { safe: 'Safe', dangerous: 'Dangerous', out_of_scope: 'Out of scope' }[r.verdict] || r.verdict;
       const ic = r.verdict === 'safe' ? 'check' : r.verdict === 'dangerous' ? 'ban' : 'scope';
+      const queueRow = r.approval_id
+        ? h('div', { class: 'callout' }, icon('check', 16),
+          h('span', { text: `Queued for human approval (ref ${r.approval_id}). Open Approvals to approve or deny.` }),
+          h('button', { class: 'btn small', type: 'button', text: 'Open Approvals', onclick: () => go('approvals') }))
+        : r.verdict !== 'safe'
+          ? h('div', { class: 'row', style: { marginTop: '8px' } },
+            h('button', { class: 'btn', type: 'button', text: 'Queue for human approval', onclick: () => submit(true) }))
+          : null;
+      if (r.approval_id) toast(`Queued for human approval (ref ${r.approval_id}).`);
       result.replaceChildren(
         h('div', { class: `big ${r.verdict}` }, h('div', { class: 'ic' }, icon(ic, 26)), h('div', {}, h('h3', { text: word }),
           h('p', { text: r.verdict === 'safe' ? 'Classified as safe. Still not executed.' : 'Blocked. A human must review this locally.' }))),
@@ -1284,7 +1306,8 @@ MOUNT.gate = (root) => {
         h('div', { class: 'field' }, h('span', { class: 'lab', text: 'Reason' }), h('div', { class: 'codebox', text: r.reason })),
         r.matched_rules.length ? h('div', { class: 'field' }, h('span', { class: 'lab', text: 'Matched rules' }),
           h('div', { class: 'chips' }, r.matched_rules.map((m) => h('span', { class: 'tag mono', text: m })))) : null,
-        h('div', { class: 'callout' }, icon('info', 16), h('span', { text: 'Classification only. No command was run and no approval is possible from this page.' })));
+        queueRow,
+        h('div', { class: 'callout' }, icon('info', 16), h('span', { text: 'Classification only. Nothing is executed from the browser.' })));
       S.gateLog.unshift({ command, verdict: r.verdict, ts: Date.now() / 1000 });
       S.gateLog = S.gateLog.slice(0, 8);
       log.replaceChildren(...S.gateLog.map((g) => h('div', { class: 'item' }, pill(g.verdict), h('div', { class: 'grow' },
