@@ -117,7 +117,7 @@ class NodeAgentPolicy:
     allowlisted_services: set[str] = field(default_factory=lambda: {"nginx", "caddy"})
     allowlisted_upgrades: set[str] = field(default_factory=lambda: {"canary-app"})
     allowlisted_packages: set[str] = field(default_factory=lambda: {"htop", "jq", "btop", "ripgrep"})
-    allowlisted_cleanups: set[str] = field(default_factory=lambda: {"journal_vacuum", "pkg_cache", "tmp_prune"})
+    allowlisted_cleanups: set[str] = field(default_factory=set)      # deleting is opt-in: CLAWOPS_NODE_CLEANUP_ACTIONS
     bearer_token: str | None = None
     # Optional separate token for /v1/maintenance/* so read-only monitoring cannot trigger mutations
     maintenance_token: str | None = None
@@ -848,11 +848,17 @@ def main() -> None:
         for p in os.environ.get("CLAWOPS_NODE_PACKAGES", "htop,jq,btop,ripgrep").split(",")
         if p.strip()
     }
+    cleanups = [c.strip() for c in os.environ.get("CLAWOPS_NODE_CLEANUP_ACTIONS", "").split(",") if c.strip()]
+    try:
+        cleanups = validate_cleanup_actions(cleanups) if cleanups else []
+    except ValueError as exc:
+        raise SystemExit(f"CLAWOPS_NODE_CLEANUP_ACTIONS: {exc}") from None
     policy = NodeAgentPolicy(
         node_name=os.environ.get("CLAWOPS_NODE_NAME", "staging-node"),
         allowlisted_services=services,
         allowlisted_upgrades=upgrades,
         allowlisted_packages=packages,
+        allowlisted_cleanups=set(cleanups),
         bearer_token=token,
         maintenance_token=maint_token_raw or None,
         dry_run_default=os.environ.get("CLAWOPS_NODE_DRY_RUN", "0") == "1",

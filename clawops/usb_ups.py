@@ -1,13 +1,13 @@
-"""Multi-layer read-only USB & network UPS discovery.
+"""Read-only USB UPS discovery.
 
-Supports four complementary, strictly read-only detection layers so ClawOps can find a
-UPS whether it is already served over NUT/apcupsd or simply plugged into a server's USB port:
+Two strictly read-only detection layers find a UPS plugged into a server's USB port:
 
 1. Local / edge Linux sysfs scan (`/sys/bus/usb/devices`) — zero privileges, zero subprocess.
-2. Network NUT `upsd` probe (TCP 3493, `LIST UPS`).
-3. Network `apcupsd` NIS probe (TCP 3551, read-only status header).
-4. Proxmox VE guest `usb*` passthrough VID matching (works under read-only `PVEAuditor`)
+2. Proxmox VE guest `usb*` passthrough VID matching (works under read-only `PVEAuditor`)
    plus opportunistic `/nodes/{node}/hardware/usb` parsing when permitted.
+
+`probe_nut_server()` and `probe_apcupsd()` are standalone helpers. No command calls them yet, so a UPS
+that is only served over the network by NUT or apcupsd is NOT found by this module.
 
 All untrusted device strings (manufacturer, product, UPS description) are stripped of
 control characters and bounded in length via `plain()`.

@@ -137,6 +137,7 @@ class ProxmoxClusterTopology:
     seed_url: str
     cluster_name: str = ""
     quorate: bool | None = None
+    standalone: bool = False  # status answered with one node and no cluster entry: quorum does not apply
     nodes: list[ProxmoxClusterNode] = field(default_factory=list)
     guests: list[ProxmoxGuest] = field(default_factory=list)
     templates: list[ProxmoxGuest] = field(default_factory=list)
@@ -766,6 +767,8 @@ def query_proxmox_cluster_topology(
                         node_id=int(item.get("nodeid") or 0),
                     )
                     nodes_by_name[nname] = node_obj
+            items = body.get("data", []) if isinstance(body, dict) else []
+            topo.standalone = [str(i.get("type", "")).lower() for i in items if isinstance(i, dict)] == ["node"]
 
         # 2. Cluster resources: ALL nodes, QEMU VMs, LXCs, and OS templates across the datacenter
         r_res = http.get("/api2/json/cluster/resources", headers=hdrs)

@@ -150,6 +150,7 @@ Global option: `--config PATH` goes **before** the subcommand, for example `uv r
 | `update-canary --version V [--target T] [--verify-seconds S]` | Dual-WAN-gated canary update with automatic rollback. Exit 2 if refused. | Writes to the canary target |
 | `rollback-canary [--target T] [--snapshot-id ID]` | Roll back an allowlisted canary. | Writes to the canary target |
 | `self-update [--repo-url U] [--branch B] [--dry-run]` | Atomic in-place update with policy lint and rollback. Exit 1 if it failed or rolled back. | No (changes the install only) |
+| `cleanup [--actions LIST] [--max-age-days N] [--apply --approve] [--record-dir DIR] [--no-anonymize-hosts] [--json]` | Measure what a cleanup would free (dry run by default). A live action runs only if the target is allowlisted, the WAN, UPS and quorum states of configured targets are known and good, and the command gate calls it `safe`; otherwise it is recorded as `blocked`. The gate currently calls none of the cleanup commands safe. Only the `--record-dir` files are scrubbed; console and `--json` output show real names. | Read-only unless an action passes all of the above |
 | `doctor [--policy PATH] [--offline] [--json]` | Check config, devices, credential variable names (never values), tools and reachability. Exit 1 on any `FAIL`. | Plain TCP connects to your own targets |
 | `sandbox-feed`, `sandbox-query` | Synthetic simulator for the OpenClaw sandbox demo only. Not part of live monitoring. | No |
 | `clawops-node` | The remote node daemon for Linux (separate entry point). | Local to that host |
@@ -208,7 +209,8 @@ uv run clawops-node
 | `CLAWOPS_NODE_SERVICES` | `nginx,caddy` | Units that may be diagnosed or restarted. |
 | `CLAWOPS_NODE_PACKAGES` | `htop,jq,btop,ripgrep` | Packages that may be installed. |
 | `CLAWOPS_NODE_UPGRADES` | `canary-app,htop,jq` | Targets that may be upgraded. |
-| `CLAWOPS_NODE_DRY_RUN` | `0` | `1` makes every install a dry run. |
+| `CLAWOPS_NODE_CLEANUP_ACTIONS` | empty (none) | Cleanup actions this node accepts: any of `journal_vacuum,pkg_cache,tmp_prune,docker_dangling`. With it empty, `/v1/maintenance/cleanup` answers 403, dry runs included. |
+| `CLAWOPS_NODE_DRY_RUN` | `0` | `1` makes every install and cleanup a dry run. |
 
 **Separate maintenance token (opt-in).** When `CLAWOPS_NODE_MAINTENANCE_TOKEN` is unset, `CLAWOPS_NODE_TOKEN` opens every endpoint, so the token used for monitoring can also restart services and install or upgrade packages. When it is set to a different value, `POST /v1/maintenance/*` accepts only the maintenance token and answers 401 to `CLAWOPS_NODE_TOKEN`; the `GET` endpoints accept either token. The daemon refuses to start if it is set but shorter than 16 characters. Give the collector only `CLAWOPS_NODE_TOKEN`: it just reads `/v1/health`.
 

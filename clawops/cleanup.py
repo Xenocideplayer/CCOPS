@@ -1,29 +1,38 @@
 """Staged, fail-closed Datacenter Cleanup Orchestrator & Auto-Scrubbed Demo Recorder.
 
-Design principles (safety-first, canary-first, zero-PII export):
+Design principles (safety-first, canary-first, scrubbed export):
 1. DRY-RUN BY DEFAULT: `run_datacenter_cleanup()` never deletes anything unless BOTH
    `apply=True` AND `approved=True` are passed AND the target is explicitly listed in
    `config.allowlisted_mutable_targets`.
 2. PRE-FLIGHT SAFETY GATES: Live `--apply` is refused (fail-closed) if:
-   - Dual-WAN is on backup (`wan2_backup`)
+   - Dual-WAN is anything but `primary_healthy`
    - UPS is on battery or low battery
-   - Proxmox cluster has lost quorum (`quorate is False`)
+   - Proxmox cluster has lost quorum
+   - the state of a configured UniFi, UPS or Proxmox target could not be read
+   Each live action must also be judged `safe` by the command gate BEFORE it runs or is sent to
+   a node; any other verdict records it as `blocked` and nothing is executed.
 3. STRICTLY TYPED, NON-SHELL CLEANUP PRIMITIVES ONLY (`shell=False`):
-   - `journal_vacuum`: vacuum systemd journal older than N days / 200M cap
+   - `journal_vacuum`: vacuum systemd journal older than N days (age is the only limit)
    - `pkg_cache`: clean dnf/apt/apk package cache only
    - `tmp_prune`: prune regular stale files under `/tmp` & `/var/tmp` ONLY (never follows
      symlinks, never touches `/etc`, `/var/lib`, `/home`, sockets, or protected prefixes)
    - `docker_dangling`: prune ONLY dangling images & stale build cache — NEVER `docker volume prune`
 4. CANARY-FIRST & HALT-ON-DEGRADATION: Processes targets one at a time, checks health after
-   each target, and aborts remaining targets on the first failure/degradation.
+   each target, and aborts remaining targets on the first failure or regression (a node that was
+   already degraded and did not get worse is not a failure).
 5. MANDATORY SCRUBBED DEMO RECORDER: Every recorded timeline (`cleanup-timeline.jsonl`) and
-   Markdown report (`cleanup-report.md`) is scrubbed through `clawops.scrubber.redact_text()`
-   plus optional host anonymization, then verified against strict privacy-leak rules before
-   being marked `verified_clean=True`.
+   Markdown report (`cleanup-report.md`) has these replaced, and is refused if any is left:
+   every IPv4 and IPv6 literal, MAC addresses (with or without separators), serial numbers and
+   service tags that follow such a label, dotted hostnames under common or internal domains, and
+   the secret formats `clawops.scrubber.redact_text()` knows. Hosts and secrets named in the config
+   are replaced literally, and target names become aliases unless host anonymization is turned off.
+   NOT covered: bare names that are not in the config, user names and other free text. The console
+   and `--json` output of `clawops cleanup` is not anonymized at all.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -38,8 +47,9 @@ from urllib.parse import urlparse
 
 import httpx
 
+from clawops.adapters.unifi import WanState
 from clawops.config import ClawOpsConfig, RedactionConfig
-from clawops.gatekeeper import CommandSafetyGate
+from clawops.gatekeeper import CommandSafetyGate, GatekeeperVerdict
 from clawops.scrubber import redact_text
 from clawops.usb_ups import scan_sysfs_usb_ups
 
@@ -67,7 +77,7 @@ _PROTECTED_TMP_PREFIXES = (
     "clawops-",
 )
 
-# Strict zero-PII verifier patterns (mirrors tests/privacy_scan.py) for exported demo bundles
+# Strict verifier patterns (mirrors tests/privacy_scan.py) for exported demo bundles
 _LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private IPv4", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
     ("CGNAT/tailnet IP", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
@@ -79,6 +89,47 @@ _LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def _is_ipv6(text: str) -> bool:
+    try:
+        ipaddress.IPv6Address(text)
+    except ValueError:
+        return False
+    return True
+
+
+# Identifiers redact_text() lets through (it runs on logs, where public addresses are useful). An exported bundle is
+# meant to be shown to strangers, so these are replaced too, and then checked for by verify_scrubbed_text().
+_EXPORT_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("IPv4 address", re.compile(r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\d|\.\d)"), "[REDACTED_IP]"),
+    ("MAC without separators", re.compile(r"(?<![0-9A-Za-z])[0-9A-Fa-f]{12}(?![0-9A-Za-z])"), "[REDACTED_MAC]"),
+    ("serial or service tag", re.compile(
+        r"(?i)(?<![A-Za-z])(service[\s_-]*tag|serial(?:[\s_-]*(?:number|no))?|s/?n)([\s\"'\\:=#_-]+(?:is\s+)?)"
+        r"(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{3,}"), r"\1\2[REDACTED_SERIAL]"),
+    ("hostname", re.compile(
+        r"(?i)(?<![A-Za-z0-9])(?:[a-z0-9_][a-z0-9_-]{0,62}\.){1,8}"
+        r"(?:local|localdomain|lan|internal|home|arpa|net|com|org|io|dev|app|cloud|me|co|us|uk|de|ca|au|eu|info|biz|xyz|tech|edu|gov)"
+        r"(?![A-Za-z0-9_-])"), "[REDACTED_HOST]"),
+)
+_IPV6_CANDIDATE_RE = re.compile(r"(?<!\w)(?:[0-9A-Fa-f]{0,4}:){2,8}[0-9A-Fa-f]{0,4}")
+
+
+def _redact_ipv6(match: re.Match[str]) -> str:
+    text = match.group(0)
+    if _is_ipv6(text):
+        return "[REDACTED_IPV6]"
+    if text.endswith(":") and _is_ipv6(text[:-1]):      # "<address>: connection refused"
+        return "[REDACTED_IPV6]:"
+    if text.startswith(":") and _is_ipv6(text[1:]):      # ":<address>" after a label
+        return ":[REDACTED_IPV6]"
+    return text
+
+
+def _redact_for_export(text: str) -> str:
+    for _label, pat, repl in _EXPORT_RULES:
+        text = pat.sub(repl, text)
+    return _IPV6_CANDIDATE_RE.sub(_redact_ipv6, text)
+
+
 class PrivacyLeakError(RuntimeError):
     """Raised when an exported demo recording fails the post-scrub privacy leak check."""
 
@@ -88,7 +139,7 @@ class PreflightResult:
     safe_to_mutate: bool
     blocked_reasons: list[str] = field(default_factory=list)
     wan_state: str = "unknown"
-    ups_on_battery: bool = False
+    ups_on_battery: bool | None = None  # None = unknown
     cluster_quorate: bool | None = None
     usb_ups_detected: list[dict[str, str]] = field(default_factory=list)
 
@@ -100,7 +151,7 @@ class ActionOutcome:
     command_preview: str
     gate_verdict: str
     gate_stage: str
-    status: str  # planned | applied | skipped | refused | failed
+    status: str  # planned | applied | blocked | failed
     reclaimable_bytes: int = 0
     reclaimed_bytes: int = 0
     detail: str = ""
@@ -205,12 +256,14 @@ def execute_local_cleanup_action(
         if dry_run:
             cmd = ["journalctl", "--disk-usage"]
             rc, out = runner(cmd)
-            est = _parse_journal_bytes(out)
-            return rc == 0, est, " ".join(cmd), redact_text(out[:240])[0]
-        cmd = ["journalctl", f"--vacuum-time={days}d", "--vacuum-size=200M"]
+            # journalctl only reports the total, not how much is older than the limit, so nothing is claimed as reclaimable.
+            detail = f"{out[:240]} (total size; the part older than {days}d is not measured)"
+            return rc == 0, 0, " ".join(cmd), redact_text(detail)[0]
+        # Age is the only limit: a size cap would also delete logs newer than max_age_days.
+        cmd = ["journalctl", f"--vacuum-time={days}d"]
         rc, out = runner(cmd)
         reclaimed = _parse_freed_bytes(out)
-        return rc == 0, reclaimed, " ".join(cmd), redact_text(out[:240])[0]
+        return rc == 0, reclaimed, " ".join(cmd), redact_text(f"limit applied: older than {days}d. {out[:240]}")[0]
 
     if action == "pkg_cache":
         for mgr, cache_dir, clean_cmd in (
@@ -308,35 +361,50 @@ def _to_bytes(val: float, unit: str) -> int:
     return int(val * mult)
 
 
-def _parse_journal_bytes(text: str) -> int:
-    m = _SIZE_RE.search(text or "")
-    return _to_bytes(float(m.group(1)), m.group(2)) if m else 0
-
-
 def _parse_freed_bytes(text: str) -> int:
+    """Sum of every "freed" line: journalctl prints one per journal directory."""
+    total = 0
     for line in (text or "").splitlines():
         if any(k in line.lower() for k in ("freed", "reclaimed")):
             m = _SIZE_RE.search(line)
             if m:
-                return _to_bytes(float(m.group(1)), m.group(2))
-    return 0
+                total += _to_bytes(float(m.group(1)), m.group(2))
+    return total
+
+
+_BACKUP_WAN_STATES = (WanState.BACKUP_FAILOVER.value, "wan2_backup")
 
 
 def evaluate_cleanup_preflight(
     *,
-    wan_state: str = "wan1_primary",
-    ups_on_battery: bool = False,
+    wan_state: str = WanState.UNKNOWN.value,
+    ups_on_battery: bool | None = None,
     cluster_quorate: bool | None = None,
     usb_ups_detected: list[dict[str, str]] | None = None,
+    wan_monitored: bool = True,
+    ups_monitored: bool = True,
+    cluster_monitored: bool = True,
 ) -> PreflightResult:
-    """Fail-closed preflight safety check before any live datacenter mutation."""
+    """Fail-closed preflight safety check before any live datacenter mutation.
+
+    A state that could not be read blocks like a bad one. `*_monitored=False` says the config has no such
+    target, so there is nothing to read; a bad state still blocks if one is passed anyway.
+    """
     reasons: list[str] = []
-    if wan_state == "wan2_backup":
+    if wan_state in _BACKUP_WAN_STATES:
         reasons.append("Dual-WAN is currently on backup WAN-2; mutating cleanup deferred.")
+    elif wan_state == WanState.DEGRADED.value:
+        reasons.append("Dual-WAN is degraded; mutating cleanup deferred.")
+    elif wan_monitored and wan_state != WanState.PRIMARY_HEALTHY.value:
+        reasons.append("Dual-WAN state is unknown (probe failed or gave no answer); mutating cleanup refused.")
     if ups_on_battery:
         reasons.append("UPS is on battery power; mutating cleanup refused.")
+    elif ups_monitored and ups_on_battery is None:
+        reasons.append("UPS state is unknown (probe failed or gave no answer); mutating cleanup refused.")
     if cluster_quorate is False:
         reasons.append("Proxmox cluster does not have quorum; mutating cleanup refused.")
+    elif cluster_monitored and cluster_quorate is None:
+        reasons.append("Proxmox quorum is unknown (probe failed or gave no answer); mutating cleanup refused.")
     return PreflightResult(
         safe_to_mutate=len(reasons) == 0,
         blocked_reasons=reasons,
@@ -348,12 +416,17 @@ def evaluate_cleanup_preflight(
 
 
 def verify_scrubbed_text(text: str) -> list[str]:
-    """Verify exported demo text contains ZERO private IPs, MACs, or secrets."""
+    """List every identifier or secret of the kinds in the module docstring that is still in the text."""
     findings: list[str] = []
     for lineno, line in enumerate(text.splitlines(), 1):
         for label, pat in _LEAK_PATTERNS:
             if pat.search(line):
                 findings.append(f"line {lineno}: {label}")
+        for label, pat, _repl in _EXPORT_RULES:
+            if pat.search(line):
+                findings.append(f"line {lineno}: {label}")
+        if _IPV6_CANDIDATE_RE.sub(_redact_ipv6, line) != line:
+            findings.append(f"line {lineno}: IPv6 address")
     return findings
 
 
@@ -405,13 +478,13 @@ def run_datacenter_cleanup(
     apply: bool = False,
     approved: bool = False,
     max_age_days: int = 7,
-    wan_state: str = "wan1_primary",
-    ups_on_battery: bool = False,
+    wan_state: str = WanState.UNKNOWN.value,
+    ups_on_battery: bool | None = None,
     cluster_quorate: bool | None = None,
     proxmox_summary: dict[str, Any] | None = None,
     use_llm_gate: bool = False,
     record_dir: Path | None = None,
-    anonymize_hosts: bool = False,
+    anonymize_hosts: bool = True,
     local_run_fn: Callable[[list[str]], tuple[int, str]] | None = None,
     remote_client: httpx.Client | None = None,
 ) -> DatacenterCleanupReport:
@@ -442,6 +515,9 @@ def run_datacenter_cleanup(
         ups_on_battery=ups_on_battery,
         cluster_quorate=cluster_quorate,
         usb_ups_detected=local_ups,
+        wan_monitored=config.unifi is not None,
+        ups_monitored=config.ups.enabled,
+        cluster_monitored=bool(config.proxmox_targets),
     )
     effective_apply = bool(apply and approved and preflight.safe_to_mutate)
     if apply and not approved:
@@ -475,14 +551,14 @@ def run_datacenter_cleanup(
         if apply and not ws_mutable:
             outcome.notes.append("Target not in allowlisted_mutable_targets; ran read-only dry-run.")
         for act in clean_actions:
-            cmd_for_gate = _gate_preview_command(act, max_age_days=max_age_days, dry_run=ws_dry)
-            verdict = gate.evaluate(
-                cmd_for_gate,
-                f"datacenter cleanup ({act}) on {ws_name}",
-                wan_primary_healthy=(wan_state != "wan2_backup"),
-                ups_on_battery=ups_on_battery,
-                enable_llm=use_llm_gate,
+            verdict = _gate_action(
+                gate, act, ws_name, max_age_days=max_age_days, dry_run=ws_dry, wan_state=wan_state,
+                ups_on_battery=ups_on_battery, use_llm_gate=use_llm_gate,
             )
+            if not ws_dry and verdict.verdict != "safe":
+                outcome.actions.append(_blocked_action(act, verdict))
+                log_event("cleanup_action", ws_name, "blocked", f"action={act} gate={verdict.verdict}({verdict.stage}) not executed")
+                continue
             ok, nbytes, preview, detail = execute_local_cleanup_action(
                 act,
                 dry_run=ws_dry,
@@ -544,6 +620,8 @@ def run_datacenter_cleanup(
             allowlisted_mutable=node_mutable,
             gate=gate,
             use_llm_gate=use_llm_gate,
+            wan_state=wan_state,
+            ups_on_battery=ups_on_battery,
             client=remote_client,
         )
         if apply and not node_mutable:
@@ -604,33 +682,73 @@ def run_datacenter_cleanup(
     )
 
     if record_dir is not None:
-        extra_lits = _collect_sensitive_literals(config)
-        if anonymize_hosts:
-            alias_map = _build_host_alias_map(report)
-        else:
-            alias_map = {}
-        write_scrubbed_demo_bundle(
-            report,
-            record_dir,
-            extra_literals=extra_lits,
-            alias_map=alias_map,
-        )
-        report.bundle_dir = str(record_dir)
-        report.verified_clean = True
+        record_bundle(config, report, record_dir, anonymize_hosts=anonymize_hosts)
 
     return report
 
 
-def _gate_preview_command(action: str, *, max_age_days: int, dry_run: bool) -> str:
+def record_bundle(
+    config: ClawOpsConfig, report: DatacenterCleanupReport, record_dir: Path, *, anonymize_hosts: bool = True
+) -> None:
+    """Write the scrubbed bundle for a finished run and mark the report as verified."""
+    write_scrubbed_demo_bundle(
+        report,
+        record_dir,
+        extra_literals=_collect_sensitive_literals(config),
+        alias_map=_build_host_alias_map(report) if anonymize_hosts else {},
+    )
+    report.bundle_dir = str(record_dir)
+    report.verified_clean = True
+
+
+def _gate_commands(action: str, *, max_age_days: int, dry_run: bool) -> list[str]:
+    """Every command the action may run, in the form the gate judges."""
     if action == "journal_vacuum":
-        return "journalctl --disk-usage" if dry_run else f"journalctl --vacuum-time={max_age_days}d --vacuum-size=200M"
+        return ["journalctl --disk-usage"] if dry_run else [f"journalctl --vacuum-time={max_age_days}d"]
     if action == "pkg_cache":
-        return "df -h /var/cache" if dry_run else "dnf clean all"
+        return ["df -h /var/cache"] if dry_run else ["dnf clean all", "apt-get clean", "apk cache clean"]
     if action == "tmp_prune":
-        return "df -h /tmp" if dry_run else f"find /tmp -maxdepth 1 -type f -mtime +{max_age_days}"
-    if action == "docker_dangling":
-        return "docker ps" if dry_run else "docker image prune -f"
-    return "uptime"
+        return ["df -h /tmp"] if dry_run else [f"find /tmp /var/tmp -maxdepth 1 -type f -mtime +{max_age_days} -delete"]
+    if dry_run:
+        return ["docker system df"]
+    return ["docker image prune -f", f"docker builder prune -f --filter=until={max_age_days * 24}h"]
+
+
+def _gate_action(
+    gate: CommandSafetyGate,
+    action: str,
+    target: str,
+    *,
+    max_age_days: int,
+    dry_run: bool,
+    wan_state: str,
+    ups_on_battery: bool | None,
+    use_llm_gate: bool,
+) -> GatekeeperVerdict:
+    """The first verdict that is not `safe`, or the last one when every command is safe."""
+    for command in _gate_commands(action, max_age_days=max_age_days, dry_run=dry_run):
+        verdict = gate.evaluate(
+            command,
+            f"datacenter cleanup ({action}) on {target}",
+            wan_primary_healthy=wan_state not in (*_BACKUP_WAN_STATES, WanState.DEGRADED.value),
+            ups_on_battery=bool(ups_on_battery),
+            enable_llm=use_llm_gate,
+        )
+        if verdict.verdict != "safe":
+            break
+    return verdict
+
+
+def _blocked_action(action: str, verdict: GatekeeperVerdict) -> ActionOutcome:
+    return ActionOutcome(
+        action=action,
+        dry_run=False,
+        command_preview=verdict.command,
+        gate_verdict=verdict.verdict,
+        gate_stage=verdict.stage,
+        status="blocked",
+        detail=redact_text(f"not executed: {verdict.reason}")[0],
+    )
 
 
 def _cleanup_remote_node(
@@ -644,6 +762,8 @@ def _cleanup_remote_node(
     allowlisted_mutable: bool,
     gate: CommandSafetyGate,
     use_llm_gate: bool = False,
+    wan_state: str = WanState.UNKNOWN.value,
+    ups_on_battery: bool | None = None,
     client: httpx.Client | None = None,
 ) -> TargetCleanupOutcome:
     outcome = TargetCleanupOutcome(
@@ -656,6 +776,21 @@ def _cleanup_remote_node(
         outcome.healthy_after = False
         outcome.notes.append("Missing Bearer token env var for remote clawops-node.")
         return outcome
+
+    # The gate decides before anything is sent: a live action it does not call safe never reaches the node.
+    verdicts = {
+        act: _gate_action(
+            gate, act, node_name, max_age_days=max_age_days, dry_run=dry_run, wan_state=wan_state,
+            ups_on_battery=ups_on_battery, use_llm_gate=use_llm_gate,
+        )
+        for act in actions
+    }
+    if not dry_run:
+        outcome.actions.extend(_blocked_action(a, v) for a, v in verdicts.items() if v.verdict != "safe")
+        actions = [a for a in actions if verdicts[a].verdict == "safe"]
+        if not actions:
+            outcome.notes.append("Every live action was blocked by the command gate; nothing was sent to the node.")
+            return outcome
     hdrs = {"Authorization": f"Bearer {token}"}
     owns = client is None
     http = client or httpx.Client(
@@ -673,6 +808,7 @@ def _cleanup_remote_node(
             return outcome
         hdata = r_h.json()
         outcome.disk_pct_before = hdata.get("disk_root_pct")
+        was_ok = hdata.get("status") == "ok"
         for u in hdata.get("usb_ups_devices", []) or []:
             if isinstance(u, dict):
                 outcome.notes.append(f"usb_ups:{u.get('vendor_name', '')} {u.get('product', '')}".strip())
@@ -690,11 +826,11 @@ def _cleanup_remote_node(
         outcome.disk_pct_after = cdata.get("disk_root_pct_after", outcome.disk_pct_before)
         for item in cdata.get("results", []):
             act = str(item.get("action", ""))
-            v = gate.evaluate(
-                _gate_preview_command(act, max_age_days=max_age_days, dry_run=dry_run),
-                f"datacenter cleanup ({act}) on {node_name}",
-                enable_llm=use_llm_gate,
-            )
+            v = verdicts.get(act)
+            if v is None or act not in actions:
+                outcome.healthy_after = False
+                outcome.notes.append("Node reported an action that was not requested.")
+                continue
             outcome.actions.append(
                 ActionOutcome(
                     action=act,
@@ -713,10 +849,19 @@ def _cleanup_remote_node(
 
         # Post-step canary health check
         r_post = http.get("/v1/health", headers=hdrs)
-        if r_post.status_code != 200 or r_post.json().get("status") == "degraded":
+        if r_post.status_code != 200:
             outcome.healthy_after = False
-            outcome.notes.append("Post-cleanup /v1/health check degraded or failed.")
-    except (httpx.HTTPError, ValueError) as exc:
+            outcome.notes.append("Post-cleanup /v1/health check failed.")
+        else:
+            post = r_post.json()
+            before, after = outcome.disk_pct_before, post.get("disk_root_pct")
+            if after is not None:
+                outcome.disk_pct_after = after
+            # Judged against the state before: a full disk that got emptier is a success even if it is still "degraded".
+            if post.get("status") != "ok" and (was_ok or before is None or after is None or after > before):
+                outcome.healthy_after = False
+                outcome.notes.append("Post-cleanup /v1/health is worse than before the cleanup.")
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
         outcome.healthy_after = False
         outcome.notes.append(f"Remote node cleanup error: {type(exc).__name__}")
     finally:
@@ -743,6 +888,10 @@ def _apply_aliases(text: str, alias_map: dict[str, str]) -> str:
     return out
 
 
+def _known(value: bool | None) -> str:
+    return "unknown" if value is None else str(value)
+
+
 def render_cleanup_markdown(report: DatacenterCleanupReport) -> str:
     """Render a clean, human-readable Markdown report suitable for demo overlays/submissions."""
     lines = [
@@ -750,7 +899,7 @@ def render_cleanup_markdown(report: DatacenterCleanupReport) -> str:
         "",
         f"- **Mode:** `{report.mode}` (approved=`{report.approved}`)",
         f"- **Window:** `{report.started_at}` → `{report.finished_at}`",
-        f"- **Pre-flight Gates:** Dual-WAN=`{report.preflight.wan_state}` | UPS on battery=`{report.preflight.ups_on_battery}` | Cluster quorum=`{report.preflight.cluster_quorate}` | Safe to mutate=`{report.preflight.safe_to_mutate}`",
+        f"- **Pre-flight Gates:** Dual-WAN=`{report.preflight.wan_state}` | UPS on battery=`{_known(report.preflight.ups_on_battery)}` | Cluster quorum=`{_known(report.preflight.cluster_quorate)}` | Safe to mutate=`{report.preflight.safe_to_mutate}`",
         f"- **Total Reclaimable (dry-run):** `{round(report.total_reclaimable_bytes / (1024 * 1024), 2)} MiB`",
         f"- **Total Reclaimed (applied):** `{round(report.total_reclaimed_bytes / (1024 * 1024), 2)} MiB`",
     ]
@@ -782,7 +931,7 @@ def render_cleanup_markdown(report: DatacenterCleanupReport) -> str:
             )
 
     lines.append("")
-    lines.append("*All logs and reports in this bundle were automatically scrubbed by `clawops.scrubber` and passed the zero-PII privacy leak gate.*")
+    lines.append("*All logs and reports in this bundle were automatically scrubbed (addresses, MACs, labelled serials, hostnames, secrets) and passed the privacy leak check.*")
     lines.append("")
     return "\n".join(lines)
 
@@ -794,7 +943,7 @@ def write_scrubbed_demo_bundle(
     extra_literals: list[str] | None = None,
     alias_map: dict[str, str] | None = None,
 ) -> tuple[Path, Path]:
-    """Write `cleanup-timeline.jsonl` + `cleanup-report.md`, scrubbing & verifying zero PII/IPs/secrets."""
+    """Write `cleanup-timeline.jsonl` + `cleanup-report.md`, scrubbed and verified (see the module docstring for what is covered)."""
     record_dir.mkdir(parents=True, exist_ok=True)
     aliases = alias_map or {}
     lits = list(extra_literals or [])
@@ -807,15 +956,15 @@ def write_scrubbed_demo_bundle(
         raw_line = json.dumps(ev, sort_keys=True)
         aliased = _apply_aliases(raw_line, aliases)
         scrubbed, _ = redact_text(aliased, red_cfg)
-        jsonl_lines.append(scrubbed)
+        jsonl_lines.append(_redact_for_export(scrubbed))
     jsonl_text = "\n".join(jsonl_lines) + ("\n" if jsonl_lines else "")
 
     # 2. Build scrubbed Markdown report
     raw_md = render_cleanup_markdown(report)
     aliased_md = _apply_aliases(raw_md, aliases)
-    scrubbed_md, _ = redact_text(aliased_md, red_cfg)
+    scrubbed_md = _redact_for_export(redact_text(aliased_md, red_cfg)[0])
 
-    # 3. Mandatory zero-PII verification BEFORE committing files to disk
+    # 3. Mandatory verification BEFORE committing files to disk
     leaks_jsonl = verify_scrubbed_text(jsonl_text)
     leaks_md = verify_scrubbed_text(scrubbed_md)
     if leaks_jsonl or leaks_md:
