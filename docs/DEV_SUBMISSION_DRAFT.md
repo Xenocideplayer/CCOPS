@@ -12,7 +12,7 @@ If you run a homelab you know the headache. Something looks wrong, so you SSH in
 
 ClawCenterOPS (CCOPS) does that check for you and answers in plain words. It watches servers, BMCs, a UniFi gateway, a Headscale mesh, a UPS and ordinary Linux, Windows, macOS and BSD machines. You can ask it things like "why is node 7 critical?" or "can I update nodes 1 to 8?" and get an answer based on real readings.
 
-The one rule is that it never changes anything. Hardware access is read-only. It cannot power, reset or reconfigure a machine, and it cannot approve its own maintenance. If a command looks risky, it is blocked and a human has to look at it.
+The one rule is that it never changes anything. Hardware access is read-only. It cannot power, reset or reconfigure a machine, and it cannot approve its own maintenance. If a command looks risky, it is blocked and a human has to look at it. The one exception is the optional node agent on a machine you opt in: behind a token, it has a few allowlisted maintenance actions and no way to run arbitrary commands.
 
 It is for one person with a rack, or a small team, who wants to know what is wrong and what can wait. It runs fully local. No hosted model, no account, no paid service.
 
@@ -45,6 +45,10 @@ uv sync --frozen
 uv run clawops gui --demo      # fake eight-node fleet, no hardware needed
 uv run clawops chat --demo     # same fleet in the terminal
 ```
+
+**Finding your gear.** `clawops setup` scans your network. If you ask it to, it can also read a UniFi gateway with a read-only API key and one Proxmox host with a read-only login, which maps the cluster's nodes and guests. Saved credentials only go to hosts you name, over HTTPS.
+
+**Checking someone else's plan.** `clawops verify-plan` reads a plan written by an AI, such as "install Jellyfin and mount the NAS", and runs nothing. Fixed rules go first: they reject pipe-to-shell installs, a missing rollback and package names that look made up or misspelled, checked against local package data with a built-in list as fallback. A small local model then checks that the plan matches your request, and a 14B model gives a second opinion on plans from outside AIs. No model can overrule the fixed rules, and a plan that passes still needs your approval. The model stages are tested with mocked replies; we have not run them live.
 
 ## Demo
 
@@ -96,7 +100,7 @@ The full OpenClaw and OpenShell path is in the README, under "OpenClaw sandbox s
 4. Run `openclaw agent --local --message "Use your clawops-simulator skill: what is the fleet status?"`
 5. Start the feed in the agent's sandbox: `openshell sandbox exec -n <sandbox> -- clawops sandbox-feed --scenario normal`
 
-The checks we run in CI are in `tests/`. `uv run pytest` runs about 850 tests.
+The checks we run in CI are in `tests/`. `uv run pytest` runs about 1,150 tests.
 
 ## Agent Session
 
@@ -116,7 +120,7 @@ A short, trimmed run of the OpenClaw agent in the sandbox:
 
 ## Disclosures
 
-- **Models:** Qwen 3.5 4B through Ollama, run locally, for the OpenClaw agent in the demo. The monitor's triage also uses a small local model through Ollama. The optional natural-language router uses bge-small-en (ONNX), also local. No hosted model is needed. We used Claude Code (Anthropic) to help write and test the code.
+- **Models:** Qwen 3.5 4B through Ollama, run locally, for the OpenClaw agent in the demo. The monitor's triage also uses a small local model through Ollama. The plan verifier is built to use qwen2.5:3b and qwen2.5:14b through Ollama. The optional natural-language router uses bge-small-en (ONNX), also local. No hosted model is needed. We used Claude Code (Anthropic) to help write and test the code.
 - **Third-party software:** OpenClaw, NVIDIA OpenShell, Podman, Ollama, FastAPI, uvicorn, pydantic, httpx, click, rich and PyYAML. The router also uses numpy, onnxruntime and tokenizers.
 - **Pre-existing work:** none. The project was built for this challenge.
 - **Paid services:** none required.
