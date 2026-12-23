@@ -11,6 +11,7 @@ import clawops.adapters.workstation as ws
 from clawops.adapters.proxmox import ProxmoxAdapter
 from clawops.adapters.storage_power import UpsAdapter, parse_upsc_output
 from clawops.adapters.unifi import UnifiAdapter, WanState
+from clawops.collector import CollectorEngine
 from clawops.config import (
     ClawOpsConfig, ProxmoxTargetConfig, UnifiTargetConfig, UpsTargetConfig, WorkstationTargetConfig,
 )
@@ -20,12 +21,16 @@ from clawops.tui import Fleet, answer
 
 # --- finding 3: availability is a percentage over a period, not the current state of the backup link
 
-def _unifi(status: str, wan2: dict):
-    body = {"data": [{"subsystem": "wan", "status": status, "uptime_stats": {
+def _unifi_adapter(status: str, wan2: dict, **fields) -> UnifiAdapter:
+    body = {"data": [{"subsystem": "wan", "status": status, **fields, "uptime_stats": {
         "WAN": {"availability": 60.0, "downtime": 500} if status != "ok" else {"availability": 100.0, "uptime": 9000},
         "WAN2": wan2}}]}
     client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body)), base_url="https://unifi.test")
-    return UnifiAdapter(UnifiTargetConfig(url="https://unifi.test"), client=client).poll()
+    return UnifiAdapter(UnifiTargetConfig(url="https://unifi.test"), client=client)
+
+
+def _unifi(status: str, wan2: dict):
+    return _unifi_adapter(status, wan2).poll()
 
 
 UNPROVEN = [
@@ -57,6 +62,23 @@ def test_backup_link_with_current_uptime_is_up() -> None:
     for wan2 in ({"availability": 99.0, "uptime": 9000}, {"availability": 99.0, "uptime": 9000, "downtime": 0}):
         res = _unifi("error", wan2)
         assert res.metrics["wan2_up"] is True and res.metrics["wan_state"] == WanState.BACKUP_FAILOVER.value
+
+
+@pytest.mark.parametrize(("status", "wan2", "fields", "locked"), [
+    ("error", {"availability": 100}, {}, True),                                   # the backup may be carrying the traffic
+    ("error", {"availability": 100}, {"active_wan": "WAN2"}, True),
+    ("error", {"availability": 0}, {"active_wan": "WAN2", "wan2_up": False}, True),    # the gateway says it is on the backup
+    ("error", {"availability": 99, "uptime": 9000}, {}, True),
+    ("error", {"availability": 0}, {"wan2_up": False}, False),                      # both links down: nothing to lock down
+    ("ok", {"availability": 100}, {}, False),
+])
+def test_lockdown_whenever_the_backup_may_carry_traffic(monkeypatch, tmp_path, status, wan2, fields, locked) -> None:
+    cfg = ClawOpsConfig(workstation={"enabled": False}, storage={"data_dir": tmp_path})
+    reasons: list[str] = []
+    engine = CollectorEngine(cfg, StateStore(tmp_path), lockdown_fn=lambda why: reasons.append(why) or True)
+    monkeypatch.setattr(engine, "_build_adapters", lambda: [_unifi_adapter(status, wan2, **fields)])
+    assert engine.poll_once(enable_llm_triage=False).lockdown_triggered is locked
+    assert len(reasons) == int(locked)
 
 
 # --- finding 4: hotspot sensors are judged against their own limit and stay visible

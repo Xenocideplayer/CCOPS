@@ -160,6 +160,10 @@ class UnifiAdapter:
             # Audit #6 D6b: traffic on WAN2 (even if wan1_up is True) is BACKUP_FAILOVER, not PRIMARY_HEALTHY
             on_backup_wan = active_wan.upper() != self.target.wan1_name.upper()
 
+            # The egress lockdown must not wait for proof that the backup link works: a primary that is down with a
+            # backup that is not known to be down, or a gateway that names the backup as active, is enough.
+            backup_may_carry_traffic = on_backup_wan or (not wan1_up and wan2_up is not False)
+
             if not wan1_up and wan2_up is not True:
                 wan_state = WanState.DEGRADED
                 status = HealthStatus.CRITICAL
@@ -194,6 +198,7 @@ class UnifiAdapter:
                     "active_wan": active_wan,
                     "wan1_up": wan1_up,
                     "wan2_up": wan2_up,
+                    "backup_may_carry_traffic": backup_may_carry_traffic,
                     "dual_wan": dual_wan_present,
                     "latency_ms": round(latency_ms, 1),
                     "packet_loss_pct": round(packet_loss, 2),
