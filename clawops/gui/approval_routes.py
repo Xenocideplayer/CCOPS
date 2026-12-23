@@ -45,7 +45,7 @@ def _view(config: ClawOpsConfig, a: dict[str, Any]) -> dict[str, Any]:
         "id": a["id"], "ts": a["ts"], "expires": a["expires"], "state": a["state"],
         "target": a["target_id"], "verdict": a["verdict"], "stage": safe_text(config, a["stage"], 40),
         "reason": safe_text(config, a["reason"], 240), "command": a["command"],
-        "scope": a["scope"], "fingerprint": a["fingerprint"],
+        "scope": a["scope"], "fingerprint": a["fingerprint"], "detail": a["detail"],
         "decided_ts": a["decided_ts"], "via": a["decided_via"],
     }
 

@@ -41,6 +41,7 @@ from clawops.tui import HELP, Fleet, _number, answer
 
 if TYPE_CHECKING:  # demo code is never imported by the live GUI at module level
     from clawops.demo.gui_feed import DemoFeed
+    from clawops.plan_verifier import PlanVerificationResult
 
 STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {
@@ -81,7 +82,7 @@ class GateRequest(BaseModel):
     ups_battery: bool = False
     use_llm: bool = False
     request_approval: bool = False
-    target: str = Field(default="operator", min_length=1, max_length=80)
+    target: str | None = Field(default=None, max_length=80)      # required with request_approval
 
 
 class ScenarioRequest(BaseModel):
@@ -273,22 +274,48 @@ class GuiState:
 # payload builders
 # ---------------------------------------------------------------------------
 
+def _approval_targets(config: ClawOpsConfig, rows: list[dict]) -> list[str]:
+    """Targets the Gatekeeper page may queue a command for. A name that cleaning would change is left out: the approval
+    would be bound to the changed name, which no executor uses."""
+    names = {*(config.configured_target_names() or ()), *config.gating.allowlisted_mutable_targets, *(r["target_id"] for r in rows)}
+    return sorted(n for n in names if n and clean(config, n, 80) == n)
+
+
+def _plan_targets(config: ClawOpsConfig) -> list[str]:
+    """Targets a plan may name (what /api/verify-plan accepts). Empty when nothing is configured."""
+    return sorted({n for n in (config.configured_target_names() or ()) if n and clean(config, n, 80) == n})
+
+
+def _plan_notes(res: PlanVerificationResult, external_ai: bool) -> list[str]:
+    """Everything the verifier and its reviewers said about the plan, for the person approving it."""
+    notes = [*res.stage0_warnings, *(f"Unforeseen dependency: {d}" for d in res.unforeseen_dependencies)]
+    if external_ai:
+        notes.append("Submitted as a plan written by an external AI.")
+    for name, review in (("3B", res.primary_review), ("14B", res.second_opinion_review)):
+        if review is None:
+            continue
+        notes += [f"{name} reviewer recommends: {r}" for r in review.recommendations]
+        if review.rationale.strip():
+            notes.append(f"{name} reviewer ({review.verdict}): {review.rationale}")
+    return notes
+
+
 def build_overview(state: GuiState) -> dict[str, Any]:
     config, store = state.config, state.store
     view = fleetview.read(config, store)
     latest_rows = store.latest_snapshots()
     unifi_row = next((r for r in latest_rows if r["source"] == "unifi"), None)
     unifi_metrics = (unifi_row["payload"].get("metrics") or {}) if unifi_row and isinstance(unifi_row.get("payload"), dict) else {}
-    ups_row = next((r for r in latest_rows if r["source"] == "ups"), None)
-    ups_metrics = (ups_row["payload"].get("metrics") or {}) if ups_row and isinstance(ups_row.get("payload"), dict) else {}
-    ups_watts = ups_metrics.get("power_watts") if _number(ups_metrics.get("power_watts"), 100000) else None
-    ups_load = ups_metrics.get("ups_load_pct") if _number(ups_metrics.get("ups_load_pct"), 200) else None
+    ups = fleetview.current_ups_metrics(config, latest_rows, view.now)
+    ups_watts = ups.get("power_watts") if _number(ups.get("power_watts"), 100000) else None
     dual_wan = bool(unifi_metrics.get("dual_wan", True)) if (config.unifi is not None or unifi_row is not None) else False
     site = {
         "wan": view.wan, "power": view.power, "battery": view.battery, "holds": view.holds,
         "battery_pct": view.battery_pct, "runtime_min": view.runtime_min,
         "ups_power_watts": ups_watts,
-        "ups_load_pct": ups_load,
+        "ups_power_estimated": ups_watts is not None and ups.get("power_watts_estimated") is True,
+        "ups_power_va": ups.get("apparent_power_va") if _number(ups.get("apparent_power_va"), 100000) else None,
+        "ups_load_pct": ups.get("ups_load_pct") if _number(ups.get("ups_load_pct"), 200) else None,
         "unifi_configured": config.unifi is not None,
         "dual_wan": dual_wan,
     }
@@ -325,6 +352,8 @@ def build_overview(state: GuiState) -> dict[str, Any]:
         } for v in view.nodes],
         "incidents": incidents,
         "decisions": fleetview.decisions(store, 20),
+        "approval_targets": _approval_targets(config, latest_rows),
+        "plan_targets": _plan_targets(config),
         "approvals_pending": len(state.approvals.pending()),
         "deployments": deployments,
     }
@@ -512,16 +541,20 @@ def create_app(
 
     def _run_ask(body: AskRequest, emit: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
         if body.draft_plan:
+            if body.use_llm and state.demo is None and not state.llm:
+                raise HTTPException(403, "The Console model mode is off. Start the GUI with --llm to allow it.")
             from clawops.plan_verifier import ALLOWED_PLAN_ACTIONS, ExecutionPlan, _extract_json_obj, verify_execution_plan
 
             view = fleetview.read(config, store)
             raw_by_id = {r["target_id"]: r for r in store.latest_snapshots()}
+            configured = config.configured_target_names()       # the same list /api/verify-plan checks a plan against
+            # An injection-flagged device's own name is not offered to the model unless the operator configured it.
+            known_targets = sorted({*(configured or ()), *(v.id for v in view.nodes if not v.injection)})
             default_target = (
                 config.remote_nodes[0].name
                 if config.remote_nodes
-                else (view.nodes[0].id if view.nodes else "staging-node")
+                else next((v.id for v in view.nodes if not v.injection), "staging-node")
             )
-            known_targets = sorted({*(n.name for n in config.remote_nodes), *(v.id for v in view.nodes)})
             question_clean = clean(config, body.request, 160)
             matched_targets = _match_mentioned_targets(question_clean, known_targets)
             matched_target = matched_targets[0] if matched_targets else None
@@ -643,12 +676,12 @@ def create_app(
             def _node_summary_lines() -> str:
                 rows: list[str] = []
                 for v in view.nodes[:16]:
+                    if v.injection:       # nothing the device worded: only our labels and its numbers
+                        rows.append(f"- Node {v.n}: health={v.health}, readings=[{', '.join(v.readings[:4])}], "
+                                    "text withheld (injection flagged)")
+                        continue
                     raw_row = raw_by_id.get(v.id)
-                    raw_sum = (
-                        "withheld (injection flagged)"
-                        if v.injection
-                        else (clean(config, raw_row.get("summary", ""), 140) if raw_row else v.summary)
-                    )
+                    raw_sum = clean(config, raw_row.get("summary", ""), 140) if raw_row else v.summary
                     caps = (
                         "supported_actions=[audit_readonly, cleanup]"
                         if v.source == "workstation"
@@ -770,7 +803,7 @@ def create_app(
                     plan_obj,
                     user_request=question_clean,
                     ollama_cfg=config.ollama,
-                    allowed_targets=known_targets or None,
+                    allowed_targets=configured,
                     enable_llm=llm_enabled,
                 )
                 b_cnt = len(last_verify.stage0_blockers)
@@ -921,6 +954,8 @@ def create_app(
             }
 
         if body.use_llm and state.demo is None:
+            if not state.llm:
+                raise HTTPException(403, "The Console model mode is off. Start the GUI with --llm to allow it.")
             with gate_lock:
                 now = time.monotonic()
                 gate_times[:] = [t for t in gate_times if now - t < 10.0]
@@ -942,13 +977,13 @@ def create_app(
             ]
             raw_by_id = {r["target_id"]: r for r in store.latest_snapshots()}
             for v in view.nodes[:24]:
+                if v.injection:       # nothing the device worded, not even its facts: only our labels and its numbers
+                    snap_lines.append(f"Node {v.n}: health={v.health}, readings=[{', '.join(v.readings[:6])}], "
+                                      "text withheld (injection flagged)")
+                    continue
                 facts_str = "; ".join(f"{f['label']}={f['value']}" for f in v.facts[:8])
                 raw_row = raw_by_id.get(v.id)
-                raw_sum = (
-                    "withheld (injection flagged)"
-                    if v.injection
-                    else (clean(config, raw_row.get("summary", ""), 140) if raw_row else v.summary)
-                )
+                raw_sum = clean(config, raw_row.get("summary", ""), 140) if raw_row else v.summary
                 snap_lines.append(
                     f"Node {v.n} ({v.id}, {v.source}): health={v.health}, summary={raw_sum!r}, maint={v.maintenance}, "
                     f"readings=[{', '.join(v.readings[:6])}], faults=[{', '.join(v.faults[:4])}]"
@@ -1066,6 +1101,9 @@ def create_app(
 
     @app.post("/api/gate")
     def gate(body: GateRequest) -> dict[str, Any]:
+        target = (body.target or "").strip()
+        if body.request_approval and not target:      # an approval is bound to its target, so a guess would be wrong or unusable
+            raise HTTPException(400, "Choose the target this command is for before queuing it for approval.")
         with gate_lock:                                   # each call writes a row (and may call a model): cap the rate
             now = time.monotonic()
             gate_times[:] = [t for t in gate_times if now - t < 10.0]
@@ -1086,7 +1124,7 @@ def create_app(
                 raise HTTPException(403, "Approvals are disabled for this session.")
             try:
                 queued = state.approvals.request(
-                    body.command, body.scope, body.target, verdict.verdict, verdict.stage, verdict.reason,
+                    body.command, body.scope, target, verdict.verdict, verdict.stage, verdict.reason,
                 )
                 approval_id = queued["id"]
             except ApprovalError as exc:
@@ -1120,8 +1158,6 @@ def create_app(
             raw = yaml.load(body.plan_text, Loader=_StrictLoader)  # noqa: S506 - SafeLoader subclass
             if not isinstance(raw, dict):
                 raise ValueError("Plan must be a YAML or JSON mapping.")
-            if body.external_ai:
-                raw["external_ai_author"] = True
             plan = ExecutionPlan.model_validate(raw)
         except Exception as exc:
             raise HTTPException(400, f"Invalid plan format: {clean(config, exc, 200)}") from None
@@ -1130,15 +1166,16 @@ def create_app(
             plan,
             user_request=body.user_request,
             ollama_cfg=config.ollama,
-            allowed_targets=sorted({*(n.name for n in config.remote_nodes), *(v.id for v in fleetview.read(config, store).nodes)}) or None,
+            allowed_targets=config.configured_target_names(),
             enable_llm=body.use_llm and state.demo is None,
+            external_ai=body.external_ai,           # not written into the plan: the approval is bound to it as pasted
         )
         store.record_action(
             "operator",
             "verify_plan",
             res.verdict,
             {
-                "external_ai": plan.external_ai_author,
+                "external_ai": body.external_ai or plan.external_ai_author,
                 "packages": len(res.package_checks),
                 "blockers": len(res.stage0_blockers),
             },
@@ -1152,23 +1189,11 @@ def create_app(
         ):
             if not state.approvals_enabled:
                 raise HTTPException(403, "Approvals are disabled for this session.")
-            targets = sorted({s.target for s in plan.steps if s.target})[:4]
-            pkgs = sorted({p for s in plan.steps for p in s.packages})[:6]
-            actions_used = sorted({s.action_type for s in plan.steps if s.action_type})[:4]
-            first_target = targets[0] if targets else "operator"
-            plan_summary = (
-                f"plan: {plan.goal[:160]} | steps={len(plan.steps)}"
-                + (f" | actions={','.join(actions_used)}" if actions_used else "")
-                + (f" | targets={','.join(targets)}" if targets else "")
-                + (f" | packages={','.join(pkgs)}" if pkgs else "")
-            )[:480]
             try:
-                queued = state.approvals.request(
-                    plan_summary,
-                    body.user_request[:190],
-                    first_target[:75],
-                    "out_of_scope",
-                    "plan_verifier",
+                queued = state.approvals.request_plan(
+                    plan,
+                    body.user_request,
+                    _plan_notes(res, body.external_ai),
                     f"Verified plan ({res.verdict}) awaiting human approval",
                 )
                 approval_id = queued["id"]

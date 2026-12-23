@@ -219,6 +219,8 @@ def _faults(row: dict) -> list[str]:
         issues.append("SSD rated endurance reached")
     if m.get("passed") is False:
         issues.append("SMART check failed")
+    if _number(m.get("hotspot_c"), 250) and _number(m.get("hotspot_crit_c"), 250) and m["hotspot_c"] >= m["hotspot_crit_c"]:
+        issues.append("Hotspot sensor at its limit")
     for key, label in (
         ("zfs_degraded_count", "Degraded ZFS pools"), ("degraded_vds", "Degraded RAID volumes"),
         ("failed_pds", "Failed disks"), ("bbu_issues", "Controller battery alerts"),
@@ -302,6 +304,7 @@ def _readings(row: dict, *, storage_only: bool = False) -> list[str]:
     for key, label, unit, maximum in (
         ("cpu_pct", "CPU", "%", 100), ("mem_pct", "RAM", "%", 100),
         ("disk_root_pct", "Root disk", "%", 100), ("max_temp_c", "Peak", "°C", 250),
+        ("hotspot_c", "Hotspot", "°C", 250),
         ("power_watts", "Power", " W", 100000), ("max_fan_rpm", "Fan", " rpm", 100000),
         ("temp_c", "Drive", "°C", 250), ("percentage_used", "SSD endurance used", "%", 255),
     ):
@@ -418,7 +421,10 @@ def answer(config: ClawOpsConfig, store: PreviewSource, fleet: Fleet, request: s
             ]
             if not guest_facts:
                 continue
-            parts = []
+            if row["payload"].get("injection_detected"):      # the guest names may be the flagged text
+                lines.append(f"Node {n} · withheld, inspect locally")
+                continue
+            parts = ["STALE"] if _stale(row, fleet.now, config) else []
             for gf in guest_facts:
                 lbl = "VMs" if gf["key"] == "vms" else "LXCs"
                 val, _ = redact_text(str(gf["value"])[:100], config.redaction)

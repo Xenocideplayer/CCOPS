@@ -405,7 +405,7 @@ def _free_port(host: str, start: int) -> int:
 @click.option("--port", type=int, default=8765, show_default=True, help="First port to try.")
 @click.option("--demo", is_flag=True, help="Offline synthetic fleet. Reads no host config or credentials.")
 @click.option("--no-poll", is_flag=True, help="Only read the store. Let `clawops collect` do the polling.")
-@click.option("--llm", is_flag=True, help="Allow Tier-1 Ollama triage and the CPU gate judge.")
+@click.option("--llm", is_flag=True, help="Allow Tier-1 Ollama triage during polls and the Console's local model mode.")
 @click.option("--no-open", is_flag=True, help="Do not open a browser tab.")
 @click.option("--no-approvals", is_flag=True, help="Do not let this page approve blocked commands (Discord and the CLI still can).")
 @click.pass_context
@@ -661,18 +661,6 @@ def cleanup(
         click.echo(f"  Scrubbed demo bundle written and checked for leaks: {report.bundle_dir}")
 
 
-def _configured_target_names(config: ClawOpsConfig) -> list[str] | None:
-    """Names a plan may target. None when nothing is configured (the verifier then reports `targets_unverified`)."""
-    names = [t.name for t in (*config.proxmox_targets, *config.idrac_targets, *config.generic_targets,
-                              *config.remote_nodes)]
-    names += [t.node for t in config.proxmox_targets]
-    names += [t.name for t in (config.unifi, config.headscale) if t is not None]
-    names += [t.name for t in (config.workstation, config.os_info, config.ups, config.storage_probe) if t.enabled]
-    if not names:
-        return None
-    return [n.strip() for n in names] + list(config.gating.allowlisted_mutable_targets)
-
-
 @main.command("verify-plan")
 @click.argument("plan_file", type=click.Path(exists=True, path_type=Path))
 @click.option("--request", "user_request", required=True, help="Original human request to check plan scope against.")
@@ -711,7 +699,7 @@ def verify_plan(
         plan,
         user_request=user_request,
         ollama_cfg=config.ollama,
-        allowed_targets=_configured_target_names(config),
+        allowed_targets=config.configured_target_names(),
         enable_llm=not no_llm,
         force_second_opinion=second_opinion,
     )

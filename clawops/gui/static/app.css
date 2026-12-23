@@ -306,6 +306,7 @@ td.sub{color:var(--muted)}
 [hidden]{display:none!important}
 .panel.kpi{container-type:inline-size;padding:14px 16px}
 .panel.kpi .value{font-size:clamp(20px,17cqw,30px)}
+.panel.kpi .value.long{font-size:clamp(14px,15cqw,30px)}
 .panel.kpi .note{font-size:clamp(11px,7.5cqw,12.5px);line-height:1.3}
 .panel.kpi .label{font-size:clamp(10px,7cqw,12px)}
 .pbar{margin-bottom:14px}
@@ -367,6 +368,8 @@ td.sub{color:var(--muted)}
 .row-item:first-child { border-top: 0; }
 .row-item > div:first-child { min-width: 0; flex: 1; }
 .row-item .code { margin: 6px 0; word-break: break-all; white-space: pre-wrap; direction: ltr; unicode-bidi: bidi-override; }
+/* A plan waiting for approval is never folded or scrolled inside its box: all of it is on the page. */
+.row-item .code.plan { max-height: none; overflow: visible; }
 .row-item .actions { display: flex; gap: 8px; flex: none; }
 @media (max-width: 640px) { .row-item { flex-direction: column; } }
 
