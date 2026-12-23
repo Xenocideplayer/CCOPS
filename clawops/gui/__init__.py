@@ -577,7 +577,9 @@ def create_app(
             # An injection-flagged device's own name is not offered to the model unless the operator configured it.
             known_targets = sorted({*(configured or ()), *(v.id for v in view.nodes if not v.injection)})
             question_clean = clean(config, body.request, 160)
-            matched_targets = _match_mentioned_targets(question_clean, known_targets)
+            asked = planning.read_request(question_clean, known_targets)
+            # For a change: only the machines it is for. A machine that is merely mentioned counts only for looking.
+            matched_targets = asked.targets or _match_mentioned_targets(question_clean, known_targets)
             intent = _classify_operator_intent(question_clean, force_plan=True)
             step1 = (
                 f"1. Intent: {intent.upper()} — change requested"
@@ -611,8 +613,6 @@ def create_app(
             decision_tree.append(step2)
             emit({"type": "step", "intent": intent, "step": step2})
 
-            asked = planning.read_request(question_clean, known_targets)
-
             def _no_plan(reason: str, *, verdict: str | None = None, verification: dict[str, Any] | None = None,
                          used_llm: bool = False) -> dict[str, Any]:
                 line = f"3. Could not draft a plan: {reason}."
@@ -626,8 +626,8 @@ def create_app(
                     "model": clean(config, config.ollama.tier2_model, 60) if used_llm else None, "executed": False,
                 }
 
-            if asked.negated:
-                return _no_plan("the request says what not to do; ask only for what should be done")
+            if asked.refusal:       # not understood to the last word: no model gets to fill in the rest
+                return _no_plan(clean(config, asked.refusal, 200))
             # The packages the operator wrote are checked before anything is drafted, so leaving a bad one out of the draft
             # cannot turn the request into an unrelated plan that passes.
             requested = verify_packages_against_registry(asked.packages)
