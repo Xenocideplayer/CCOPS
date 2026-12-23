@@ -8,6 +8,7 @@ target host's own local allowlist with automatic rollback on verification failur
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import ipaddress
 import logging
@@ -38,6 +39,7 @@ logger = logging.getLogger("clawops.node_agent")
 
 _MIN_BEARER_TOKEN_LEN = 16
 _MAX_REQUEST_BODY_BYTES = 65536
+_BODY_READ_TIMEOUT_S = 5.0
 _MAX_CONCURRENT_TOTAL = 32
 _MAX_CONCURRENT_PER_CLIENT = 8
 _UNIT_NAME_RE = re.compile(r"^[a-zA-Z0-9._@-]{1,64}$")
@@ -214,10 +216,18 @@ class PackageInstallerRunner:
         Audit #7 R3: for apk, extract actual version from `apk info -v` instead of package name.
         """
         if self.pkg_manager == "dnf":
-            rc, out = self._run(["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}\n", package])
+            rc, out = self._run(["rpm", "-q", "--qf", "%{EPOCH}:%{VERSION}-%{RELEASE}\n", package])
             text = out.strip()
             if rc == 0 and text:
-                versions = {line.strip() for line in text.splitlines() if line.strip()}
+                versions: set[str] = set()
+                for line in text.splitlines():
+                    entry = line.strip()
+                    if not entry:
+                        continue
+                    if entry.startswith("(none):"):
+                        entry = entry[len("(none):") :]
+                    if entry:
+                        versions.add(entry)
                 if len(versions) == 1:
                     return "installed", next(iter(versions))
                 return "unknown", None
@@ -226,13 +236,31 @@ class PackageInstallerRunner:
             return "unknown", None
 
         if self.pkg_manager == "apt-get":
-            rc, out = self._run(["dpkg-query", "-W", "-f=${Status}|${Version}", package])
+            rc, out = self._run(["dpkg-query", "-W", "-f=${Status}|${Version}\n", package])
             text = out.strip()
-            if rc == 0 and text.startswith("install ok installed|"):
-                ver = text.split("|", 1)[1].strip()
-                return ("installed", ver) if ver else ("unknown", None)
-            if rc == 0 and text.startswith(("deinstall ", "purge ", "unknown ")):
-                return "absent", None
+            if rc == 0 and text:
+                installed_vers: set[str] = set()
+                saw_absent = False
+                for line in text.splitlines():
+                    entry = line.strip()
+                    if not entry:
+                        continue
+                    if entry.startswith("install ok installed|"):
+                        ver = entry.split("|", 1)[1].strip()
+                        if not ver:
+                            return "unknown", None
+                        installed_vers.add(ver)
+                    elif entry.startswith(("deinstall ", "purge ", "unknown ")):
+                        saw_absent = True
+                    else:
+                        return "unknown", None
+                if len(installed_vers) == 1:
+                    return "installed", next(iter(installed_vers))
+                if len(installed_vers) > 1:
+                    return "unknown", None
+                if saw_absent:
+                    return "absent", None
+                return "unknown", None
             lower = text.lower()
             if rc == 1 and ("no packages found" in lower or "not installed" in lower):
                 return "absent", None
@@ -496,6 +524,7 @@ def create_node_agent_app(
     restart_fn: Callable[[str], tuple[bool, str]] | None = None,
     upgrade_fn: Callable[[str, str], dict[str, Any]] | None = None,
     package_runner: PackageInstallerRunner | None = None,
+    body_read_timeout_s: float = _BODY_READ_TIMEOUT_S,
 ) -> FastAPI:
     """Build the strictly typed clawops-node FastAPI application (fail-closed auth, zero /exec)."""
     cfg = policy or NodeAgentPolicy()
@@ -573,14 +602,23 @@ def create_node_agent_app(
                     return JSONResponse(status_code=400, content={"detail": "invalid content-length"})
                 if cl < 0 or cl > _MAX_REQUEST_BODY_BYTES:
                     return JSONResponse(status_code=413, content={"detail": "request body too large"})
-            elif request.method in ("POST", "PUT", "PATCH"):
-                # Enforce byte cap on chunked/streaming requests where Content-Length is absent
-                buf = bytearray()
-                async for chunk in request.stream():
-                    buf.extend(chunk)
-                    if len(buf) > _MAX_REQUEST_BODY_BYTES:
-                        return JSONResponse(status_code=413, content={"detail": "request body too large"})
-                request._body = bytes(buf)
+            if request.method in ("POST", "PUT", "PATCH"):
+                # Enforce BOTH byte cap and total read deadline (stops slow-drip slot starvation)
+                async def _read_bounded() -> bytes | None:
+                    buf = bytearray()
+                    async for chunk in request.stream():
+                        buf.extend(chunk)
+                        if len(buf) > _MAX_REQUEST_BODY_BYTES:
+                            return None
+                    return bytes(buf)
+
+                try:
+                    body_bytes = await asyncio.wait_for(_read_bounded(), timeout=body_read_timeout_s)
+                except asyncio.TimeoutError:
+                    return JSONResponse(status_code=408, content={"detail": "request body timeout"})
+                if body_bytes is None:
+                    return JSONResponse(status_code=413, content={"detail": "request body too large"})
+                request._body = body_bytes
             return await call_next(request)
         finally:
             with _conn_lock:
@@ -615,7 +653,7 @@ def create_node_agent_app(
         if _has_control_chars(name):
             raise HTTPException(status_code=400, detail="invalid package name")
         clean = name.strip()
-        if not _PKG_NAME_RE.match(clean):
+        if not _PKG_NAME_RE.match(clean) or ".." in clean:
             raise HTTPException(status_code=400, detail="invalid package name")
         if clean not in cfg.allowlisted_packages:
             raise HTTPException(
@@ -657,7 +695,11 @@ def create_node_agent_app(
     ) -> dict[str, Any]:
         _check_auth(authorization)
         clean_unit = _validate_unit(unit, cfg.allowlisted_services)
-        raw_lines = diag_cb(clean_unit)
+        try:
+            raw_lines = diag_cb(clean_unit)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("node=%s action=diagnose unit=%s err=%s", cfg.node_name, clean_unit, redact_text(str(exc))[0])
+            raise HTTPException(status_code=500, detail="diagnose failed") from None
         redacted_lines = [redact_text(line)[0] for line in raw_lines[:40]]
         return {
             "node": cfg.node_name,
@@ -682,7 +724,11 @@ def create_node_agent_app(
                 "dry_run": True,
                 "detail": f"dry-run: would restart {clean_svc}",
             }
-        ok, detail = restart_cb(clean_svc)
+        try:
+            ok, detail = restart_cb(clean_svc)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("node=%s action=restart service=%s err=%s", cfg.node_name, clean_svc, redact_text(str(exc))[0])
+            raise HTTPException(status_code=500, detail="restart failed") from None
         safe_detail = redact_text(detail)[0]
         logger.info(
             "node=%s action=restart service=%s ok=%s detail=%s",
@@ -749,7 +795,11 @@ def create_node_agent_app(
                     "dry_run": True,
                     "reason": f"dry-run: would upgrade {clean_target} to {clean_ver}",
                 }
-            res = upgrade_fn(clean_target, clean_ver)
+            try:
+                res = upgrade_fn(clean_target, clean_ver)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("node=%s action=upgrade target=%s err=%s", cfg.node_name, clean_target, redact_text(str(exc))[0])
+                raise HTTPException(status_code=500, detail="upgrade failed") from None
             logger.info(
                 "node=%s action=upgrade target=%s to_version=%s result=%s",
                 cfg.node_name,
@@ -855,7 +905,13 @@ def create_node_agent_app(
 
 def main() -> None:
     bind_host = os.environ.get("CLAWOPS_NODE_BIND", "127.0.0.1")
-    port = int(os.environ.get("CLAWOPS_NODE_PORT", "18445"))
+    raw_port = os.environ.get("CLAWOPS_NODE_PORT", "18445").strip()
+    try:
+        port = int(raw_port)
+    except ValueError:
+        raise SystemExit(f"Invalid CLAWOPS_NODE_PORT {raw_port!r}: must be an integer in 1..65535.") from None
+    if not 1 <= port <= 65535:
+        raise SystemExit(f"Invalid CLAWOPS_NODE_PORT {port}: must be in 1..65535.")
     allow_lan = os.environ.get("CLAWOPS_NODE_ALLOW_LAN_BIND", "0") == "1"
     allow_insecure = os.environ.get("CLAWOPS_NODE_ALLOW_ANY_BIND", "0") == "1"
     token = os.environ.get("CLAWOPS_NODE_TOKEN", "").strip()
@@ -885,9 +941,9 @@ def main() -> None:
         )
 
     services = {
-        s.strip()
+        s.strip().removesuffix(".service")
         for s in os.environ.get("CLAWOPS_NODE_SERVICES", "nginx,caddy").split(",")
-        if s.strip()
+        if s.strip().removesuffix(".service")
     }
     upgrades = {
         u.strip()
