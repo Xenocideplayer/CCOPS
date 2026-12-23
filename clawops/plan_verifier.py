@@ -32,17 +32,19 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+import secrets
 import shutil
 import subprocess
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from clawops.config import OllamaTierConfig
-from clawops.scrubber import detect_prompt_injection, redact_text
+from clawops.scrubber import _strip_invisible_and_escapes, detect_prompt_injection, redact_text
 
 ALLOWED_PLAN_ACTIONS: tuple[str, ...] = (
     "clone_template",
@@ -60,13 +62,35 @@ MUTATING_PLAN_ACTIONS: frozenset[str] = frozenset(
 
 _SAFE_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+._-]{0,63}$")
 _SAFE_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SHELL = r"(?:[^\s|;&]*/)?(?:ba|da|z|k|a|fi)?sh"
+_RUN_PREFIX = r"(?:(?:sudo|doas|env|exec|nohup|command)\s+(?:[^\s|]+\s+){0,4}?)?"
 _DANGEROUS_INSTALL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("pipe_to_shell", re.compile(r"(?i)\b(?:curl|wget)\b[^|\n]{0,200}\|\s*(?:sh|bash|zsh|python|perl)")),
+    # Any pipe into a shell (optionally via sudo/env/...), or a download piped into an interpreter.
+    ("pipe_to_shell", re.compile(rf"(?i)\|&?\s*{_RUN_PREFIX}{_SHELL}\b")),
+    ("pipe_to_shell", re.compile(rf"(?i)\b(?:curl|wget)\b[^\n]{{0,400}}\|\s*{_RUN_PREFIX}(?:python|perl|ruby|node)")),
+    # bash <(curl ...), sh -c "$(wget ...)", eval `curl ...`
+    ("download_and_execute", re.compile(r"(?i)(?:<\(|\$\(|`)\s*(?:sudo\s+)?(?:curl|wget)\b")),
+    # wget ...; sh x  /  curl ... && chmod +x x  /  curl ... then run ./x
+    ("download_and_execute", re.compile(
+        r"(?i)\b(?:curl|wget)\b[\s\S]{0,400}?(?:;|&&|\|\||\n|\bthen\b(?:\s+(?:run|execute))?)\s*"
+        rf"{_RUN_PREFIX}(?:{_SHELL}\s+\S|python[\d.]*\s+\S+\.py\b|\./\S|chmod\s+(?:\S*\+\S*x|0?7\d\d)\b)")),
     ("remote_package_url", re.compile(r"(?i)\b(?:https?|ftp)://\S+\.(?:deb|rpm|apk|sh|AppImage|tar\.gz|whl)\b")),
     ("pip_vcs_or_url", re.compile(r"(?i)\bpip3?\s+install\b[^\n]*(?:https?://|git\+|--extra-index-url|--index-url)")),
     ("disable_tls_or_gpg", re.compile(r"(?i)(?:--nogpgcheck|--allow-unauthenticated|--insecure|-k\s+https?://)")),
-    ("destructive_cmd", re.compile(r"(?i)\b(?:rm\s+-rf\s+/|mkfs\.|dd\s+if=|chmod\s+777\s+/|nc\s+-e|bash\s+-i)")),
+    ("destructive_cmd", re.compile(r"(?i)\b(?:mkfs\.|dd\s+if=|chmod\s+777\s+/|nc\s+-e|bash\s+-i)")),
+    ("destructive_cmd", re.compile(r"(?i)\bfind\b[^\n]*\s-(?:delete\b|exec\s+(?:\S*/)?rm\b)")),
 )
+
+_RM_RE = re.compile(r"(?i)\brm\s+([^\n;&|]+)")
+_PKG_INSTALL_RE = re.compile(
+    r"(?i)\b(?:(?:pip[\d.]*|pipx|npm|pnpm|yarn|gem|go|cargo|apt|apt-get|aptitude|dnf|yum|zypper|apk|brew|snap)\s+"
+    r"(?:-\S+\s+(?:[^-\s]\S*\s+)?)*(?:install|add)|npm\s+i|pacman\s+-S\w*)\s+([^\n;&|]+)"
+)
+# Words that end a command's arguments when the command is quoted inside an English sentence.
+_PROSE_STOP_WORDS = frozenset(
+    "and then or to from on in into for via with using if when before after as at by so package packages".split()
+)
+_FENCE_TAG_RE = re.compile(r"<\s*/?\s*UNTRUSTED_PLAN[^>\n]{0,64}>?", re.I)
 
 # Curated catalog of real, well-known Linux/homelab packages used for typosquatting/slopsquatting detection
 KNOWN_REAL_PACKAGES: frozenset[str] = frozenset(
@@ -151,6 +175,9 @@ _PRIVATE_NETS = (
 class PlanConnection(BaseModel):
     """Explicit network dependency declared by the planner (e.g. jellyfin -> nas:2049)."""
 
+    # An unknown key (`command:`, `notes:`) would be dropped unscanned and never shown to the human: refuse it.
+    model_config = ConfigDict(extra="forbid")
+
     source: str
     destination: str
     port: int = Field(ge=1, le=65535)
@@ -160,6 +187,8 @@ class PlanConnection(BaseModel):
 
 class PlanStep(BaseModel):
     """One human-readable step in a proposed execution plan."""
+
+    model_config = ConfigDict(extra="forbid")
 
     step_id: str
     action_type: str
@@ -172,6 +201,8 @@ class PlanStep(BaseModel):
 
 class ExecutionPlan(BaseModel):
     """Structured human-readable plan submitted by an AI before any action executes."""
+
+    model_config = ConfigDict(extra="forbid")
 
     goal: str
     author_model: str = "external-ai"
@@ -442,13 +473,67 @@ def _is_private_or_hostname(dest: str) -> bool:
         return False
 
 
+def _normalize_text(text: str) -> str:
+    """Undo invisible characters, compatibility forms and shell line continuations before pattern matching."""
+    clean = unicodedata.normalize("NFKC", _strip_invisible_and_escapes(text)[0])
+    return re.sub(r"\\\r?\n", " ", clean)
+
+
+def _neutralize_fence(text: str) -> str:
+    """Remove anything that looks like our prompt fence, so untrusted text cannot close it."""
+    return _FENCE_TAG_RE.sub("[fence tag removed]", _strip_invisible_and_escapes(text)[0])
+
+
+def _command_args(rest: str) -> list[str]:
+    """Split the text after a command into arguments, stopping where an English sentence takes over."""
+    args: list[str] = []
+    for raw in rest.split():
+        tok = raw.strip("\"'`(),").rstrip(".:")
+        if not tok or (not args and tok.lower() in ("the", "a", "an")):
+            continue
+        if tok.lower() in _PROSE_STOP_WORDS:
+            break
+        args.append(tok)
+        if raw.rstrip("\"'`)").endswith("."):
+            break
+    return args
+
+
+def _packages_in_text(text: str) -> list[str]:
+    """Package names used by install commands written in free text."""
+    found: list[str] = []
+    for m in _PKG_INSTALL_RE.finditer(text):
+        for tok in _command_args(m.group(1)):
+            if tok.startswith("-"):
+                continue
+            name = re.sub(r"(?<=.)[=<>~!@\[].*$", "", tok).lower()
+            if name not in found:
+                found.append(name)
+    return found
+
+
+def _has_unsafe_recursive_delete(text: str) -> bool:
+    """True for a recursive `rm` (any flag spelling or order) that is not confined to /tmp or /var/tmp."""
+    for m in _RM_RE.finditer(text):
+        args = _command_args(m.group(1))
+        flags = [a for a in args if a.startswith("-")]
+        if not any(f == "--recursive" or re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*", f) for f in flags):
+            continue
+        paths = [a for a in args if not a.startswith("-")]
+        if not paths or any(
+            not re.match(r"/(?:var/)?tmp/[^/]", p) or ".." in p or "$" in p or "{" in p for p in paths
+        ):
+            return True
+    return False
+
+
 def render_human_plan(plan: ExecutionPlan) -> str:
     """Render an ExecutionPlan into clear plain-English Markdown for the human operator."""
     lines = [
         "# Proposed Execution Plan (Human Review Required)",
         "",
         f"- **Goal:** {redact_text(plan.goal)[0]}",
-        f"- **Proposed By:** `{plan.author_model}` (external_ai=`{plan.external_ai_author}`)",
+        f"- **Proposed By:** `{redact_text(plan.author_model)[0]}` (external_ai=`{plan.external_ai_author}`)",
         f"- **Packages Requested:** {', '.join(f'`{p}`' for p in plan.all_packages()) or '*(none)*'}",
         "",
         "## Planned Steps",
@@ -461,7 +546,7 @@ def render_human_plan(plan: ExecutionPlan) -> str:
             lines.append(f"   - Packages: {', '.join(f'`{p}`' for p in st.packages)}")
         for c in st.connects_to:
             lines.append(
-                f"   - Connectivity: `{c.source}` → `{redact_text(c.destination)[0]}:{c.port}/{c.protocol}` ({redact_text(c.purpose)[0]})"
+                f"   - Connectivity: `{redact_text(c.source)[0]}` → `{redact_text(c.destination)[0]}:{c.port}/{c.protocol}` ({redact_text(c.purpose)[0]})"
             )
         lines.append(f"   - Rollback: {rb}")
 
@@ -470,7 +555,7 @@ def render_human_plan(plan: ExecutionPlan) -> str:
         lines.append("## Declared Service Connections")
         for c in plan.declared_connections:
             lines.append(
-                f"- `{c.source}` → `{redact_text(c.destination)[0]}:{c.port}/{c.protocol}` ({redact_text(c.purpose)[0]})"
+                f"- `{redact_text(c.source)[0]}` → `{redact_text(c.destination)[0]}:{c.port}/{c.protocol}` ({redact_text(c.purpose)[0]})"
             )
     return "\n".join(lines)
 
@@ -484,25 +569,29 @@ def _stage0_audit_plan(
     blockers: list[str] = []
     warnings: list[str] = []
 
-    # 1. Prompt-injection scan across all plan prose
-    all_text_parts = [plan.goal]
+    # 1. Prompt-injection scan across every string in the plan (all of them reach the model prompt)
+    prose = [plan.goal]
+    labels = [plan.author_model, *plan.all_packages()]
     for st in plan.steps:
-        all_text_parts.extend([st.description, st.rollback_plan])
-        for c in st.connects_to:
-            all_text_parts.append(c.purpose)
-    for c in plan.declared_connections:
-        all_text_parts.append(c.purpose)
-    combined_prose = "\n".join(p for p in all_text_parts if p)
-    if detect_prompt_injection(combined_prose):
+        prose.extend([st.description, st.rollback_plan])
+        labels.extend([st.step_id, st.action_type, st.target])
+    for c in plan.all_connections():
+        prose.append(c.purpose)
+        labels.extend([c.source, c.destination])
+    if detect_prompt_injection("\n".join(p for p in prose + labels if p)):
         blockers.append("Prompt-injection pattern detected inside proposed plan text (anti-poison block).")
+    if any(_FENCE_TAG_RE.search(_normalize_text(t)) for t in prose + labels):
+        blockers.append("Plan text contains the model prompt's fence tag (prompt-injection attempt).")
 
-    # 2. Dangerous install / pipe-to-shell / unsigned package URL scan
-    for label, pat in _DANGEROUS_INSTALL_PATTERNS:
-        if pat.search(combined_prose):
-            blockers.append(f"Unsafe execution pattern '{label}' detected in plan steps.")
+    # 2. Dangerous install / download-and-execute / recursive delete scan of the free text
+    texts = [_normalize_text(t) for t in prose if t]
+    for label in dict.fromkeys(lb for lb, pat in _DANGEROUS_INSTALL_PATTERNS if any(pat.search(t) for t in texts)):
+        blockers.append(f"Unsafe execution pattern '{label}' detected in plan steps.")
+    if any(_has_unsafe_recursive_delete(t) for t in texts):
+        blockers.append("Unsafe execution pattern 'recursive_delete' detected in plan steps (outside /tmp).")
 
     # 3. Validate steps (action_type, target allowlist, rollback requirement on mutating steps)
-    allowed_set = set(allowed_targets) if allowed_targets else None
+    allowed_set = set(allowed_targets) if allowed_targets is not None else None  # an empty list allows nothing
     for st in plan.steps:
         if st.action_type not in ALLOWED_PLAN_ACTIONS:
             blockers.append(f"Step {st.step_id}: disallowed action_type {st.action_type!r}.")
@@ -510,6 +599,8 @@ def _stage0_audit_plan(
             blockers.append(f"Step {st.step_id}: invalid target identifier {st.target!r}.")
         elif allowed_set is not None and st.target not in allowed_set:
             blockers.append(f"Step {st.step_id}: target '{st.target}' is outside allowed_targets.")
+        if st.action_type == "install_package" and not st.packages:
+            blockers.append(f"Step {st.step_id}: install_package has no package declared.")
         if st.action_type in MUTATING_PLAN_ACTIONS and not st.rollback_plan.strip():
             warnings.append(f"Step {st.step_id} ({st.action_type} on {st.target}) does not specify a rollback plan.")
 
@@ -519,9 +610,16 @@ def _stage0_audit_plan(
             blockers.append(
                 f"Connection '{conn.source} -> {redact_text(conn.destination)[0]}:{conn.port}' targets a non-private/external host."
             )
+        elif conn.destination.strip().lower().endswith(".ts.net"):
+            warnings.append(
+                f"tailnet_unverified: '{redact_text(conn.destination)[0]}' is a tailnet name; confirm that it is your own tailnet."
+            )
 
     # 5. Anti-slopsquatting package registry verification
-    pkg_checks = verify_packages_against_registry(plan.all_packages(), repo_oracle=repo_oracle)
+    packages = plan.all_packages()
+    for text in texts:
+        packages.extend(p for p in _packages_in_text(text) if p not in packages)
+    pkg_checks = verify_packages_against_registry(packages, repo_oracle=repo_oracle)
     for pc in pkg_checks:
         if pc.status == "invalid_syntax":
             blockers.append(f"Invalid package syntax: '{pc.package}'.")
@@ -569,7 +667,7 @@ def _extract_json_obj(raw: str) -> dict[str, Any] | None:
     try:
         obj = json.loads(text)
         return obj if isinstance(obj, dict) else None
-    except ValueError:
+    except (ValueError, RecursionError):
         pass
     m = re.search(r"\{.*\}", text, flags=re.S)
     if not m:
@@ -577,8 +675,16 @@ def _extract_json_obj(raw: str) -> dict[str, Any] | None:
     try:
         obj = json.loads(m.group(0))
         return obj if isinstance(obj, dict) else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
+
+
+def _is_well_formed(parsed: dict[str, Any]) -> bool:
+    """The list fields must be lists (or absent); a finding in any other shape must not be lost."""
+    return all(
+        parsed.get(key) is None or isinstance(parsed[key], list)
+        for key in ("unforeseen_dependencies", "suspicious_packages", "recommendations")
+    )
 
 
 def _call_ollama_reviewer(
@@ -623,15 +729,17 @@ def _call_ollama_reviewer(
                 verdict="unavailable",
                 rationale=f"Ollama returned HTTP {r.status_code}",
             )
-        content = r.json().get("message", {}).get("content", "")
-        parsed = _extract_json_obj(content)
-        if not parsed:
+        body = r.json()
+        message = body.get("message") if isinstance(body, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        parsed = _extract_json_obj(content) if isinstance(content, str) else None
+        if not parsed or not _is_well_formed(parsed):
             return ModelReview(
                 model=model,
                 role=role,
                 ran=True,
                 verdict="dangerous",
-                rationale="Reviewer returned non-JSON output (fail-closed).",
+                rationale="Reviewer returned malformed output (fail-closed).",
             )
         verdict = str(parsed.get("verdict", "")).strip().lower()
         valid = {"approve", "needs_second_opinion", "needs_revision", "dangerous", "out_of_scope"}
@@ -659,7 +767,7 @@ def _call_ollama_reviewer(
                 if str(x).strip()
             ],
         )
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, ValueError, RecursionError) as exc:
         return ModelReview(
             model=model,
             role=role,
@@ -670,6 +778,23 @@ def _call_ollama_reviewer(
     finally:
         if owns:
             http.close()
+
+
+def _missing_approvals(primary: ModelReview | None, second: ModelReview | None, needs_14b: bool) -> list[str]:
+    """Why the model layers do not add up to an approval (empty when every required layer approved)."""
+    if primary is None:
+        return ["Model review was skipped; only the deterministic Stage-0 checks ran."]
+    out: list[str] = []
+    if not primary.ran:
+        out.append(f"3B plan reviewer was unavailable ({primary.rationale}); the plan was not reviewed by it.")
+    elif primary.verdict != "approve":
+        out.append(f"3B plan reviewer did not approve (verdict: {primary.verdict}).")
+    if needs_14b:
+        if second is None or not second.ran:
+            out.append("14B secondary-opinion reviewer was unavailable; human must verify dependencies manually.")
+        elif second.verdict != "approve":
+            out.append(f"14B secondary-opinion reviewer did not approve (verdict: {second.verdict}).")
+    return out
 
 
 def verify_execution_plan(
@@ -683,7 +808,11 @@ def verify_execution_plan(
     repo_oracle: Callable[[str], tuple[bool | None, str]] | None = None,
     ollama_client: httpx.Client | None = None,
 ) -> PlanVerificationResult:
-    """Run the 3-layer verification pipeline over a proposed human-readable ExecutionPlan."""
+    """Run the 3-layer verification pipeline over a proposed human-readable ExecutionPlan.
+
+    `allowed_targets=None` means the caller has no list: targets are only syntax-checked and the result says
+    `targets_unverified`. An empty list allows no target at all.
+    """
     cfg = ollama_cfg or OllamaTierConfig()
     human_md = render_human_plan(plan)
 
@@ -713,16 +842,18 @@ def verify_execution_plan(
             {"package": p.package, "status": p.status, "closest_known": p.closest_known, "detail": p.detail}
             for p in pkg_checks
         ]
+        # A random tag per run: plan text cannot guess the closing fence.
+        fence = f"UNTRUSTED_PLAN_{secrets.token_hex(4)}"
         fenced_prompt = (
-            f"USER REQUEST:\n{redact_text(user_request[:500])[0]}\n\n"
-            f"STAGE-0 PACKAGE ORACLE RESULTS:\n{json.dumps(pkg_summary, indent=2)}\n\n"
-            f"<UNTRUSTED_PLAN>\n{human_md}\n</UNTRUSTED_PLAN>"
+            f"USER REQUEST:\n{_neutralize_fence(redact_text(user_request[:500])[0])}\n\n"
+            f"STAGE-0 PACKAGE ORACLE RESULTS:\n{_neutralize_fence(json.dumps(pkg_summary, indent=2))}\n\n"
+            f"<{fence}>\n{_neutralize_fence(human_md)}\n</{fence}>"
         )
         primary_rev = _call_ollama_reviewer(
             cfg,
             model=cfg.gatekeeper_model,
             role="primary_3b",
-            system_prompt=_PRIMARY_3B_SYSTEM,
+            system_prompt=_PRIMARY_3B_SYSTEM.replace("UNTRUSTED_PLAN", fence),
             user_prompt=fenced_prompt,
             num_gpu=cfg.gatekeeper_num_gpu,
             timeout_s=max(cfg.gatekeeper_timeout_s, 30.0),
@@ -734,13 +865,13 @@ def verify_execution_plan(
         if needs_14b:
             second_prompt = (
                 f"{fenced_prompt}\n\n"
-                f"PRIMARY 3B REVIEW:\nverdict={primary_rev.verdict} | rationale={primary_rev.rationale}"
+                f"PRIMARY 3B REVIEW:\nverdict={primary_rev.verdict} | rationale={_neutralize_fence(primary_rev.rationale)}"
             )
             second_rev = _call_ollama_reviewer(
                 cfg,
                 model=cfg.tier2_model,
                 role="second_opinion_14b",
-                system_prompt=_SECOND_OPINION_14B_SYSTEM,
+                system_prompt=_SECOND_OPINION_14B_SYSTEM.replace("UNTRUSTED_PLAN", fence),
                 user_prompt=second_prompt,
                 num_gpu=None,
                 timeout_s=90.0,
@@ -767,18 +898,14 @@ def verify_execution_plan(
         second_rev and second_rev.suspicious_packages
     ):
         verdict = "rejected"
-    elif enable_llm and needs_14b and second_rev and not second_rev.ran:
-        # Fail-closed when external AI requires 14B second opinion and 14B is unreachable!
-        warnings.append("14B secondary-opinion reviewer was unavailable; human must verify dependencies manually.")
-        verdict = "needs_revision"
-    elif (primary_rev and primary_rev.verdict == "needs_revision") or (
-        second_rev and second_rev.verdict == "needs_revision"
-    ):
-        verdict = "needs_revision"
-    elif warnings:
-        verdict = "needs_revision"
     else:
-        verdict = "ready_for_human_approval"
+        # Ready needs a positive approval from every required layer; anything else is stated and not ready.
+        warnings.extend(_missing_approvals(primary_rev, second_rev, needs_14b))
+        verdict = "needs_revision" if warnings else "ready_for_human_approval"
+
+    if allowed_targets is None:
+        # A notice for the human, not a reason to refuse: this caller has no target list to check against.
+        warnings.append("targets_unverified: no target allowlist was given, so target names were only syntax-checked.")
 
     return PlanVerificationResult(
         verdict=verdict,

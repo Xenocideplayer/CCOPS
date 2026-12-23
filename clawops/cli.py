@@ -652,12 +652,24 @@ def cleanup(
         click.echo(f"  Scrubbed demo bundle written and checked for leaks: {report.bundle_dir}")
 
 
+def _configured_target_names(config: ClawOpsConfig) -> list[str] | None:
+    """Names a plan may target. None when nothing is configured (the verifier then reports `targets_unverified`)."""
+    names = [t.name for t in (*config.proxmox_targets, *config.idrac_targets, *config.generic_targets,
+                              *config.remote_nodes)]
+    names += [t.node for t in config.proxmox_targets]
+    names += [t.name for t in (config.unifi, config.headscale) if t is not None]
+    names += [t.name for t in (config.workstation, config.os_info, config.ups, config.storage_probe) if t.enabled]
+    if not names:
+        return None
+    return [n.strip() for n in names] + list(config.gating.allowlisted_mutable_targets)
+
+
 @main.command("verify-plan")
 @click.argument("plan_file", type=click.Path(exists=True, path_type=Path))
 @click.option("--request", "user_request", required=True, help="Original human request to check plan scope against.")
 @click.option("--external-ai", is_flag=True, help="Mark plan as authored by an external/user AI (forces local 14B second-opinion audit).")
 @click.option("--second-opinion", is_flag=True, help="Force local 14B secondary-opinion dependency & supply-chain audit.")
-@click.option("--no-llm", is_flag=True, help="Run Stage-0 deterministic anti-poison & OS package registry checks only.")
+@click.option("--no-llm", is_flag=True, help="Run Stage-0 deterministic anti-poison & OS package registry checks only (never reports ready for approval).")
 @click.option("--json", "as_json", is_flag=True, help="Emit structured JSON verification result.")
 @click.pass_context
 def verify_plan(
@@ -690,6 +702,7 @@ def verify_plan(
         plan,
         user_request=user_request,
         ollama_cfg=config.ollama,
+        allowed_targets=_configured_target_names(config),
         enable_llm=not no_llm,
         force_second_opinion=second_opinion,
     )
