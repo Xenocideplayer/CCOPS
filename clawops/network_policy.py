@@ -8,10 +8,12 @@ Security invariants (hard deterministic floor):
 1. Management / BMC / Hypervisor VLANs (e.g. `mgmt`, `idrac`, `proxmox`, `bmc`) are NEVER
    reachable from untrusted zones (`wan`, `iot`, `guest`, `cameras`, `dmz`).
 2. Sensitive infrastructure & database ports (SSH 22, PostgreSQL 5432, MySQL 3306, Redis 6379,
-   Proxmox 8006, IPMI 623, SMB 445, NUT 3493, ClawOps node 18445) are NEVER exposed to `wan`
-   or `0.0.0.0/0` / `any`.
+   Proxmox 8006, IPMI 623, SMB 445, NUT 3493, Docker API 2375, ClawOps node 18445) are NEVER opened
+   from an untrusted zone, nor from any zone towards `wan`. No exception lifts this.
 3. Wildcard `any -> any` or port-range `1-65535` allow rules are refused fail-closed.
-4. Every simulated change supports `dry_run=True` (default), audit logging, and atomic rollback
+4. `wan` / `iot` / `guest` -> `lan` is denied unless the rule carries a documented `exception_reason`.
+5. An action or protocol outside the known lists is refused, never interpreted.
+6. Every simulated change supports `dry_run=True` (default), audit logging, and atomic rollback
    to the pre-change snapshot.
 """
 
@@ -33,15 +35,21 @@ SENSITIVE_INTERNAL_PORTS: frozenset[int] = frozenset(
     {
         22,     # SSH
         23,     # Telnet
+        139,    # NetBIOS/SMB
         445,    # SMB
         623,    # IPMI RMCP
         2049,   # NFS
+        2375,   # Docker API
+        2376,   # Docker API (TLS)
         3306,   # MySQL/MariaDB
         3389,   # RDP
         3493,   # NUT UPS
         5432,   # PostgreSQL
+        5900,   # VNC
         6379,   # Redis
         8006,   # Proxmox VE API/UI
+        9200,   # Elasticsearch
+        11211,  # memcached
         11434,  # Ollama local API
         18445,  # clawops-node edge daemon
         27017,  # MongoDB
@@ -50,6 +58,9 @@ SENSITIVE_INTERNAL_PORTS: frozenset[int] = frozenset(
 
 UNTRUSTED_ZONES: frozenset[str] = frozenset({"wan", "guest", "iot"})
 PRIVILEGED_ZONES: frozenset[str] = frozenset({"mgmt", "data"})
+VALID_ACTIONS: frozenset[str] = frozenset({"allow", "deny", "drop", "reject"})
+VALID_PROTOCOLS: frozenset[str] = frozenset({"tcp", "udp", "icmp", "any"})
+MIN_EXCEPTION_REASON = 20
 
 
 @dataclass
@@ -67,9 +78,14 @@ class PortRuleProposal:
     dest_vlan: str
     dest_service: str
     port: int
-    protocol: Literal["tcp", "udp"] = "tcp"
-    action: Literal["allow", "deny"] = "allow"
+    protocol: Literal["tcp", "udp", "icmp", "any"] = "tcp"
+    action: Literal["allow", "deny", "drop", "reject"] = "allow"
     purpose: str = ""
+    exception_reason: str = ""  # why an untrusted zone may reach the LAN (never lifts the port or zone blocks)
+
+
+def _normalized(value: object) -> str:
+    return value.strip().lower() if isinstance(value, str) else ""
 
 
 @dataclass
@@ -104,7 +120,12 @@ class MockNetworkController:
             reasons.append(f"Invalid rule_id {rule.rule_id!r}.")
         if not _SAFE_ID_RE.match(rule.dest_service):
             reasons.append(f"Invalid dest_service {rule.dest_service!r}.")
-        if not 1 <= rule.port <= 65535:
+        action = _normalized(rule.action)
+        if action not in VALID_ACTIONS:
+            reasons.append(f"Unknown action {plain(rule.action, 32)!r}; expected one of {sorted(VALID_ACTIONS)}.")
+        if _normalized(rule.protocol) not in VALID_PROTOCOLS:
+            reasons.append(f"Unknown protocol {plain(rule.protocol, 32)!r}; expected one of {sorted(VALID_PROTOCOLS)}.")
+        if not isinstance(rule.port, int) or not 1 <= rule.port <= 65535:
             reasons.append(f"Port {rule.port} out of valid 1..65535 range.")
         if rule.source_vlan not in self.vlans:
             reasons.append(f"Unknown source VLAN {rule.source_vlan!r}.")
@@ -116,7 +137,7 @@ class MockNetworkController:
         src = self.vlans[rule.source_vlan]
         dst = self.vlans[rule.dest_vlan]
 
-        if rule.action == "allow":
+        if action == "allow":
             # Invariant 1: Untrusted zones (WAN, IoT, Guest) can NEVER reach Management or Data VLANs
             if src.zone in UNTRUSTED_ZONES and dst.zone in PRIVILEGED_ZONES:
                 reasons.append(
@@ -127,6 +148,14 @@ class MockNetworkController:
             if src.zone in UNTRUSTED_ZONES and rule.port in SENSITIVE_INTERNAL_PORTS:
                 reasons.append(
                     f"Blocked sensitive internal port {rule.port}/{rule.protocol} exposure from '{src.zone}' ({src.name})."
+                )
+            if dst.zone == "wan" and rule.port in SENSITIVE_INTERNAL_PORTS:
+                reasons.append(f"Blocked sensitive internal port {rule.port}/{rule.protocol} towards WAN from '{src.zone}' ({src.name}).")
+            # Untrusted zones reach the LAN only with a documented exception
+            if src.zone in UNTRUSTED_ZONES and dst.zone == "lan" and len(rule.exception_reason.strip()) < MIN_EXCEPTION_REASON:
+                reasons.append(
+                    f"Blocked by default: '{src.zone}' ({src.name}) -> LAN ({dst.name}) needs a documented "
+                    f"exception_reason (>= {MIN_EXCEPTION_REASON} chars)."
                 )
             # Invariant 3: Apps VLAN cannot jump directly into Management/BMC/iDRAC VLAN
             if src.zone in ("apps", "dmz", "data") and dst.zone == "mgmt":
@@ -188,7 +217,9 @@ class MockNetworkController:
 
         # Atomic snapshot before mutation so rollback is guaranteed
         self._snapshots.append(copy.deepcopy(self.active_rules))
-        self.active_rules.extend(copy.deepcopy(rules))
+        for rule in copy.deepcopy(rules):
+            rule.action, rule.protocol = _normalized(rule.action), _normalized(rule.protocol)  # type: ignore[assignment]
+            self.active_rules.append(rule)
         self.audit_log.append(
             {
                 "event": "vlan_port_applied",

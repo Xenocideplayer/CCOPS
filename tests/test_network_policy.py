@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from clawops.network_policy import MockNetworkController, PortRuleProposal
 
 
@@ -98,3 +100,50 @@ def test_poisoned_vlan_and_port_rules_are_rejected_fail_closed() -> None:
     res = ctrl.apply_rules(hostile_rules, dry_run=False, approved=True)
     assert res["applied"] is False and res["verdict"] == "rejected"
     assert ctrl.active_rules == []
+
+
+def _rule(src: str, dst: str, port: int, **kw) -> PortRuleProposal:
+    return PortRuleProposal(rule_id="r1", source_vlan=src, dest_vlan=dst, dest_service="svc", port=port,
+                            purpose="A clear purpose", **kw)
+
+
+@pytest.mark.parametrize("action", ["ALLOW", " Allow ", "permit", "accept", "", None])
+def test_action_spelling_never_bypasses_the_gate(action) -> None:
+    ctrl = MockNetworkController()
+    rule = _rule("wan-internet", "mgmt-bmc", 22, action=action)
+    assert ctrl.evaluate_rule(rule).verdict != "approved_for_human"
+    assert ctrl.apply_rules([rule], dry_run=False, approved=True)["applied"] is False
+    assert ctrl.active_rules == []
+
+
+def test_unknown_action_or_protocol_is_refused_and_known_ones_are_normalized() -> None:
+    ctrl = MockNetworkController()
+    for bad in ({"action": "permit"}, {"protocol": "sctp"}, {"protocol": ""}):
+        dec = ctrl.evaluate_rule(_rule("lan-trusted", "apps-ogp", 443, **bad))
+        assert dec.verdict == "out_of_scope" and "Unknown" in dec.reasons[0]
+    for action in ("deny", "DROP", "reject"):
+        assert ctrl.evaluate_rule(_rule("wan-internet", "mgmt-bmc", 22, action=action)).verdict == "approved_for_human"
+    assert ctrl.apply_rules([_rule("lan-trusted", "apps-ogp", 443, action="Allow", protocol="TCP")],
+                            dry_run=False, approved=True)["applied"] is True
+    assert (ctrl.active_rules[0].action, ctrl.active_rules[0].protocol) == ("allow", "tcp")
+
+
+def test_sensitive_ports_are_never_opened_to_wan_or_from_untrusted_zones() -> None:
+    ctrl = MockNetworkController()
+    ports = (22, 23, 139, 445, 2375, 2376, 3306, 3389, 5432, 5900, 6379, 9200, 11211, 27017)
+    reason = "Documented exception that must not lift the port block"
+    for port in ports:
+        for src in ("wan-internet", "iot-cameras", "guest-wifi"):
+            for dst in ("lan-trusted", "data-db", "mgmt-bmc"):
+                assert ctrl.evaluate_rule(_rule(src, dst, port, exception_reason=reason)).verdict == "dangerous"
+        assert ctrl.evaluate_rule(_rule("data-db", "wan-internet", port)).verdict == "dangerous"
+    assert ctrl.evaluate_rule(_rule("apps-ogp", "wan-internet", 443)).verdict == "approved_for_human"
+
+
+@pytest.mark.parametrize("src", ["guest-wifi", "iot-cameras", "wan-internet"])
+def test_untrusted_to_lan_needs_a_documented_exception(src: str) -> None:
+    ctrl = MockNetworkController()
+    assert ctrl.evaluate_rule(_rule(src, "lan-trusted", 443)).verdict == "dangerous"
+    assert ctrl.evaluate_rule(_rule(src, "lan-trusted", 443, exception_reason="yes")).verdict == "dangerous"
+    dec = ctrl.evaluate_rule(_rule(src, "lan-trusted", 443, exception_reason="Guests print through the lobby print server"))
+    assert dec.verdict == "approved_for_human"
