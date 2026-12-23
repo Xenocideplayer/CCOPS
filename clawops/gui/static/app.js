@@ -1400,43 +1400,136 @@ MOUNT.console = (root) => {
     } catch (e) { toast(e.message, 'bad'); }
   }
   function drawFeed() {
-    feed.replaceChildren(...(S.replies.length ? S.replies.map((r) => h('div', { class: 'reply' },
-      h('h3', {},
-        r.error ? pill('error', 'critical', true) : null,
-        r.intent ? pill(r.intent, r.intent === 'fix' ? 'degraded' : 'unknown', true) : null,
-        r.title || 'Not understood',
-        r.verdict ? pill(r.verdict, r.verdict === 'ready_for_human_approval' ? 'healthy' : r.verdict === 'needs_revision' ? 'degraded' : 'critical', true) : null),
-      ...(r.lines || []).map((l) => h('p', { text: l })),
-      r.verification && (r.verification.stage0_blockers || []).length
-        ? h('div', { class: 'list' }, r.verification.stage0_blockers.map((b) => h('div', { class: 'callout bad', text: b })))
-        : null,
-      r.drafted_plan ? h('pre', { class: 'codebox', text: r.drafted_plan }) : null,
-      r.drafted_plan ? h('div', { class: 'row', style: { marginTop: '8px', gap: '8px', flexWrap: 'wrap' } },
-        r.approval_id
-          ? h('button', { class: 'btn primary small', type: 'button', text: `Open Approvals (ref ${r.approval_id}) →`, onclick: () => go('approvals') })
-          : r.ready_to_queue
-            ? h('button', { class: 'btn primary small', type: 'button', text: 'Queue for human approval', onclick: () => queueFromConsole(r) })
-            : null,
-        h('button', { class: 'btn small', type: 'button', text: 'Send plan to Gatekeeper →', onclick: () => {
-          S.pendingPlan = { req: r.draft_request || r.q, plan: r.drafted_plan, ext: Boolean(r.llm_used) };
-          go('gate');
-        } })) : null,
-      ...(r.details || []).map((l) => h('p', { class: 'mono', text: l })),
-      h('div', { class: 'q', text: `> ${r.q}` }))) : [empty('Ask something', 'Answers appear here. All of them are previews.', 'console')]));
+    feed.replaceChildren(...(S.replies.length ? S.replies.map((r) => {
+      const v = r.verification;
+      const vRows = [];
+      if (v) {
+        for (const b of (v.stage0_blockers || [])) vRows.push(h('div', { class: 'callout bad', text: b }));
+        for (const w of (v.stage0_warnings || [])) vRows.push(h('div', { class: 'callout', text: w }));
+        if (v.primary_review) {
+          const bad3 = v.primary_review.verdict !== 'approve';
+          vRows.push(h('div', {
+            class: bad3 ? 'callout bad' : 'callout',
+            text: `3B (${v.primary_review.model}): ${v.primary_review.verdict} — ${v.primary_review.rationale}`,
+          }));
+        }
+        if (v.second_opinion_review) {
+          const bad14 = v.second_opinion_review.verdict !== 'approve';
+          vRows.push(h('div', {
+            class: bad14 ? 'callout bad' : 'callout',
+            text: `14B (${v.second_opinion_review.model}): ${v.second_opinion_review.verdict} — ${v.second_opinion_review.rationale}`,
+          }));
+        }
+      }
+      return h('div', { class: 'reply' },
+        h('h3', {},
+          r.error ? pill('error', 'critical', true) : null,
+          r.intent ? pill(r.intent, r.intent === 'fix' ? 'degraded' : 'unknown', true) : null,
+          h('span', { text: r.title || 'Not understood' }),
+          r.working ? pill('working…', 'degraded', true) : null,
+          !r.working && r.verdict ? pill(r.verdict.replace(/_/g, ' '), r.verdict === 'ready_for_human_approval' ? 'healthy' : r.verdict === 'needs_revision' ? 'degraded' : 'critical', true) : null),
+        ...(r.lines || []).map((l) => h('p', { text: l })),
+        vRows.length ? h('div', { class: 'list', style: { marginTop: '6px', marginBottom: '6px' } }, vRows) : null,
+        r.drafted_plan ? h('pre', { class: 'codebox', text: r.drafted_plan }) : null,
+        r.drafted_plan ? h('div', { class: 'row', style: { marginTop: '8px', gap: '8px', flexWrap: 'wrap' } },
+          r.approval_id
+            ? h('button', { class: 'btn primary small', type: 'button', text: `Open Approvals (ref ${r.approval_id}) →`, onclick: () => go('approvals') })
+            : r.ready_to_queue
+              ? h('button', { class: 'btn primary small', type: 'button', text: 'Queue for human approval', onclick: () => queueFromConsole(r) })
+              : null,
+          h('button', { class: 'btn small', type: 'button', text: 'Send plan to Gatekeeper →', onclick: () => {
+            S.pendingPlan = { req: r.draft_request || r.q, plan: r.drafted_plan, ext: Boolean(r.llm_used) };
+            go('gate');
+          } })) : null,
+        ...(r.details || []).map((l) => h('p', { class: 'mono', text: l })),
+        h('div', { class: 'q', text: `> ${r.q}` }));
+    }) : [empty('Ask something', 'Answers appear here. All of them are previews.', 'console')]));
+  }
+  async function streamAsk(payload, onEvent) {
+    const res = await fetch('/api/ask', {
+      method: 'POST',
+      headers: { 'X-ClawOps-Token': TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let msg = `Request failed (HTTP ${res.status}).`;
+      try { const j = await res.json(); if (j && j.detail) msg = j.detail; } catch (_) {}
+      throw new Error(msg);
+    }
+    if (!res.body || !res.headers.get('content-type')?.includes('text/event-stream')) {
+      onEvent({ type: 'result', payload: await res.json() });
+      return;
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const chunk = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        for (const line of chunk.split('\n')) {
+          if (!line.startsWith('data: ')) continue;
+          try { onEvent(JSON.parse(line.slice(6))); } catch (_) {}
+        }
+      }
+    }
   }
   async function ask(q, useLlm = false, draftPlan = false) {
     q = (q || '').trim(); if (!q) { toast('Enter a request first.', 'warn'); return; }
     askBtn.disabled = true; planBtn.disabled = true;
     askBtn.textContent = !draftPlan && useLlm ? 'Thinking…' : 'Ask';
     planBtn.textContent = draftPlan ? 'Planning & verifying…' : 'Plan & verify';
-    try {
-      const r = await api('/api/ask', { request: q, use_llm: Boolean(useLlm), draft_plan: Boolean(draftPlan) });
-      S.replies.unshift({ ...r, q });
-      if (useLlm) refresh();
-    } catch (e) { S.replies.unshift({ error: true, title: 'Not understood', lines: [e.message], q }); }
+    input.value = '';
+    if (draftPlan || useLlm) {
+      const live = {
+        working: true,
+        title: draftPlan ? 'Decision tree' : 'Local 14B',
+        intent: draftPlan ? 'fix' : null,
+        lines: [draftPlan ? 'Starting decision tree (read-only gather → plan → Gatekeeper)…' : 'Gathering read-only telemetry…'],
+        details: [],
+        q,
+      };
+      S.replies.unshift(live);
+      S.replies = S.replies.slice(0, 10);
+      drawFeed();
+      try {
+        await streamAsk(
+          { request: q, use_llm: Boolean(useLlm), draft_plan: Boolean(draftPlan), stream: true },
+          (ev) => {
+            if (ev.type === 'step') {
+              if (ev.intent) live.intent = ev.intent;
+              live.lines = [ev.step];
+              if (live.details[live.details.length - 1] !== ev.step) live.details.push(ev.step);
+              drawFeed();
+            } else if (ev.type === 'result' && ev.payload) {
+              Object.assign(live, ev.payload, { working: false, q });
+              drawFeed();
+            } else if (ev.type === 'error') {
+              Object.assign(live, { working: false, error: true, title: 'Not understood', lines: [ev.detail || 'Request failed'], q });
+              drawFeed();
+            }
+          },
+        );
+        if (live.working) { live.working = false; drawFeed(); }
+        if (useLlm) refresh();
+      } catch (e) {
+        Object.assign(live, { working: false, error: true, title: 'Not understood', lines: [e.message], q });
+        drawFeed();
+      }
+    } else {
+      try {
+        const r = await api('/api/ask', { request: q, use_llm: false, draft_plan: false });
+        S.replies.unshift({ ...r, q });
+      } catch (e) { S.replies.unshift({ error: true, title: 'Not understood', lines: [e.message], q }); }
+      S.replies = S.replies.slice(0, 10);
+      drawFeed();
+    }
     askBtn.disabled = false; planBtn.disabled = false;
     askBtn.textContent = 'Ask'; planBtn.textContent = 'Plan & verify';
-    S.replies = S.replies.slice(0, 10); input.value = ''; drawFeed();
   }
   drawFeed();
   let known = -1, initLlm = false;

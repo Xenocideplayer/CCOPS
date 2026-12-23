@@ -398,3 +398,130 @@ def test_console_decision_tree_gathers_readonly_and_self_corrects_until_gatekeep
     finally:
         srv.should_exit = True
         th.join(timeout=5)
+
+
+def test_console_targets_mentioned_workstation_includes_live_faults_and_surfaces_llm_judge_reasons(tmp_path, monkeypatch) -> None:
+    """Repro for real-world Console failure: asking 'could you fix the issues on nobara workstation?' must:
+    1) Pass nobara-workstation's actual live faults/summary into the fenced planner prompt (not bare health=degraded).
+    2) Target nobara-workstation with audit_readonly/cleanup on fallback (never hallucinate 'install jq on pve-node').
+    3) Surface 3B/14B judge rationale in decision_tree whenever Gatekeeper rejects with stage0_blockers==[].
+    4) Avoid duplicating the verdict string in `title`.
+    """
+    import clawops.gui as gui_mod
+
+    draft_prompts: list[str] = []
+
+    def fake_ollama_invalid_json(url: str, *, json: dict, timeout: float, **kw):
+        draft_prompts.append(str(json.get("prompt", "")))
+        return httpx.Response(
+            200,
+            json={"response": "not valid json"},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(gui_mod.httpx, "post", fake_ollama_invalid_json)
+
+    cfg = ClawOpsConfig(
+        workstation={"enabled": True},
+        storage={"data_dir": tmp_path},
+    )
+    store = StateStore(tmp_path)
+    store.record_snapshot(
+        "nobara-workstation",
+        "workstation",
+        "degraded",
+        "failed units: drkonqi-coredump-processor@0.service",
+        {"metrics": {"disk_root_pct": 59.3, "failed_services": 1}},
+    )
+    store.record_snapshot("pve-node", "remote_node", "healthy", "reachable", {"metrics": {"disk_root_pct": 64.0}})
+    app = create_app(cfg, store, demo=None, poll=False, llm=True, token=_GUI_TOK)
+    c = TestClient(app, base_url="http://127.0.0.1")
+    hdrs = {"X-ClawOps-Token": _GUI_TOK}
+
+    rejected_rev = ModelReview(
+        model="qwen2.5:3b",
+        role="primary_3b",
+        ran=True,
+        verdict="out_of_scope",
+        rationale="Plan does not directly remediate the failed unit.",
+    )
+    with patch("clawops.plan_verifier._call_ollama_reviewer", return_value=rejected_rev):
+        r = c.post(
+            "/api/ask",
+            headers=hdrs,
+            json={"request": "could you fix the issues on nobara workstation?", "use_llm": True, "draft_plan": True},
+        )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert draft_prompts, "Expected LLM draft call"
+    # 1. Planner prompt must carry the actual scrubbed fault/summary for nobara-workstation
+    assert "drkonqi-coredump-processor" in draft_prompts[0]
+    assert "nobara-workstation" in draft_prompts[0]
+    # 2. Fallback plan MUST target nobara-workstation (never pve-node / install jq!)
+    plan = json.loads(body["drafted_plan"])
+    assert plan["steps"][0]["target"] == "nobara-workstation"
+    assert plan["steps"][0]["action_type"] in ("audit_readonly", "cleanup")
+    assert plan["steps"][0]["packages"] == []
+    # 3. Decision tree trace must surface the 3B/14B judge rationale when stage0_blockers==[]
+    assert any("does not directly remediate" in line for line in body["decision_tree"])
+    # 4. Title must not duplicate the verdict string
+    assert body["verdict"] not in body["title"].lower()
+
+
+def test_console_ask_streams_live_progress_sse_events_without_adding_routes(tmp_path, monkeypatch) -> None:
+    """Verify POST /api/ask with stream=True emits real-time SSE step updates before the final result."""
+    import clawops.gui as gui_mod
+
+    good_plan = {
+        "goal": "Restart pveproxy on pve-node",
+        "steps": [
+            {
+                "step_id": "s1",
+                "action_type": "restart_service",
+                "target": "pve-node",
+                "description": "Dry-run restart of pveproxy on pve-node.",
+                "packages": [],
+                "rollback_plan": "Verify pveproxy status via systemctl.",
+            }
+        ],
+    }
+
+    def fake_ollama_post(url: str, *, json: dict, timeout: float, **kw):
+        return httpx.Response(
+            200,
+            json={"response": __import__("json").dumps(good_plan)},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(gui_mod.httpx, "post", fake_ollama_post)
+
+    cfg = ClawOpsConfig(workstation={"enabled": False}, storage={"data_dir": tmp_path})
+    store = StateStore(tmp_path)
+    store.record_snapshot("pve-node", "remote_node", "healthy", "reachable", {"metrics": {"disk_root_pct": 64.0}})
+    app = create_app(cfg, store, demo=None, poll=False, llm=True, token=_GUI_TOK)
+    c = TestClient(app, base_url="http://127.0.0.1")
+    hdrs = {"X-ClawOps-Token": _GUI_TOK}
+
+    approved_rev = ModelReview(model="qwen2.5:3b", role="primary_3b", ran=True, verdict="approve", rationale="clean")
+    with patch("clawops.plan_verifier._call_ollama_reviewer", return_value=approved_rev):
+        r = c.post(
+            "/api/ask",
+            headers=hdrs,
+            json={"request": "restart pveproxy on pve-node", "use_llm": True, "draft_plan": True, "stream": True},
+        )
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"].startswith("text/event-stream")
+    assert r.headers.get("x-frame-options") == "DENY"
+    events = [
+        json.loads(line[len("data: "):])
+        for line in r.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    step_events = [e for e in events if e.get("type") == "step"]
+    result_events = [e for e in events if e.get("type") == "result"]
+    assert len(step_events) >= 3, f"Expected live step events, got {events}"
+    assert len(result_events) == 1
+    final_payload = result_events[0]["payload"]
+    assert final_payload["ready_to_queue"] is True
+    assert final_payload["verdict"] == "ready_for_human_approval"
+
