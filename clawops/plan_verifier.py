@@ -834,13 +834,18 @@ def verify_execution_plan(
     force_second_opinion: bool = False,
     repo_oracle: Callable[[str], tuple[bool | None, str]] | None = None,
     ollama_client: httpx.Client | None = None,
+    external_ai: bool = False,
 ) -> PlanVerificationResult:
     """Run the 3-layer verification pipeline over a proposed human-readable ExecutionPlan.
 
     `allowed_targets=None` means the caller has no list: targets are only syntax-checked and the result says
     `targets_unverified`. An empty list allows no target at all.
+    `external_ai=True` is the caller saying an external AI wrote the plan. It has the effect of `external_ai_author`
+    but leaves the caller's plan, and so its approval hash, as submitted.
     """
     cfg = ollama_cfg or OllamaTierConfig()
+    if external_ai:
+        plan = plan.model_copy(update={"external_ai_author": True})
     human_md = render_human_plan(plan)
 
     # Layer 0: Deterministic anti-poison + real OS package registry oracle

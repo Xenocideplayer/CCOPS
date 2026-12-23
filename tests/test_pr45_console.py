@@ -94,21 +94,21 @@ def test_console_model_mode_needs_the_llm_option(tmp_path, ollama) -> None:
 def _ups(store, name="ups", **payload) -> None:
     store.record_snapshot(name, "ups", "healthy", "UPS online", {"metrics": {
         "ups_status": "OL", "on_battery": False, "low_battery": False, "power_watts": 238.0, "ups_load_pct": 24.0,
-        "power_watts_estimated": True, "apparent_power_va": 249.0}, **payload})
+        "power_watts_estimated": True, "apparent_power_va": 249.0, "battery_charge_pct": 97.0, "battery_runtime_s": 1200}, **payload})
 
 
 def _site(client) -> dict:
     return client.get("/api/overview", headers=H).json()["site"]
 
 
-POWER_KEYS = ("ups_power_watts", "ups_load_pct", "ups_power_va")
+POWER_KEYS = ("ups_power_watts", "ups_load_pct", "ups_power_va", "battery_pct", "runtime_min")
 
 
 def test_fresh_ups_power_is_shown_with_its_estimate_flag(tmp_path) -> None:
     _, store, client = _env(tmp_path)
     _ups(store)
     site = _site(client)
-    assert [site[k] for k in POWER_KEYS] == [238.0, 24.0, 249.0] and site["ups_power_estimated"] is True
+    assert [site[k] for k in POWER_KEYS] == [238.0, 24.0, 249.0, 97.0, 20] and site["ups_power_estimated"] is True
 
 
 def test_stale_ups_power_is_not_shown_as_current(tmp_path, monkeypatch) -> None:
@@ -117,14 +117,14 @@ def test_stale_ups_power_is_not_shown_as_current(tmp_path, monkeypatch) -> None:
     real = time.time
     monkeypatch.setattr(time, "time", lambda: real() + 7200)
     site = _site(client)
-    assert site["power"] == "stale" and [site[k] for k in POWER_KEYS] == [None] * 3
+    assert site["power"] == "stale" and [site[k] for k in POWER_KEYS] == [None] * len(POWER_KEYS)
 
 
 def test_flagged_or_ambiguous_ups_power_is_not_shown(tmp_path) -> None:
     _, store, client = _env(tmp_path / "a")
     _ups(store, injection_detected=True)
-    assert [_site(client)[k] for k in POWER_KEYS] == [None] * 3
+    assert [_site(client)[k] for k in POWER_KEYS] == [None] * len(POWER_KEYS)
     _, store, client = _env(tmp_path / "b")
     _ups(store)
     _ups(store, name="ups-2")
-    assert [_site(client)[k] for k in POWER_KEYS] == [None] * 3
+    assert [_site(client)[k] for k in POWER_KEYS] == [None] * len(POWER_KEYS)

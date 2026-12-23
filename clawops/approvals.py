@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import secrets
 import sqlite3
 import time
@@ -85,15 +86,18 @@ _SECRETS_ONLY = RedactionConfig(redact_private_ips=False, redact_tailnet_ips=Fal
                                 redact_service_tags=True)
 
 
+def _secret_rules(config: ClawOpsConfig | None) -> RedactionConfig:
+    if config is not None and config.redaction.custom_literals:
+        return _SECRETS_ONLY.model_copy(update={"custom_literals": list(config.redaction.custom_literals)})
+    return _SECRETS_ONLY
+
+
 def _hidden_from_approver(config: ClawOpsConfig | None, text: str) -> bool:
     """True if showing `text` to the approver would hide part of it (a secret, a service tag, a configured literal) or
     if it contains characters that cannot be shown or cannot be told apart on screen. Anything outside ASCII counts:
     right-to-left letters reorder a command and lookalike letters (Cyrillic `а`) spell a different name.
     Addresses are not counted: they are masked but stay readable."""
-    rules = _SECRETS_ONLY
-    if config is not None and config.redaction.custom_literals:
-        rules = _SECRETS_ONLY.model_copy(update={"custom_literals": list(config.redaction.custom_literals)})
-    return redact_text(text, rules)[0] != text or any(
+    return redact_text(text, _secret_rules(config))[0] != text or any(
         (not ch.isprintable() or is_invisible(ch) or ord(ch) > 127) and ch != "\t" for ch in text)
 
 
@@ -237,9 +241,15 @@ class ApprovalQueue:
             if "\t" in text or _hidden_from_approver(self.config, text):
                 raise ApprovalError(f"The plan's {field} has a line break, a secret-like value or characters that would not be "
                                     "shown exactly to the person approving it. Change it and verify the plan again.")
+            if "  " in text:
+                raise ApprovalError(f"The plan's {field} has several spaces in a row, which can wrap on screen and look like "
+                                    "a new line of the plan. Use single spaces and verify the plan again.")
+        if "  " in user_request:
+            raise ApprovalError("The user request has several spaces in a row. Use single spaces and ask again.")
         # Every plan string is plain ASCII now, so these two replacements only touch the template's own punctuation.
         detail = render_human_plan(plan, redact=False).replace("\u2014", "-").replace("\u2192", "->")
-        notes = [json.dumps(str(w))[1:-1] for w in warnings]      # model wording: anything unusual is shown as an escape
+        # Model wording: secrets are masked, padding is collapsed and anything unusual is shown as an escape.
+        notes = [json.dumps(re.sub(" {2,}", " ", redact_text(str(w), _secret_rules(self.config))[0]))[1:-1] for w in warnings]
         detail += "\n\n## Warnings\n" + ("\n".join(f"- {n}" for n in notes) or "- none")
         targets = sorted({s.target for s in plan.steps})
         target = ", ".join(targets)

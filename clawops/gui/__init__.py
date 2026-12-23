@@ -34,10 +34,11 @@ from clawops.store import StateStore
 from clawops import fleetview
 from clawops.approvals import ApprovalError, ApprovalQueue
 from clawops.fleetview import CHART_METRICS, HEALTH_ORDER, safe_text as clean
-from clawops.tui import HELP, Fleet, _metrics, _number, _stale, answer
+from clawops.tui import HELP, Fleet, _number, answer
 
 if TYPE_CHECKING:  # demo code is never imported by the live GUI at module level
     from clawops.demo.gui_feed import DemoFeed
+    from clawops.plan_verifier import PlanVerificationResult
 
 STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {
@@ -180,19 +181,30 @@ class GuiState:
 # payload builders
 # ---------------------------------------------------------------------------
 
-def _current_ups_metrics(config: ClawOpsConfig, rows: list[dict], now: float) -> dict[str, Any]:
-    """The UPS's numbers, or nothing when they are old, flagged, or could belong to either of two UPSes."""
-    ups = [r for r in rows if r["source"] == "ups"]
-    if len(ups) != 1 or _stale(ups[0], now, config) or ups[0]["payload"].get("injection_detected"):
-        return {}
-    return _metrics(ups[0])
-
-
 def _approval_targets(config: ClawOpsConfig, rows: list[dict]) -> list[str]:
     """Targets the Gatekeeper page may queue a command for. A name that cleaning would change is left out: the approval
     would be bound to the changed name, which no executor uses."""
     names = {*(config.configured_target_names() or ()), *config.gating.allowlisted_mutable_targets, *(r["target_id"] for r in rows)}
     return sorted(n for n in names if n and clean(config, n, 80) == n)
+
+
+def _plan_targets(config: ClawOpsConfig) -> list[str]:
+    """Targets a plan may name (what /api/verify-plan accepts). Empty when nothing is configured."""
+    return sorted({n for n in (config.configured_target_names() or ()) if n and clean(config, n, 80) == n})
+
+
+def _plan_notes(res: PlanVerificationResult, external_ai: bool) -> list[str]:
+    """Everything the verifier and its reviewers said about the plan, for the person approving it."""
+    notes = [*res.stage0_warnings, *(f"Unforeseen dependency: {d}" for d in res.unforeseen_dependencies)]
+    if external_ai:
+        notes.append("Submitted as a plan written by an external AI.")
+    for name, review in (("3B", res.primary_review), ("14B", res.second_opinion_review)):
+        if review is None:
+            continue
+        notes += [f"{name} reviewer recommends: {r}" for r in review.recommendations]
+        if review.rationale.strip():
+            notes.append(f"{name} reviewer ({review.verdict}): {review.rationale}")
+    return notes
 
 
 def build_overview(state: GuiState) -> dict[str, Any]:
@@ -201,7 +213,7 @@ def build_overview(state: GuiState) -> dict[str, Any]:
     latest_rows = store.latest_snapshots()
     unifi_row = next((r for r in latest_rows if r["source"] == "unifi"), None)
     unifi_metrics = (unifi_row["payload"].get("metrics") or {}) if unifi_row and isinstance(unifi_row.get("payload"), dict) else {}
-    ups = _current_ups_metrics(config, latest_rows, view.now)
+    ups = fleetview.current_ups_metrics(config, latest_rows, view.now)
     ups_watts = ups.get("power_watts") if _number(ups.get("power_watts"), 100000) else None
     dual_wan = bool(unifi_metrics.get("dual_wan", True)) if (config.unifi is not None or unifi_row is not None) else False
     site = {
@@ -248,6 +260,7 @@ def build_overview(state: GuiState) -> dict[str, Any]:
         "incidents": incidents,
         "decisions": fleetview.decisions(store, 20),
         "approval_targets": _approval_targets(config, latest_rows),
+        "plan_targets": _plan_targets(config),
         "approvals_pending": len(state.approvals.pending()),
         "deployments": deployments,
     }
@@ -589,8 +602,6 @@ def create_app(
             raw = yaml.load(body.plan_text, Loader=_StrictLoader)  # noqa: S506 - SafeLoader subclass
             if not isinstance(raw, dict):
                 raise ValueError("Plan must be a YAML or JSON mapping.")
-            if body.external_ai:
-                raw["external_ai_author"] = True
             plan = ExecutionPlan.model_validate(raw)
         except Exception as exc:
             raise HTTPException(400, f"Invalid plan format: {clean(config, exc, 200)}") from None
@@ -601,13 +612,14 @@ def create_app(
             ollama_cfg=config.ollama,
             allowed_targets=config.configured_target_names(),
             enable_llm=body.use_llm and state.demo is None,
+            external_ai=body.external_ai,           # not written into the plan: the approval is bound to it as pasted
         )
         store.record_action(
             "operator",
             "verify_plan",
             res.verdict,
             {
-                "external_ai": plan.external_ai_author,
+                "external_ai": body.external_ai or plan.external_ai_author,
                 "packages": len(res.package_checks),
                 "blockers": len(res.stage0_blockers),
             },
@@ -625,7 +637,7 @@ def create_app(
                 queued = state.approvals.request_plan(
                     plan,
                     body.user_request,
-                    [*res.stage0_warnings, *(f"Unforeseen dependency: {d}" for d in res.unforeseen_dependencies)],
+                    _plan_notes(res, body.external_ai),
                     f"Verified plan ({res.verdict}) awaiting human approval",
                 )
                 approval_id = queued["id"]

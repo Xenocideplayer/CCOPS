@@ -112,6 +112,25 @@ def test_console_model_switch_is_off_without_the_llm_option() -> None:
     assert "cLlm.disabled = !allowed" in console and "--llm" in console
 
 
+@needs_node
+def test_hotspot_dial_uses_the_sensors_own_limit() -> None:
+    cases = [{"hotspot_c": 96, "hotspot_crit_c": 95}, {"hotspot_c": 110, "hotspot_crit_c": 120},
+             {"hotspot_c": 140, "hotspot_crit_c": 150}, {"hotspot_c": 112}]
+    out = _run(["gaugeLimits"], f"console.log(JSON.stringify({json.dumps(cases)}.map((m) => gaugeLimits('hotspot_c', m))))")
+    assert [x.get("crit") for x in out] == [95, 120, 150, None]                 # no limit known: no colour bands
+    assert out[2]["max"] > 150 and all(x["warn"] < x["crit"] for x in out[:3])
+    from clawops.fleetview import CHART_METRICS
+    assert CHART_METRICS["hotspot_crit_c"] == 250 and "gaugeLimits(key, node.metrics)" in JS
+
+
+def test_plan_presets_use_a_target_a_plan_may_name() -> None:
+    assert "S.data.plan_targets" in JS and "S.data.approval_targets) || [])[0]" not in JS
+
+
+def test_plan_page_shows_the_recommendations() -> None:
+    assert "recommendations" in JS[JS.index("async function runPlan("):JS.index("async function runCleanupDry(")]
+
+
 def test_hotspot_has_a_dial_and_a_history_chart() -> None:
     from clawops.fleetview import CHART_METRICS
     assert "hotspot_c" in CHART_METRICS and JS.count("hotspot_c") >= 2

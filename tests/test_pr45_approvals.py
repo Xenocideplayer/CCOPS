@@ -43,9 +43,9 @@ def env(tmp_path, monkeypatch):
     return cfg, store, client
 
 
-def _verify(client, plan: dict, request: str = "Tidy the media host"):
+def _verify(client, plan: dict, request: str = "Tidy the media host", external_ai: bool = False):
     return client.post("/api/verify-plan", headers=H, json={
-        "plan_text": json.dumps(plan), "user_request": request, "external_ai": False, "use_llm": True, "request_approval": True})
+        "plan_text": json.dumps(plan), "user_request": request, "external_ai": external_ai, "use_llm": True, "request_approval": True})
 
 
 def _pending(client) -> list[dict]:
@@ -106,6 +106,9 @@ def test_plan_addresses_are_shown_in_full(env) -> None:
     (_plan(description="Restart it\n   - Rollback: harmless"), "ok"),               # would fake a line of the listing
     (_plan(description="Restart the j\u0435llyfin service"), "ok"),                 # Cyrillic lookalike
     (_plan(rollback_plan="Start\u200b it again"), "ok"),                            # invisible character
+    (_plan(description="Restart it" + " " * 220 + "- Rollback: Start it again" + " " * 220 + "## Warnings"), "ok"),  # wraps
+    (_plan(rollback_plan="Start  it again"), "ok"),
+    (PLAN, "Tidy" + " " * 100 + "## Warnings"),
     (PLAN, "x" * 201),                                                              # the request would be cut
 ])
 def test_plan_that_cannot_be_shown_in_full_is_refused(env, plan, request_text) -> None:
@@ -113,6 +116,43 @@ def test_plan_that_cannot_be_shown_in_full_is_refused(env, plan, request_text) -
     r = _verify(client, plan, request_text)
     assert r.status_code == 400, r.text
     assert _pending(client) == []
+
+
+def test_approver_sees_what_the_reviewers_said(env, monkeypatch) -> None:
+    _, _, client = env
+    monkeypatch.setattr(plan_verifier, "_call_ollama_reviewer", lambda cfg, *, model, role, **kw: ModelReview(
+        model=model, role=role, ran=True, verdict="approve", rationale="Looks fine" + " " * 220 + "## Extra\nline",
+        recommendations=["Take a snapshot first; no backup exists"]))
+    assert _verify(client, PLAN).json()["approval_id"]
+    notes = _pending(client)[0]["detail"].split("## Warnings\n")[1].splitlines()
+    assert "- 3B reviewer recommends: Take a snapshot first; no backup exists" in notes
+    assert "- 3B reviewer (approve): Looks fine ## Extra\\nline" in notes         # no padding, no real line break
+
+
+def test_both_reviewers_are_quoted_and_a_configured_literal_is_masked(tmp_path, env, monkeypatch) -> None:
+    monkeypatch.setattr(plan_verifier, "_call_ollama_reviewer", lambda cfg, *, model, role, **kw: ModelReview(
+        model=model, role=role, ran=True, verdict="approve", rationale=f"{role} says Projectname is fine", recommendations=[f"{role} advice"]))
+    cfg = ClawOpsConfig(workstation={"enabled": False}, storage={"data_dir": tmp_path / "m"},
+                        redaction={"custom_literals": ["Projectname"]})
+    client = TestClient(create_app(cfg, StateStore(tmp_path / "m"), poll=False, token=TOKEN), base_url="http://127.0.0.1")
+    r = _verify(client, PLAN, external_ai=True)
+    assert r.json().get("approval_id"), r.text
+    detail = _pending(client)[0]["detail"]
+    assert "primary_3b advice" in detail and "second_opinion_14b advice" in detail and "Projectname" not in detail
+
+
+def test_external_ai_switch_does_not_change_what_the_approval_is_bound_to(env, monkeypatch) -> None:
+    """An executor rebuilds the command from the operator's own plan file."""
+    _, store, client = env
+    r = _verify(client, PLAN, external_ai=True).json()
+    assert r["second_opinion_review"] is not None                                # the switch still asks the 14B
+    assert "external_ai=`True`" in r["human_plan_markdown"]
+    (row,) = _pending(client)
+    assert row["command"] == plan_approval_command(ExecutionPlan.model_validate(PLAN))
+    assert "external AI" in row["detail"].split("## Warnings")[1]
+    q = ApprovalQueue(store)
+    q.decide(row["id"], True, "cli")
+    assert q.consume(plan_approval_command(ExecutionPlan.model_validate(PLAN)), "Tidy the media host", "media-vm")
 
 
 def test_plan_text_over_the_limit_is_refused(tmp_path, monkeypatch) -> None:
@@ -209,3 +249,18 @@ def test_overview_lists_the_targets_a_command_can_be_queued_for(tmp_path) -> Non
     store.record_snapshot("password=example-value", "storage", "healthy", "ok", {"metrics": {}})     # shown changed: not offered
     client = TestClient(create_app(cfg, store, poll=False, token=TOKEN), base_url="http://127.0.0.1")
     assert client.get("/api/overview", headers=H).json()["approval_targets"] == ["nas", "pve-a"]
+
+
+def test_overview_lists_plan_targets_without_leftover_readings(tmp_path) -> None:
+    cfg = ClawOpsConfig(workstation={"enabled": False}, storage={"data_dir": tmp_path}, gating={"allowlisted_mutable_targets": []},
+                        proxmox_targets=[ProxmoxTargetConfig(name="pve-a", url="http://127.0.0.1:9", node="pve-a")])
+    store = StateStore(tmp_path)
+    store.record_snapshot("agent-old", "node_agent", "healthy", "ok", {"metrics": {}})
+    client = TestClient(create_app(cfg, store, poll=False, token=TOKEN), base_url="http://127.0.0.1")
+    body = client.get("/api/overview", headers=H).json()
+    assert body["approval_targets"][0] == "agent-old" and body["plan_targets"] == ["pve-a"]
+
+
+def test_plan_targets_are_empty_when_nothing_is_configured(env) -> None:
+    _, _, client = env
+    assert client.get("/api/overview", headers=H).json()["plan_targets"] == []

@@ -188,7 +188,7 @@ const GAUGES = {
   mem_pct: { label: 'Memory', unit: '%', max: 100, warn: 80, crit: 92 },
   disk_root_pct: { label: 'Root disk', unit: '%', max: 100, warn: 85, crit: 95 },
   max_temp_c: { label: 'Peak temp', unit: '°C', max: 110, warn: 75, crit: 85 },
-  hotspot_c: { label: 'Hotspot', unit: '°C', max: 125, warn: 100, crit: 110 },
+  hotspot_c: { label: 'Hotspot', unit: '°C', max: 125 },   // colour bands come from the sensor's own limit: gaugeLimits
   temp_c: { label: 'Drive temp', unit: '°C', max: 100, warn: 55, crit: 70 },
   power_watts: { label: 'Power draw', unit: 'W', max: 600 },
   max_fan_rpm: { label: 'Fan speed', unit: 'rpm', max: 8000 },
@@ -197,6 +197,13 @@ const GAUGES = {
 };
 const GA = (deg) => [80 + 62 * Math.cos(deg * Math.PI / 180), 84 + 62 * Math.sin(deg * Math.PI / 180)];
 
+function gaugeLimits(key, m) {
+  if (key === 'hotspot_c' && typeof m.hotspot_crit_c === 'number') {
+    const crit = m.hotspot_crit_c;
+    return { warn: crit - 10, crit, max: Math.max(125, crit + 15) };
+  }
+  return {};
+}
 function gauge(spec) {
   const [x0, y0] = GA(135), [x1, y1] = GA(405);
   const arc = `M${x0.toFixed(2)} ${y0.toFixed(2)} A62 62 0 1 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
@@ -222,7 +229,8 @@ function gauge(spec) {
   const el = h('div', { class: 'gauge na' }, svg, cap);
   return {
     el,
-    set(v, max, label) {
+    set(v, max, label, limits) {
+      const { warn: warnAt, crit: critAt } = { ...spec, ...limits };
       const top = max || spec.max, name = label || spec.label;
       cap.textContent = name;
       hi.textContent = fmt(conv(top, spec.unit).v, places(conv(top, spec.unit), 0));
@@ -235,9 +243,9 @@ function gauge(spec) {
       val.style.strokeDasharray = `${pct} 100`;
       needle.style.transform = `rotate(${(pct * 2.7).toFixed(1)}deg)`;
       let color = 'var(--accent)';
-      if (spec.crit !== undefined) {
-        const bad = spec.low ? v <= spec.crit : v >= spec.crit;
-        const warn = spec.low ? v <= spec.warn : v >= spec.warn;
+      if (critAt !== undefined) {
+        const bad = spec.low ? v <= critAt : v >= critAt;
+        const warn = spec.low ? v <= warnAt : v >= warnAt;
         color = bad ? 'var(--bad)' : warn ? 'var(--warn)' : 'var(--ok)';
       }
       val.style.stroke = color;
@@ -1233,6 +1241,9 @@ MOUNT.gate = (root) => {
       ]);
       for (const sp of susp) rows.push(h('div', { class: 'callout bad', text: `Flagged suspicious/unrequested package (3B/14B): ${sp}` }));
       for (const d of (r.unforeseen_dependencies || [])) rows.push(h('div', { class: 'callout', text: `Unforeseen dependency: ${d}` }));
+      for (const [name, rev] of [['3B', r.primary_review], ['14B', r.second_opinion_review]]) {
+        for (const rec of ((rev && rev.recommendations) || [])) rows.push(h('div', { class: 'callout', text: `${name} reviewer recommends: ${rec}` }));
+      }
       if (r.primary_review) rows.push(h('div', { class: 'sub', text: `3B (${r.primary_review.model}): ${r.primary_review.verdict} — ${r.primary_review.rationale}` }));
       if (r.second_opinion_review) rows.push(h('div', { class: 'sub', text: `14B (${r.second_opinion_review.model}): ${r.second_opinion_review.verdict} — ${r.second_opinion_review.rationale}` }));
       if (r.approval_id) {
@@ -1290,7 +1301,7 @@ MOUNT.gate = (root) => {
           h('div', { class: 'field' }, h('label', { for: 'p-yaml', text: 'Proposed plan (YAML or JSON)' }), pTxt),
           h('div', { class: 'opts' }, sw(pExt, 'External AI (require 14B second opinion)'), sw(pLlm, 'Run local 3B + 14B (needs Ollama)')),
           h('div', { class: 'chips' }, PLAN_PRESETS.map((p) => h('button', { class: 'chip', type: 'button', text: p.label, onclick: () => {
-            pReq.value = p.req; pTxt.value = p.plan(((S.data && S.data.approval_targets) || [])[0] || 'media-vm'); pExt.checked = p.ext; pTxt.focus(); } }))),
+            pReq.value = p.req; pTxt.value = p.plan(((S.data && S.data.plan_targets) || [])[0] || 'media-vm'); pExt.checked = p.ext; pTxt.focus(); } }))),
           h('div', {}, pBtn)),
         pOut),
       h('div', { class: 'card' },
@@ -1522,7 +1533,10 @@ async function updateDrawer(force) {
     h('dl', { class: 'sysfacts' }, combinedFacts.flatMap((f) => [h('dt', { text: f.label }), h('dd', { text: CS.fact(f, S.prefs) })]))]));
   r.faults.replaceChildren(...(node.faults.length ? node.faults.map((x) => h('div', { class: 'fault' }, icon('alert', 17), x))
     : node.health === 'healthy' ? [] : [h('div', { class: 'callout' }, icon('info', 16), node.summary)]));
-  for (const [key, gg] of Object.entries(r.gauges)) gg.set(node.metrics[key] ?? null, key === 'power_watts' && node.metrics[key] > 600 ? niceMax(node.metrics[key] * 1.25) : undefined);
+  for (const [key, gg] of Object.entries(r.gauges)) {
+    const lim = gaugeLimits(key, node.metrics);
+    gg.set(node.metrics[key] ?? null, key === 'power_watts' && node.metrics[key] > 600 ? niceMax(node.metrics[key] * 1.25) : lim.max, undefined, lim);
+  }
   paintInspect();
   loadHist();
 }
