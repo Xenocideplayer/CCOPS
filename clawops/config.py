@@ -367,13 +367,16 @@ class OllamaTierConfig(_Strict):
     tier1_model: str = "qwen2.5:1.5b"
     tier1_num_gpu: int = 0
     tier1_num_thread: int = 4
+    tier1_num_ctx: int = Field(default=8192, ge=2048, le=131072)
     tier1_keep_alive: str = "60s"
     tier1_timeout_s: float = 25.0
     gatekeeper_model: str = "qwen2.5:3b"
     gatekeeper_num_gpu: int = 0
+    gatekeeper_num_ctx: int = Field(default=8192, ge=2048, le=131072)
     gatekeeper_keep_alive: str = "60s"
     gatekeeper_timeout_s: float = 20.0
     tier2_model: str = "qwen2.5:14b"
+    tier2_num_ctx: int = Field(default=16384, ge=2048, le=131072)
     tier2_keep_alive: str = "5m"
 
 

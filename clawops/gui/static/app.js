@@ -1406,12 +1406,19 @@ MOUNT.console = (root) => {
       if (v) {
         for (const b of (v.stage0_blockers || [])) vRows.push(h('div', { class: 'callout bad', text: b }));
         for (const w of (v.stage0_warnings || [])) vRows.push(h('div', { class: 'callout', text: w }));
+        for (const d of (v.unforeseen_dependencies || [])) vRows.push(h('div', { class: 'callout', text: `Unforeseen dependency: ${d}` }));
         if (v.primary_review) {
           const bad3 = v.primary_review.verdict !== 'approve';
           vRows.push(h('div', {
             class: bad3 ? 'callout bad' : 'callout',
             text: `3B (${v.primary_review.model}): ${v.primary_review.verdict} — ${v.primary_review.rationale}`,
           }));
+          for (const sp of (v.primary_review.suspicious_packages || [])) {
+            vRows.push(h('div', { class: 'callout bad', text: `3B flagged package: ${sp}` }));
+          }
+          for (const rec of (v.primary_review.recommendations || [])) {
+            vRows.push(h('div', { class: 'callout', text: `3B recommendation: ${rec}` }));
+          }
         }
         if (v.second_opinion_review) {
           const bad14 = v.second_opinion_review.verdict !== 'approve';
@@ -1419,6 +1426,12 @@ MOUNT.console = (root) => {
             class: bad14 ? 'callout bad' : 'callout',
             text: `14B (${v.second_opinion_review.model}): ${v.second_opinion_review.verdict} — ${v.second_opinion_review.rationale}`,
           }));
+          for (const sp of (v.second_opinion_review.suspicious_packages || [])) {
+            vRows.push(h('div', { class: 'callout bad', text: `14B flagged package: ${sp}` }));
+          }
+          for (const rec of (v.second_opinion_review.recommendations || [])) {
+            vRows.push(h('div', { class: 'callout', text: `14B recommendation: ${rec}` }));
+          }
         }
       }
       return h('div', { class: 'reply' },

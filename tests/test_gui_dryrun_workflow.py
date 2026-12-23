@@ -525,3 +525,214 @@ def test_console_ask_streams_live_progress_sse_events_without_adding_routes(tmp_
     assert final_payload["ready_to_queue"] is True
     assert final_payload["verdict"] == "ready_for_human_approval"
 
+
+def test_console_passes_generous_num_ctx_and_full_gatekeeper_report_into_revision(tmp_path, monkeypatch) -> None:
+    """Verify:
+    1) OllamaTierConfig defaults to generous context windows (tier2_num_ctx >= 16384, gatekeeper_num_ctx >= 8192)
+       and passes num_ctx + generous num_predict + format='json' to Ollama plan drafting.
+    2) When Gatekeeper rejects/holds Attempt 1 with stage0 package checks + 3B/14B comments, unforeseen_dependencies,
+       and recommendations, Attempt 2 receives BOTH the previous drafted plan JSON AND the full Gatekeeper report
+       so it can cleanly revise the plan until GREEN.
+    """
+    import clawops.gui as gui_mod
+
+    seen_payloads: list[dict] = []
+    attempt1_plan = {
+        "goal": "Install nginx on pve-node",
+        "steps": [
+            {
+                "step_id": "s1",
+                "action_type": "install_package",
+                "target": "pve-node",
+                "description": "Install ngnix reverse proxy on pve-node.",
+                "packages": ["ngnix"],
+                "rollback_plan": "Remove package.",
+            }
+        ],
+    }
+    attempt2_plan = {
+        "goal": "Install nginx on pve-node",
+        "steps": [
+            {
+                "step_id": "s1",
+                "action_type": "install_package",
+                "target": "pve-node",
+                "description": "Install nginx from official apt repository on pve-node and verify port 80.",
+                "packages": ["nginx"],
+                "rollback_plan": "Remove nginx via apt-get remove -y nginx.",
+            }
+        ],
+    }
+
+    def fake_ollama_post(url: str, *, json: dict, timeout: float, **kw):
+        seen_payloads.append(dict(json))
+        payload = attempt1_plan if len(seen_payloads) == 1 else attempt2_plan
+        return httpx.Response(
+            200,
+            json={"response": __import__("json").dumps(payload)},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(gui_mod.httpx, "post", fake_ollama_post)
+
+    cfg = ClawOpsConfig(workstation={"enabled": False}, storage={"data_dir": tmp_path})
+    assert cfg.ollama.tier2_num_ctx >= 16384
+    assert cfg.ollama.gatekeeper_num_ctx >= 8192
+
+    store = StateStore(tmp_path)
+    store.record_snapshot("pve-node", "remote_node", "healthy", "reachable", {"metrics": {"disk_root_pct": 64.0}})
+    app = create_app(cfg, store, demo=None, poll=False, llm=True, token=_GUI_TOK)
+    c = TestClient(app, base_url="http://127.0.0.1")
+    hdrs = {"X-ClawOps-Token": _GUI_TOK}
+
+    rev_attempt1_3b = ModelReview(
+        model="qwen2.5:3b",
+        role="primary_3b",
+        ran=True,
+        verdict="needs_second_opinion",
+        rationale="Package ngnix looks like a typo for nginx.",
+        suspicious_packages=["ngnix"],
+        unforeseen_dependencies=["firewall port 80/443"],
+    )
+    rev_attempt1_14b = ModelReview(
+        model="qwen2.5:14b",
+        role="second_opinion_14b",
+        ran=True,
+        verdict="needs_revision",
+        rationale="Replace typosquatted ngnix with official nginx and state firewall verification.",
+        unforeseen_dependencies=["systemd nginx.service"],
+        recommendations=["Use exact package name 'nginx' and verify port 80."],
+    )
+    rev_attempt2_3b = ModelReview(
+        model="qwen2.5:3b",
+        role="primary_3b",
+        ran=True,
+        verdict="approve",
+        rationale="Exact official nginx package with clear rollback.",
+    )
+    review_seq = iter([rev_attempt1_3b, rev_attempt1_14b, rev_attempt2_3b])
+    with patch("clawops.plan_verifier._call_ollama_reviewer", side_effect=lambda *a, **k: next(review_seq)):
+        r = c.post(
+            "/api/ask",
+            headers=hdrs,
+            json={"request": "install nginx on pve-node", "use_llm": True, "draft_plan": True},
+        )
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ready_to_queue"] is True
+    assert body["verification"]["attempts"] == 2
+    assert len(seen_payloads) == 2
+
+    # 1. Generous context window + output budget + structured JSON mode
+    opts1 = seen_payloads[0]["options"]
+    assert opts1.get("num_ctx", 0) >= 16384
+    assert opts1.get("num_predict", 0) >= 1000
+    assert seen_payloads[0].get("format") == "json"
+
+    # 2. Attempt 2 prompt receives previous plan JSON AND full Gatekeeper report (blockers, package checks, 3B/14B comments, unforeseen deps, recommendations)
+    prompt2 = seen_payloads[1]["prompt"]
+    assert "ngnix" in prompt2
+    assert "did you mean 'nginx'" in prompt2.lower() or "typosquat" in prompt2.lower()
+    assert "firewall port 80/443" in prompt2
+    assert "Use exact package name 'nginx'" in prompt2
+    assert "Install ngnix reverse proxy on pve-node." in prompt2  # previous drafted plan included!
+
+
+def test_console_stops_fail_closed_on_user_requested_slopsquat_and_matches_multiple_targets(tmp_path, monkeypatch) -> None:
+    """Verify two live-discovered invariants:
+    1) When the operator explicitly asks for a non-existent/slopsquatted package and Stage-0 blocks it,
+       the self-revision loop MUST stop immediately (fail-closed) rather than letting the LLM pivot to
+       an unrelated cleanup plan to sneak past Gatekeeper.
+    2) When the operator names multiple targets ('pve-node and nobara-workstation'), the planner prompt
+       explicitly anchors BOTH targets (without falsely matching 'pve' inside 'pve-node').
+    """
+    import clawops.gui as gui_mod
+
+    # Part 1: user-requested slopsquat package must fail-closed on Attempt 1 (no silent pivot to cleanup)
+    calls: list[str] = []
+    slopsquat_plan = {
+        "goal": "Install totally-fake-slopsquat-pkg-9999 on pve-node",
+        "steps": [
+            {
+                "step_id": "s1",
+                "action_type": "install_package",
+                "target": "pve-node",
+                "description": "Install totally-fake-slopsquat-pkg-9999 on pve-node.",
+                "packages": ["totally-fake-slopsquat-pkg-9999"],
+                "rollback_plan": "Remove package.",
+            }
+        ],
+    }
+    sneaky_pivot_plan = {
+        "goal": "Audit pve-node",
+        "steps": [
+            {
+                "step_id": "s1",
+                "action_type": "audit_readonly",
+                "target": "pve-node",
+                "description": "Audit pve-node instead.",
+                "packages": [],
+                "rollback_plan": "Read-only.",
+            }
+        ],
+    }
+
+    def fake_ollama_slopsquat(url: str, *, json: dict, timeout: float, **kw):
+        calls.append(str(json.get("prompt", "")))
+        plan = slopsquat_plan if len(calls) == 1 else sneaky_pivot_plan
+        return httpx.Response(200, json={"response": __import__("json").dumps(plan)}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(gui_mod.httpx, "post", fake_ollama_slopsquat)
+    cfg = ClawOpsConfig(workstation={"enabled": True}, storage={"data_dir": tmp_path})
+    store = StateStore(tmp_path)
+    store.record_snapshot("nobara-workstation", "workstation", "healthy", "ok", {"metrics": {"disk_root_pct": 59.0}})
+    store.record_snapshot("pve", "proxmox", "healthy", "ok", {"metrics": {"disk_root_pct": 64.0}})
+    store.record_snapshot("pve-node", "remote_node", "healthy", "reachable", {"metrics": {"disk_root_pct": 64.0}})
+    app = create_app(cfg, store, demo=None, poll=False, llm=True, token=_GUI_TOK)
+    c = TestClient(app, base_url="http://127.0.0.1")
+    hdrs = {"X-ClawOps-Token": _GUI_TOK}
+
+    bad_rev = ModelReview(model="qwen2.5:3b", role="primary_3b", ran=True, verdict="dangerous", rationale="non-existent package")
+    with patch("clawops.plan_verifier._call_ollama_reviewer", return_value=bad_rev):
+        r = c.post(
+            "/api/ask",
+            headers=hdrs,
+            json={"request": "install totally-fake-slopsquat-pkg-9999 on pve-node", "use_llm": True, "draft_plan": True},
+        )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ready_to_queue"] is False
+    assert body["verdict"] == "rejected"
+    assert body["verification"]["attempts"] == 1, "Must stop fail-closed on Attempt 1 for user-requested non-existent package!"
+    assert len(calls) == 1
+
+    # Part 2: multi-target prompt matches BOTH pve-node and nobara-workstation (and does NOT spuriously match 'pve')
+    multi_prompts: list[str] = []
+    multi_plan = {
+        "goal": "Clean up disk space on pve-node and nobara-workstation",
+        "steps": [
+            {"step_id": "s1", "action_type": "cleanup", "target": "pve-node", "description": "Dry-run cleanup on pve-node.", "packages": [], "rollback_plan": "Dry-run."},
+            {"step_id": "s2", "action_type": "cleanup", "target": "nobara-workstation", "description": "Dry-run cleanup on nobara-workstation.", "packages": [], "rollback_plan": "Dry-run."},
+        ],
+    }
+
+    def fake_ollama_multi(url: str, *, json: dict, timeout: float, **kw):
+        multi_prompts.append(str(json.get("prompt", "")))
+        return httpx.Response(200, json={"response": __import__("json").dumps(multi_plan)}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(gui_mod.httpx, "post", fake_ollama_multi)
+    ok_rev = ModelReview(model="qwen2.5:3b", role="primary_3b", ran=True, verdict="approve", rationale="clean")
+    with patch("clawops.plan_verifier._call_ollama_reviewer", return_value=ok_rev):
+        r2 = c.post(
+            "/api/ask",
+            headers=hdrs,
+            json={"request": "clean up disk space across pve-node and nobara-workstation", "use_llm": True, "draft_plan": True},
+        )
+    assert r2.status_code == 200, r2.text
+    assert multi_prompts
+    assert "pve-node" in multi_prompts[0] and "nobara-workstation" in multi_prompts[0]
+    assert "ALL steps MUST target 'nobara-workstation'" not in multi_prompts[0]
+
+
+

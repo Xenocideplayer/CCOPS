@@ -117,16 +117,19 @@ def _classify_operator_intent(text: str, *, force_plan: bool = False) -> str:
     return "info"
 
 
-def _match_mentioned_target(question: str, known_targets: list[str]) -> str | None:
-    """Match a known target ID mentioned in free-form operator text (e.g. 'nobara workstation' -> 'nobara-workstation')."""
+def _match_mentioned_targets(question: str, known_targets: list[str]) -> list[str]:
+    """Match all known target IDs mentioned in operator text (longest-first, consuming spans so 'pve-node' doesn't also match 'pve')."""
     q_norm = re.sub(r"[^a-z0-9]+", " ", question.lower()).strip()
     if not q_norm:
-        return None
+        return []
+    remaining = f" {q_norm} "
+    matched: list[str] = []
     for target in sorted(known_targets, key=len, reverse=True):
         t_norm = re.sub(r"[^a-z0-9]+", " ", target.lower()).strip()
-        if t_norm and re.search(rf"(?:^|\s){re.escape(t_norm)}(?:$|\s)", q_norm):
-            return target
-    return None
+        if t_norm and f" {t_norm} " in remaining:
+            matched.append(target)
+            remaining = remaining.replace(f" {t_norm} ", " ")
+    return matched
 
 
 def _gather_readonly_node_context(
@@ -520,11 +523,12 @@ def create_app(
             )
             known_targets = sorted({*(n.name for n in config.remote_nodes), *(v.id for v in view.nodes)})
             question_clean = clean(config, body.request, 160)
-            matched_target = _match_mentioned_target(question_clean, known_targets)
+            matched_targets = _match_mentioned_targets(question_clean, known_targets)
+            matched_target = matched_targets[0] if matched_targets else None
             intent = _classify_operator_intent(question_clean, force_plan=True)
             step1 = (
                 f"1. Intent: {intent.upper()} — change requested"
-                + (f" for {matched_target}" if matched_target else "")
+                + (f" for {', '.join(matched_targets)}" if matched_targets else "")
                 + "; routing through read-only gather -> plan -> Gatekeeper."
             )
             decision_tree: list[str] = [step1]
@@ -535,15 +539,16 @@ def create_app(
                 if state.demo is not None
                 else _gather_readonly_node_context(config, question_clean, intent=intent)
             )
-            matched_view = next((v for v in view.nodes if v.id == matched_target), None) if matched_target else None
-            if matched_view is not None:
-                raw_row = raw_by_id.get(matched_view.id)
-                raw_sum = (
-                    "withheld (injection flagged)"
-                    if matched_view.injection
-                    else (clean(config, raw_row.get("summary", ""), 140) if raw_row else matched_view.summary)
-                )
-                gather_note = f"{gather_note} · target {matched_view.id} ({matched_view.source}, {matched_view.health}: {raw_sum})"
+            for mt in matched_targets[:4]:
+                mv = next((v for v in view.nodes if v.id == mt), None)
+                if mv is not None:
+                    raw_row = raw_by_id.get(mv.id)
+                    raw_sum = (
+                        "withheld (injection flagged)"
+                        if mv.injection
+                        else (clean(config, raw_row.get("summary", ""), 140) if raw_row else mv.summary)
+                    )
+                    gather_note = f"{gather_note} · target {mv.id} ({mv.source}, {mv.health}: {raw_sum})"
             step2 = f"2. {gather_note}"
             decision_tree.append(step2)
             emit({"type": "step", "intent": intent, "step": step2})
@@ -679,11 +684,19 @@ def create_app(
                     nonce = secrets.token_hex(8)
                     caps_block = ("\nLive remote_node capabilities:\n" + "\n".join(gather_lines)) if gather_lines else ""
                     fenced = f"<UNTRUSTED_TELEMETRY_{nonce}>\nNodes:\n{nodes_desc}{caps_block}\n</UNTRUSTED_TELEMETRY_{nonce}>"
-                    target_hint = (
-                        f"- The operator specifically asked about target '{matched_target}' — ALL steps MUST target '{matched_target}' (never substitute another node).\n"
-                        if matched_target
-                        else ""
-                    )
+                    if len(matched_targets) == 1:
+                        target_hint = (
+                            f"- The operator specifically asked about target '{matched_targets[0]}' — "
+                            f"ALL steps MUST target '{matched_targets[0]}' (never substitute another node).\n"
+                        )
+                    elif len(matched_targets) > 1:
+                        t_list = ", ".join(matched_targets)
+                        target_hint = (
+                            f"- The operator specifically asked about these targets: {t_list} — "
+                            f"include steps covering ALL of them (matching each target's supported_actions).\n"
+                        )
+                    else:
+                        target_hint = ""
                     feedback_block = (
                         f"\nYour previous draft FAILED Gatekeeper verification with these exact blockers/judge notes — FIX ALL OF THEM:\n{prev_feedback}\n"
                         if prev_feedback
@@ -715,11 +728,16 @@ def create_app(
                             json={
                                 "model": model_name,
                                 "prompt": prompt,
+                                "format": "json",
                                 "stream": False,
                                 "keep_alive": config.ollama.tier2_keep_alive,
-                                "options": {"temperature": 0.1, "num_predict": 420},
+                                "options": {
+                                    "temperature": 0.1,
+                                    "num_ctx": config.ollama.tier2_num_ctx,
+                                    "num_predict": 1200,
+                                },
                             },
-                            timeout=45.0,
+                            timeout=90.0,
                             trust_env=False,
                         )
                         resp.raise_for_status()
@@ -780,18 +798,61 @@ def create_app(
                     emit({"type": "step", "intent": intent, "step": green_line})
                     break
 
-                fb_parts = list(last_verify.stage0_blockers) + list(last_verify.stage0_warnings)
-                if last_verify.primary_review and last_verify.primary_review.verdict != "approve":
-                    fb_parts.append(f"3B review ({last_verify.primary_review.verdict}): {last_verify.primary_review.rationale}")
-                    for sp in last_verify.primary_review.suspicious_packages[:4]:
-                        fb_parts.append(f"3B flagged suspicious_package: {sp}")
-                if last_verify.second_opinion_review and last_verify.second_opinion_review.verdict != "approve":
-                    fb_parts.append(f"14B review ({last_verify.second_opinion_review.verdict}): {last_verify.second_opinion_review.rationale}")
-                    for rec in last_verify.second_opinion_review.recommendations[:4]:
-                        fb_parts.append(f"14B recommendation: {rec}")
-                    for sp in last_verify.second_opinion_review.suspicious_packages[:4]:
-                        fb_parts.append(f"14B flagged suspicious_package: {sp}")
-                prev_feedback = "\n".join(f"- {clean(config, x, 200)}" for x in fb_parts[:12]) or "Revise plan to satisfy all Gatekeeper checks."
+                # Fail-closed security stop: if the operator explicitly requested a non-existent or
+                # typosquatted package that Stage-0 blocked, refuse to let the LLM silently rewrite
+                # the request into an unrelated cleanup/audit plan just to turn Gatekeeper green.
+                q_low = question_clean.lower()
+                blocked_user_pkgs = [
+                    pc.package
+                    for pc in last_verify.package_checks
+                    if pc.status in ("nonexistent", "typosquat_suspect", "invalid_syntax")
+                    and pc.package
+                    and pc.package.lower() in q_low
+                ]
+                if blocked_user_pkgs:
+                    stop_line = (
+                        f"3.{attempt}. Stopped fail-closed: Stage-0 anti-slopsquatting oracle blocked explicitly "
+                        f"requested package(s) ({', '.join(clean(config, p, 48) for p in blocked_user_pkgs[:4])}) — "
+                        "refusing to rewrite around a security block."
+                    )
+                    decision_tree.append(stop_line)
+                    emit({"type": "step", "intent": intent, "step": stop_line})
+                    break
+
+                prev_plan_dump = json.dumps(plan_obj.model_dump(exclude_none=True), indent=2)
+                fb_parts: list[str] = [f"Gatekeeper verdict: {last_verify.verdict}"]
+                for blk in last_verify.stage0_blockers[:20]:
+                    fb_parts.append(f"Stage-0 BLOCKER: {clean(config, blk, 300)}")
+                for warn in last_verify.stage0_warnings[:20]:
+                    fb_parts.append(f"Stage-0 warning: {clean(config, warn, 300)}")
+                for pc in last_verify.package_checks[:20]:
+                    if pc.status not in ("verified_repo", "verified_catalog"):
+                        hint = f" (closest known: {pc.closest_known})" if pc.closest_known else ""
+                        fb_parts.append(
+                            f"Package check '{clean(config, pc.package, 64)}': {pc.status}{hint} — {clean(config, pc.detail, 240)}"
+                        )
+                for dep in last_verify.unforeseen_dependencies[:12]:
+                    fb_parts.append(f"Unforeseen dependency: {clean(config, dep, 200)}")
+                if last_verify.primary_review:
+                    pr = last_verify.primary_review
+                    fb_parts.append(f"3B reviewer ({pr.model}, verdict={pr.verdict}): {clean(config, pr.rationale, 400)}")
+                    for sp in pr.suspicious_packages[:8]:
+                        fb_parts.append(f"3B suspicious_package: {clean(config, sp, 80)}")
+                    for rec in pr.recommendations[:8]:
+                        fb_parts.append(f"3B recommendation: {clean(config, rec, 240)}")
+                if last_verify.second_opinion_review:
+                    sr = last_verify.second_opinion_review
+                    fb_parts.append(f"14B reviewer ({sr.model}, verdict={sr.verdict}): {clean(config, sr.rationale, 400)}")
+                    for sp in sr.suspicious_packages[:8]:
+                        fb_parts.append(f"14B suspicious_package: {clean(config, sp, 80)}")
+                    for rec in sr.recommendations[:8]:
+                        fb_parts.append(f"14B recommendation: {clean(config, rec, 240)}")
+                prev_feedback = (
+                    "Previous drafted plan JSON:\n"
+                    f"{prev_plan_dump}\n\n"
+                    "Full Gatekeeper report (address EVERY blocker, warning, package finding, unforeseen dependency, and reviewer comment):\n"
+                    + "\n".join(f"- {line}" for line in fb_parts)
+                )
 
             assert plan_obj is not None and last_verify is not None
             plan_dict = plan_obj.model_dump(exclude_none=True)
@@ -800,15 +861,37 @@ def create_app(
             verify_summary = {
                 "verdict": last_verify.verdict,
                 "attempts": attempts_used,
-                "stage0_blockers": [clean(config, x, 200) for x in last_verify.stage0_blockers],
-                "stage0_warnings": [clean(config, x, 200) for x in last_verify.stage0_warnings],
+                "stage0_blockers": [clean(config, x, 300) for x in last_verify.stage0_blockers],
+                "stage0_warnings": [clean(config, x, 300) for x in last_verify.stage0_warnings],
+                "unforeseen_dependencies": [clean(config, x, 200) for x in last_verify.unforeseen_dependencies],
+                "package_checks": [
+                    {
+                        "package": clean(config, pc.package, 64),
+                        "status": pc.status,
+                        "closest_known": clean(config, pc.closest_known, 64),
+                        "detail": clean(config, pc.detail, 240),
+                    }
+                    for pc in last_verify.package_checks
+                ],
                 "primary_review": (
-                    {"model": last_verify.primary_review.model, "verdict": last_verify.primary_review.verdict, "rationale": clean(config, last_verify.primary_review.rationale, 240)}
+                    {
+                        "model": last_verify.primary_review.model,
+                        "verdict": last_verify.primary_review.verdict,
+                        "rationale": clean(config, last_verify.primary_review.rationale, 400),
+                        "suspicious_packages": [clean(config, x, 80) for x in last_verify.primary_review.suspicious_packages],
+                        "recommendations": [clean(config, x, 240) for x in last_verify.primary_review.recommendations],
+                    }
                     if last_verify.primary_review
                     else None
                 ),
                 "second_opinion_review": (
-                    {"model": last_verify.second_opinion_review.model, "verdict": last_verify.second_opinion_review.verdict, "rationale": clean(config, last_verify.second_opinion_review.rationale, 240)}
+                    {
+                        "model": last_verify.second_opinion_review.model,
+                        "verdict": last_verify.second_opinion_review.verdict,
+                        "rationale": clean(config, last_verify.second_opinion_review.rationale, 400),
+                        "suspicious_packages": [clean(config, x, 80) for x in last_verify.second_opinion_review.suspicious_packages],
+                        "recommendations": [clean(config, x, 240) for x in last_verify.second_opinion_review.recommendations],
+                    }
                     if last_verify.second_opinion_review
                     else None
                 ),
@@ -896,9 +979,13 @@ def create_app(
                         "prompt": prompt,
                         "stream": False,
                         "keep_alive": config.ollama.tier2_keep_alive,
-                        "options": {"temperature": 0.1, "num_predict": 320},
+                        "options": {
+                            "temperature": 0.1,
+                            "num_ctx": config.ollama.tier2_num_ctx,
+                            "num_predict": 700,
+                        },
                     },
-                    timeout=45.0,
+                    timeout=60.0,
                     trust_env=False,
                 )
                 resp.raise_for_status()
