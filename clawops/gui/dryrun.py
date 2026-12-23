@@ -119,19 +119,35 @@ def _claims_change(data: dict[str, Any]) -> bool:
             or any(r.get("dry_run") is False or r.get("status") == "applied" or bool(r.get("reclaimed_bytes")) for r in items))
 
 
+def _live_path_answer(status: int, data: dict[str, Any], said: str) -> bool:
+    """True for an answer the node agent only gives after it tried the real action: a failed restart, or an install result
+    without `dry_run`. An install that stopped before APPLY changed nothing (such as: no package manager)."""
+    if data.get("dry_run") is True:
+        return False
+    if status >= 500 and said.lower().startswith("restart failed"):
+        return True
+    timeline = data.get("timeline")
+    return ("committed" in data or "rolled_back" in data) and (not isinstance(timeline, list) or "APPLY" in timeline)
+
+
 def _judge(call: Call, status: int, data: dict[str, Any]) -> tuple[str, str]:
     """(outcome, detail). Outcomes: confirmed, failed, unconfirmed, not_run, alert."""
     said = data.get("detail") or data.get("reason")
     said = said if isinstance(said, str) else ""
-    if _claims_change(data):
+    says = f" (it says: {said})" if said else ""
+    if _claims_change(data) or _live_path_answer(status, data, said):
         return "alert", f"the node says this was not a dry-run; it may have made a live change. {said}".strip()
     if status == 401:
         return "not_run", ("check did not run: HTTP 401, the node rejected the token for maintenance calls "
                            "(set maintenance_token_env on this remote node)")
-    if status != 200:
+    if 400 <= status < 500:
         return "not_run", f"check did not run: HTTP {status}{f' ({said})' if said else ''}"
+    if status >= 500:           # it may have received the request and started on it
+        return "unconfirmed", f"the node failed while handling the request: HTTP {status}{says}"
+    if status != 200:
+        return "unconfirmed", f"unexpected answer from the node: HTTP {status}{says}"
     if data.get("dry_run") is not True:
-        return "unconfirmed", "the node did not confirm that this was a dry-run"
+        return "unconfirmed", f"the node did not confirm that this was a dry-run{says}"
     if "actions" not in call.payload:
         return "confirmed", said or "dry-run confirmed"
     results = data.get("results")
@@ -220,6 +236,6 @@ def run(config: ClawOpsConfig, approval: dict[str, Any], plan: ExecutionPlan | N
         "node_calls": done, "not_dry_run": skipped, "sent": sent, "confirmed": count["confirmed"] + count["failed"],
         # True only when every action was answered with dry_run exactly true.
         "dry_run": status_word == "confirmed",
-        # None: a node says it did something, and only looking at that machine can tell what.
-        "executed": None if alert else False,
+        # None: a node did something, or did not say that it only did a dry-run. Only looking at that machine can tell.
+        "executed": None if alert or count["unconfirmed"] else False,
     }

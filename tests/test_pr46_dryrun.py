@@ -211,7 +211,12 @@ def test_dry_run_checks_are_in_the_decision_list_and_nothing_sent_is_not_logged(
 
 @pytest.mark.parametrize("reply, status, outcome", [
     (httpx.Response(401, json={"detail": "unauthorized"}), "not_run", "not_run"),
-    (httpx.Response(500, text="x"), "not_run", "not_run"),
+    (httpx.Response(403, json={"detail": "not allowlisted"}), "not_run", "not_run"),
+    (httpx.Response(500, text="x"), "unconfirmed", "unconfirmed"),
+    (httpx.Response(502, text="x"), "unconfirmed", "unconfirmed"),
+    (httpx.Response(500, json={"detail": "restart failed: x"}), "alert", "alert"),
+    (httpx.Response(500, json={"committed": False, "rolled_back": False}), "alert", "alert"),
+    (httpx.Response(200, json={"committed": False, "rolled_back": False}), "alert", "alert"),
     (httpx.ConnectError("no"), "not_run", "not_run"),
     (httpx.ReadTimeout("slow"), "unconfirmed", "unconfirmed"),
     (httpx.Response(200), "unconfirmed", "unconfirmed"),
@@ -228,7 +233,32 @@ def test_success_is_only_claimed_for_http_200_and_dry_run_true(env, sent, reply,
     assert (out["status"], out["node_calls"][0]["outcome"], out["dry_run"]) == (status, outcome, False)
     assert "Nothing was changed" not in out["report"] and "0 live mutations" not in out["report"]
     if outcome == "alert":
-        assert out["report"].startswith("WARNING") and out["executed"] is None
+        assert out["report"].startswith("WARNING")
+    assert out["executed"] is (False if outcome == "not_run" else None)
+
+
+def test_an_unconfirmed_answer_keeps_the_words_of_the_node(env, sent) -> None:
+    for reply in (httpx.Response(200, json={"detail": "restarted nginx"}), httpx.Response(503, json={"detail": "restarted nginx"})):
+        sent.reply = lambda url, body: reply
+        out = env.check(env.command("systemctl restart nginx", "web")).json()
+        assert out["status"] == "unconfirmed" and "restarted nginx" in out["report"] and out["executed"] is None
+
+
+def test_an_install_that_stopped_before_apply_is_unconfirmed_not_an_alert(env, sent) -> None:
+    timeline = ["PREFLIGHT"]
+    sent.reply = lambda url, body: httpx.Response(200, json={"committed": False, "rolled_back": False, "timeline": timeline,
+                                                             "reason": "no supported package manager detected"})
+    step = {"action_type": "install_package", "packages": ["jq"]}
+    out = env.check(env.plan(step)).json()
+    assert out["status"] == "unconfirmed" and "no supported package manager" in out["report"]
+    timeline.append("APPLY")
+    assert env.check(env.plan(step, goal="again")).json()["status"] == "alert"
+
+
+def test_a_confirmed_install_dry_run_is_not_an_alert(env, sent) -> None:
+    sent.reply = lambda url, body: httpx.Response(200, json={"dry_run": True, "committed": False, "rolled_back": False})
+    out = env.check(env.plan({"action_type": "install_package", "packages": ["jq"]})).json()
+    assert out["status"] == "confirmed" and out["executed"] is False
 
 
 def test_an_alert_stops_the_remaining_steps(env, sent) -> None:
