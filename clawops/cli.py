@@ -524,6 +524,134 @@ def doctor(ctx: click.Context, policy: Path, as_json: bool, offline: bool) -> No
         sys.exit(1)
 
 
+@main.command()
+@click.option("--actions", default="journal_vacuum,pkg_cache,tmp_prune", help="Comma-separated cleanup actions (journal_vacuum,pkg_cache,tmp_prune,docker_dangling).")
+@click.option("--max-age-days", type=int, default=7, help="Retention window in days for journal/tmp pruning (1-90).")
+@click.option("--apply", "do_apply", is_flag=True, help="Attempt live cleanup on allowlisted_mutable_targets (default is strictly --dry-run).")
+@click.option("--approve", "approved", is_flag=True, help="Explicit human approval required together with --apply.")
+@click.option("--record-dir", type=click.Path(path_type=Path), default=None, help="Write a timeline (JSONL) and Markdown report here with IPs, MACs, labelled serials, hostnames, secrets and target names replaced.")
+@click.option("--anonymize-hosts/--no-anonymize-hosts", default=True, show_default=True, help="Replace target names with generic aliases in the --record-dir bundle.")
+@click.option("--no-llm", is_flag=True, help="Use deterministic Stage-0/1 gatekeeper checks only (no Ollama).")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON summary (NOT anonymized).")
+@click.pass_context
+def cleanup(
+    ctx: click.Context,
+    actions: str,
+    max_age_days: int,
+    do_apply: bool,
+    approved: bool,
+    record_dir: Path | None,
+    anonymize_hosts: bool,
+    no_llm: bool,
+    as_json: bool,
+) -> None:
+    """Run staged, fail-closed datacenter cleanup (dry-run by default) and record scrubbed demo logs.
+
+    Only the files written by --record-dir are scrubbed. What this prints, with or without --json, shows real names.
+    """
+    from dataclasses import asdict
+    from clawops.cleanup import record_bundle, run_datacenter_cleanup, validate_cleanup_actions
+    from clawops.gateway_discovery import query_proxmox_cluster_topology, resolve_secret
+
+    config: ClawOpsConfig = ctx.obj["config"]
+    try:
+        action_list = validate_cleanup_actions([a for a in actions.split(",") if a.strip()])
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    # Gather live read-only Dual-WAN, UPS, and Proxmox cluster quorum state for preflight gates
+    # A probe that fails leaves its state unknown, which blocks a live run.
+    wan_state = "unknown" if config.unifi is not None else "not_configured"
+    ups_on_battery: bool | None = None
+    cluster_quorate: bool | None = None
+    pve_summary: dict | None = None
+
+    if config.unifi is not None:
+        try:
+            snap = UnifiAdapter(config.unifi).poll()
+            wan_state = str(snap.metrics.get("wan_state") or "unknown")
+        except Exception:
+            pass
+    if config.ups.enabled:
+        try:
+            from clawops.adapters.base import HealthStatus
+            from clawops.adapters.storage_power import UpsAdapter
+            ups_snap = UpsAdapter(config.ups).poll()
+            if ups_snap.metrics.get("on_battery") or ups_snap.metrics.get("low_battery"):
+                ups_on_battery = True
+            elif ups_snap.status != HealthStatus.UNKNOWN:       # a failed upsc also says on_battery=False
+                ups_on_battery = False
+        except Exception:
+            pass
+    if config.proxmox_targets:
+        seed = config.proxmox_targets[0]
+        tid = resolve_secret(seed.token_id_env)
+        tsec = resolve_secret(seed.token_secret_env)
+        if tid and tsec:
+            try:
+                ptopo = query_proxmox_cluster_topology(seed.url, tid, tsec, verify_tls=seed.verify_tls)
+                cluster_quorate = True if ptopo.standalone else ptopo.quorate
+                pve_summary = {
+                    "cluster_name": ptopo.cluster_name,
+                    "quorate": ptopo.quorate,
+                    "nodes": [{"name": n.name, "online": n.online} for n in ptopo.nodes],
+                    "guests": [{"vmid": g.vmid, "type": g.guest_type, "name": g.name, "node": g.node, "status": g.status} for g in ptopo.guests],
+                    "usb_ups_devices": ptopo.usb_ups_devices,
+                }
+            except Exception:
+                pass
+
+    report = None
+    try:
+        report = run_datacenter_cleanup(
+            config,
+            actions=action_list,
+            apply=do_apply,
+            approved=approved,
+            max_age_days=max_age_days,
+            wan_state=wan_state,
+            ups_on_battery=ups_on_battery,
+            cluster_quorate=cluster_quorate,
+            proxmox_summary=pve_summary,
+            use_llm_gate=not no_llm,
+        )
+        if record_dir is not None:
+            record_bundle(config, report, record_dir, anonymize_hosts=anonymize_hosts)
+    finally:
+        # Always audited, also when the run or the bundle failed half way.
+        details: dict = {"requested_apply": do_apply, "approved": approved, "completed": report is not None}
+        if report is not None:
+            details.update(
+                targets=len(report.targets),
+                blocked_actions=sum(a.status == "blocked" for t in report.targets for a in t.actions),
+                reclaimable_mb=round(report.total_reclaimable_bytes / (1024 * 1024), 2),
+                reclaimed_mb=round(report.total_reclaimed_bytes / (1024 * 1024), 2),
+                verified_clean=report.verified_clean,
+            )
+        _build_store(config).record_action("datacenter", "cleanup", report.mode if report else "failed", details)
+    if as_json:
+        click.echo(json.dumps(asdict(report), indent=2))
+        return
+    click.echo(
+        f"[clawops cleanup] mode={report.mode} | targets={len(report.targets)} | "
+        f"reclaimable={round(report.total_reclaimable_bytes / (1024 * 1024), 2)} MiB | "
+        f"reclaimed={round(report.total_reclaimed_bytes / (1024 * 1024), 2)} MiB | "
+        f"wan={report.preflight.wan_state} | ups_battery={report.preflight.ups_on_battery} | "
+        f"quorate={report.preflight.cluster_quorate}"
+    )
+    for reason in report.preflight.blocked_reasons:
+        click.echo(f"  not safe to apply: {reason}")
+    for t in report.targets:
+        click.echo(f"  - {t.target_name} ({t.target_kind}, dry_run={t.dry_run}): {len(t.actions)} action(s), healthy={t.healthy_after}")
+        for a in t.actions:
+            mb = round((a.reclaimed_bytes if not a.dry_run else a.reclaimable_bytes) / (1024 * 1024), 2)
+            click.echo(f"      * {a.action}: {a.status} | gate={a.gate_verdict}({a.gate_stage}) | {mb} MiB")
+        for note in t.notes:
+            click.echo(f"      note: {note}")
+    if report.bundle_dir:
+        click.echo(f"  Scrubbed demo bundle written and checked for leaks: {report.bundle_dir}")
+
+
 from clawops.setup_cli import register as _register_setup  # noqa: E402
 
 _register_setup(main)

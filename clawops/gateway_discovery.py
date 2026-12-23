@@ -31,6 +31,10 @@ from clawops.discovery import (
     http_peek,
     plain,
 )
+from clawops.usb_ups import (
+    detect_proxmox_usb_ups_passthrough,
+    parse_proxmox_hardware_usb,
+)
 
 DEFAULT_SECRETS_FILE = Path.home() / ".config" / "clawops" / "secrets.env"
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
@@ -133,9 +137,11 @@ class ProxmoxClusterTopology:
     seed_url: str
     cluster_name: str = ""
     quorate: bool | None = None
+    standalone: bool = False  # status answered with one node and no cluster entry: quorum does not apply
     nodes: list[ProxmoxClusterNode] = field(default_factory=list)
     guests: list[ProxmoxGuest] = field(default_factory=list)
     templates: list[ProxmoxGuest] = field(default_factory=list)
+    usb_ups_devices: list[dict[str, str]] = field(default_factory=list)
     permission_warning: str = ""
 
     def discovery_hints(self) -> dict[str, dict[str, str]]:
@@ -761,6 +767,8 @@ def query_proxmox_cluster_topology(
                         node_id=int(item.get("nodeid") or 0),
                     )
                     nodes_by_name[nname] = node_obj
+            items = body.get("data", []) if isinstance(body, dict) else []
+            topo.standalone = [str(i.get("type", "")).lower() for i in items if isinstance(i, dict)] == ["node"]
 
         # 2. Cluster resources: ALL nodes, QEMU VMs, LXCs, and OS templates across the datacenter
         r_res = http.get("/api2/json/cluster/resources", headers=hdrs)
@@ -839,12 +847,29 @@ def query_proxmox_cluster_topology(
                     cfg_data = body.get("data") if isinstance(body, dict) else None
                     if isinstance(cfg_data, dict):
                         guest.macs = parse_proxmox_net_macs(cfg_data)
+                        for ups in detect_proxmox_usb_ups_passthrough(
+                            guest.node, cfg_data, vmid=guest.vmid, guest_name=guest.name
+                        ):
+                            topo.usb_ups_devices.append(ups.to_public_dict())
 
             # Join any discovered NIC MACs against active UniFi + local ARP table
             for mac in guest.macs:
                 mapped_ip = merged_macs.get(mac)
                 if mapped_ip and mapped_ip not in guest.ips:
                     guest.ips.append(mapped_ip)
+
+        # 4. Opportunistic read-only USB UPS hardware check per online node
+        #    (silently skipped on 403 because Proxmox maps /hardware/usb to Sys.Modify)
+        for node in topo.nodes:
+            if not node.online:
+                continue
+            r_usb = http.get(f"/api2/json/nodes/{node.name}/hardware/usb", headers=hdrs)
+            if r_usb.status_code == 200:
+                body = r_usb.json()
+                items = body.get("data", []) if isinstance(body, dict) else []
+                if isinstance(items, list):
+                    for ups in parse_proxmox_hardware_usb(node.name, items):
+                        topo.usb_ups_devices.append(ups.to_public_dict())
 
         return topo
     finally:

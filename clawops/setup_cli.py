@@ -368,6 +368,7 @@ def register(main: click.Group) -> None:
                         for g in pve_topo.guests
                     ],
                     "templates": [{"vmid": t.vmid, "name": t.name, "node": t.node} for t in pve_topo.templates],
+                    "usb_ups_devices": pve_topo.usb_ups_devices,
                 }
             click.echo(json.dumps(payload, indent=2))
             return
