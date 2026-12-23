@@ -568,8 +568,17 @@ def cleanup(
 
     if config.unifi is not None:
         try:
-            snap = UnifiAdapter(config.unifi).poll()
-            wan_state = str(snap.metrics.get("wan_state") or "unknown")
+            key_env = config.unifi.api_key_env
+            saved_key = resolve_secret(key_env)
+            prev_val = os.environ.get(key_env)
+            if saved_key and not prev_val:
+                os.environ[key_env] = saved_key
+            try:
+                snap = UnifiAdapter(config.unifi).poll()
+                wan_state = str(snap.metrics.get("wan_state") or "unknown")
+            finally:
+                if saved_key and not prev_val:
+                    os.environ.pop(key_env, None)
         except Exception:
             pass
     if config.ups.enabled:

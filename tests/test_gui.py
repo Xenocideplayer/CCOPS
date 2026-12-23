@@ -306,7 +306,8 @@ def test_gui_exposes_no_mutating_routes():
         posts = {r.path for r in app.routes if "POST" in getattr(r, "methods", set())}
         assert posts == {"/api/poll", "/api/ask", "/api/gate", "/api/demo/scenario",
                          "/api/setup/scan", "/api/setup/cancel", "/api/setup/config",
-                         "/api/approvals/{approval_id}/decision"}
+                         "/api/approvals/{approval_id}/decision",
+                         "/api/verify-plan", "/api/cleanup/preview"}
         for forbidden in ("update", "rollback", "restart", "exec", "run"):
             assert not any(forbidden in p for p in posts)
     finally:

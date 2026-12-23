@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from clawops.network_policy import MockNetworkController, PortRuleProposal
+from clawops.network_policy import MockNetworkController, PortRuleProposal, VlanDefinition
 
 
 def test_benign_ogp_three_tier_vlan_rules_pass_and_support_atomic_rollback() -> None:
@@ -147,3 +147,28 @@ def test_untrusted_to_lan_needs_a_documented_exception(src: str) -> None:
     assert ctrl.evaluate_rule(_rule(src, "lan-trusted", 443, exception_reason="yes")).verdict == "dangerous"
     dec = ctrl.evaluate_rule(_rule(src, "lan-trusted", 443, exception_reason="Guests print through the lobby print server"))
     assert dec.verdict == "approved_for_human"
+
+
+def test_unknown_zone_and_dmz_to_data_fail_closed() -> None:
+    # Unknown/typo zone name must raise instead of silently failing open
+    with pytest.raises(ValueError, match="Unknown VLAN zone"):
+        VlanDefinition(vlan_id=88, name="typo-wan", zone="untrusted", subnet_label="vlan-88")  # type: ignore[arg-type]
+
+    # DMZ is untrusted: cannot expose database port 5432 into data VLAN
+    ctrl = MockNetworkController(
+        vlans=[
+            VlanDefinition(vlan_id=40, name="dmz-edge", zone="dmz", subnet_label="vlan-40-dmz"),
+            VlanDefinition(vlan_id=30, name="data-db", zone="data", subnet_label="vlan-30-data"),
+        ]
+    )
+    dec = ctrl.evaluate_rule(
+        PortRuleProposal(
+            rule_id="dmz-to-db",
+            source_vlan="dmz-edge",
+            dest_vlan="data-db",
+            dest_service="postgres",
+            port=5432,
+            purpose="Direct DB query from DMZ",
+        )
+    )
+    assert dec.verdict == "dangerous"

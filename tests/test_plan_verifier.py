@@ -487,3 +487,15 @@ def test_cli_checks_targets_against_the_config(tmp_path) -> None:
         res = json.loads(out.output)
         assert any("outside allowed_targets" in b for b in res["stage0_blockers"]) is blocked
         assert not any("targets_unverified" in w for w in res["stage0_warnings"])
+
+
+def test_a_plan_naming_an_external_author_needs_the_14b_even_without_the_option() -> None:
+    named = _plan(author_model="some-cloud-ai")
+    assert _verify(named).second_opinion_review.ran and _verify(named).verdict == "ready_for_human_approval"
+    res = _verify(named, r14b=httpx.ReadTimeout("slow"))
+    assert res.verdict == "needs_revision" and any("14B" in w for w in res.stage0_warnings)
+    res = _verify(named, enable_llm=False)
+    assert res.verdict == "needs_revision" and any("14B second opinion" in w for w in res.stage0_warnings)
+    assert _verify(_plan(author_model="operator")).second_opinion_review is None
+    # Claiming to be the operator does not switch the caller's external-AI option off
+    assert _verify(_plan(author_model="operator", external=True)).second_opinion_review is not None

@@ -80,6 +80,28 @@ class ScenarioRequest(BaseModel):
     scenario: str = Field(min_length=1, max_length=20)
 
 
+class PlanVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    plan_text: str = Field(min_length=2, max_length=16384)
+    user_request: str = Field(min_length=1, max_length=500)
+    external_ai: bool = True
+    use_llm: bool = False
+
+
+class CleanupDryRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    actions: list[str] = Field(default_factory=lambda: ["journal_vacuum", "pkg_cache", "tmp_prune"], max_length=8)
+    max_age_days: int = Field(default=7, ge=1, le=90)
+
+
+def _preflight_state(config: ClawOpsConfig, view: fleetview.FleetView) -> tuple[str, bool | None]:
+    """The overview's WAN and power readings as preflight input. Stale, missing or unreadable stays unknown."""
+    wan = {"WAN1": "primary_healthy", "WAN2": "backup_failover", "degraded": "degraded"}.get(view.wan, "unknown")
+    if config.unifi is None and wan == "unknown":
+        wan = "not_configured"
+    return wan, {"mains": False, "battery": True, "low battery": True}.get(view.power)
+
+
 class GuiState:
     """Everything the request handlers share."""
 
@@ -420,6 +442,116 @@ def create_app(
             "llm_used": body.use_llm and state.demo is None,
             "executed": False,
         }
+
+    @app.post("/api/verify-plan")
+    def verify_plan_api(body: PlanVerifyRequest) -> dict[str, Any]:
+        """Verify an AI-proposed human-readable plan (Stage-0 repo oracle + optional 3B/14B). Never executes."""
+        import yaml
+        from dataclasses import asdict
+        from clawops.config import _StrictLoader
+        from clawops.plan_verifier import ExecutionPlan, verify_execution_plan
+
+        with gate_lock:
+            now = time.monotonic()
+            gate_times[:] = [t for t in gate_times if now - t < 10.0]
+            if len(gate_times) >= 20:
+                raise HTTPException(429, "Too many checks at once. Wait a few seconds.")
+            gate_times.append(now)
+
+        try:
+            raw = yaml.load(body.plan_text, Loader=_StrictLoader)  # noqa: S506 - SafeLoader subclass
+            if not isinstance(raw, dict):
+                raise ValueError("Plan must be a YAML or JSON mapping.")
+            if body.external_ai:
+                raw["external_ai_author"] = True
+            plan = ExecutionPlan.model_validate(raw)
+        except Exception as exc:
+            raise HTTPException(400, f"Invalid plan format: {clean(config, exc, 200)}") from None
+
+        res = verify_execution_plan(
+            plan,
+            user_request=body.user_request,
+            ollama_cfg=config.ollama,
+            enable_llm=body.use_llm and state.demo is None,
+        )
+        store.record_action(
+            "operator",
+            "verify_plan",
+            res.verdict,
+            {
+                "external_ai": plan.external_ai_author,
+                "packages": len(res.package_checks),
+                "blockers": len(res.stage0_blockers),
+            },
+        )
+        data = asdict(res)
+        data["executed"] = False
+        return data
+
+    @app.post("/api/cleanup/preview")
+    def cleanup_dry_run_api(body: CleanupDryRunRequest) -> dict[str, Any]:
+        """Strictly read-only datacenter cleanup preview (apply=False hard-coded; never deletes files)."""
+        from dataclasses import asdict
+        from clawops.cleanup import evaluate_cleanup_preflight, run_datacenter_cleanup, validate_cleanup_actions
+
+        with gate_lock:
+            now = time.monotonic()
+            gate_times[:] = [t for t in gate_times if now - t < 10.0]
+            if len(gate_times) >= 20:
+                raise HTTPException(429, "Too many checks at once. Wait a few seconds.")
+            gate_times.append(now)
+
+        try:
+            clean_actions = validate_cleanup_actions(body.actions)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+        live_wan, live_ups_battery = _preflight_state(config, fleetview.read(config, store))
+        if state.demo is not None:
+            return {
+                "mode": "dry_run",
+                "approved": False,
+                "executed": False,
+                "preflight": asdict(evaluate_cleanup_preflight(
+                    wan_state=live_wan, ups_on_battery=live_ups_battery, cluster_quorate=True)),
+                "total_reclaimable_bytes": 134217728,
+                "total_reclaimed_bytes": 0,
+                "targets": [
+                    {
+                        "target_name": "demo-workstation",
+                        "target_kind": "workstation",
+                        "dry_run": True,
+                        "disk_pct_before": 61.0,
+                        "disk_pct_after": 61.0,
+                        "healthy_after": True,
+                        "actions": [
+                            {"action": a, "dry_run": True, "status": "planned", "gate_verdict": "safe", "reclaimable_bytes": 44739242 if a == "journal_vacuum" else 0, "reclaimed_bytes": 0}
+                            for a in clean_actions
+                        ],
+                        "notes": ["Demo mode: read-only synthetic preview."],
+                    }
+                ],
+            }
+
+        report = run_datacenter_cleanup(
+            config,
+            actions=clean_actions,
+            apply=False,
+            approved=False,
+            max_age_days=body.max_age_days,
+            wan_state=live_wan,
+            ups_on_battery=live_ups_battery,
+            use_llm_gate=False,
+        )
+        store.record_action(
+            "datacenter",
+            "cleanup_dry_run",
+            report.mode,
+            {"targets": len(report.targets), "reclaimable_mb": round(report.total_reclaimable_bytes / (1024 * 1024), 2)},
+        )
+        payload = asdict(report)
+        payload["executed"] = False
+        return payload
 
     @app.post("/api/demo/scenario")
     def scenario(body: ScenarioRequest) -> dict[str, Any]:
