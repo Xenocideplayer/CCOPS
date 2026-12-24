@@ -21,14 +21,44 @@ Hardware access is **read-only by design**. There is no code path that powers, r
 
 ## 2. Requirements
 
-| Need | Notes |
+### Core (required)
+
+| Need | Minimum / Notes |
 | --- | --- |
-| Python 3.11 or newer and [uv](https://docs.astral.sh/uv/) | `uv sync --frozen` installs everything pinned in `uv.lock`. |
-| Linux for hardware work | The updater tests and several probes need symlinks and Linux tools. On Windows use WSL Ubuntu. |
-| `ipmitool` | Only for IPMI targets, which are older BMCs without Redfish (for example Dell iDRAC 6). |
-| Ollama | Optional. Tier-1 triage uses `qwen2.5:1.5b` and the gatekeeper judge uses `qwen2.5:3b`, both pinned to CPU. Everything works without it using `--no-llm`. |
-| NVIDIA OpenShell and Podman | Optional. Needed only to render and lint policies, run `clawops doctor` fully, or run the sandbox demo. |
-| `upsc` (NUT), `perccli`, `smartctl` | Optional. Only for the opt-in UPS and storage probes. |
+| **OS** | Linux recommended for real hardware probes, systemd services, and updater tests. On Windows use WSL Ubuntu (or run `clawops-probe` natively for read-only host stats). |
+| **Python** | **3.11 or newer** (`3.12` tested in CI). |
+| **Package manager** | [**uv**](https://docs.astral.sh/uv/) — `uv sync --frozen` installs all pinned runtime & test dependencies from `uv.lock` (`FastAPI`, `uvicorn`, `httpx`, `pydantic`, `PyYAML`, `rich`). |
+| **RAM / Disk** | ~150 MB RAM and ~500 MB disk for the collector + Web GUI without local LLMs. |
+
+### Optional: Local AI Stack (zero cloud API keys)
+
+Everything works deterministically with `--no-llm` (zero models needed). To enable local AI triage, 3B/14B Gatekeeper plan auditing, and the Web Console's live SSE Decision Tree (`clawops gui --llm`):
+
+| Component | Recommended Spec / Notes |
+| --- | --- |
+| [**Ollama**](https://ollama.com/) | Local daemon on `http://127.0.0.1:11434` (loopback only). |
+| **Tier-1 Triage (`qwen2.5:1.5b`)** | Pinned to CPU (`tier1_num_gpu: 0`, `tier1_num_ctx: 8192`). ~1.5 GB RAM. |
+| **Gatekeeper Judge (`qwen2.5:3b`)** | Pinned to CPU (`gatekeeper_num_gpu: 0`, `gatekeeper_num_ctx: 8192`). ~2.5 GB RAM. |
+| **Tier-2 Planner & Second-Opinion Auditor (`qwen2.5:14b`)** | GPU recommended (12–16 GB VRAM or 16+ GB unified/system RAM, `tier2_num_ctx: 16384`). |
+
+Pull the three local models once:
+
+```bash
+ollama pull qwen2.5:1.5b
+ollama pull qwen2.5:3b
+ollama pull qwen2.5:14b
+```
+
+### Optional: Hardware Probes & Sandbox Enforcement
+
+| Tool | Needed For |
+| --- | --- |
+| `lm-sensors` (`sensors`) | Local Linux workstation CPU/NVMe/GPU temperatures and fan RPM readings. |
+| `nut-client` (`upsc`) | Live NUT UPS telemetry (mains/battery status, charge %, runtime, real power draw in watts, and load %). |
+| `ipmitool` | Legacy IPMI BMCs without Redfish (e.g. Dell iDRAC 6). Modern iDRAC 7/8/9, iLO, Supermicro, and OpenBMC use HTTPS Redfish directly with no extra binary. |
+| `smartctl` / `perccli` | Opt-in SMART drive health and hardware RAID probes (`storage_probe`). |
+| **Podman + NVIDIA OpenShell (`openshell`)** | Rendering/linting Landlock + L7 proxy policies and running live kernel/network sandbox isolation tests (`./scripts/test-openshell-security.sh`). |
+| **Node.js** | Running the JS panel-layout unit tests and browser console checks (`node openclaw/check_console.cjs`). |
 
 ## 3. Install
 
@@ -112,13 +142,13 @@ Generate a token with `python -c "import secrets; print(secrets.token_hex(24))"`
 | `idrac_targets[]` | `name`, `transport` (`redfish` or `ipmi`), `vendor`, `url` (Redfish), `ipmitool_host` (IPMI), `username_env`, `password_env`, `verify_tls`, `temp_warn_c`, `temp_crit_c` | Redfish for iDRAC 7/8/9, iLO, Supermicro, OpenBMC. IPMI for iDRAC 6 and other legacy BMCs. Defaults: `BMC_USER` and `BMC_PASS`. For several BMCs with different logins, give each target its own `username_env` and `password_env` (named `CLAWOPS_...`, see [Secret variable names](#secret-variable-names)). |
 | `unifi` | `url`, `api_key_env`, `site`, `verify_tls`, `wan1_name`, `wan2_name`, `max_latency_ms`, `max_packet_loss_pct` | Drives the Dual-WAN gate. |
 | `headscale` | `url`, `api_key_env`, `verify_tls`, `key_expiry_warn_days` | Mesh status, read-only. |
-| `remote_nodes[]` | `name`, `url`, `token_env`, `maintenance_token_env`, `verify_tls`, `allowlisted_services` | Hosts running `clawops-node` (Linux) or `clawops-probe` (Windows, macOS, BSD; see [PROBE.md](PROBE.md)). Polled every cycle, in parallel, over `GET /v1/health`. `token_env` defaults to `CLAWOPS_NODE_TOKEN`. `url` must be `http://` or `https://` with no `user:password@`. The name must be safe (letters, digits, `.`, `_`, `-`) and not used by another target. |
+| `remote_nodes[]` | `name`, `url`, `token_env`, `maintenance_token_env`, `verify_tls`, `allow_insecure_maintenance`, `allowlisted_services` | Hosts running `clawops-node` (Linux) or `clawops-probe` (Windows, macOS, BSD; see [PROBE.md](PROBE.md)). Polled every cycle, in parallel, over `GET /v1/health` (including detected USB UPS devices via sysfs). `token_env` defaults to `CLAWOPS_NODE_TOKEN` (read-only). Optional `maintenance_token_env` (strictly `CLAWOPS_*`) names the separate maintenance token, which `clawops cleanup` uses and the GUI sends for the dry-run check of an approved request; it must be a different variable from every node's `token_env`. That token can authorise live changes, so it is sent only over https with `verify_tls: true` or to a loopback or tailnet address, unless `allow_insecure_maintenance: true` (default `false`) is set. A plan step reaches a node only if its target is exactly `name`. See [GUI.md](GUI.md). `url` must be `http://` or `https://` with no `user:password@`. The name must be safe (letters, digits, `.`, `_`, `-`) and not used by another target. |
 | `generic_targets[]` | `name`, `host`, `kind`, `latency_warn_ms`, `probes[]` (1 to 8, each `kind: tcp` with `port` or `kind: http` with `url`, plus `required`, `verify_tls`, `timeout_s`) | Anything else: TCP and HTTP reachability, no credentials. See [DISCOVERY.md](DISCOVERY.md). |
 | `os_info` | `enabled`, `name`, `disk_warn_pct`, `disk_crit_pct`, `mem_warn_pct` | Opt-in extra facts (OS, uptime, memory, disk, battery, restart needed) about the machine ClawOps itself runs on, any OS. See [OS_PLUGINS.md](OS_PLUGINS.md). |
-| `workstation` | `enabled`, `disk_warn_pct`, `disk_crit_pct`, `check_smart` | Local Linux probe. Disable it for hardware-only test runs. |
-| `ups` | `enabled`, `ups_spec`, `lockdown_sandbox` | Opt-in NUT probe. On-battery triggers the lockdown policy. |
+| `workstation` | `enabled`, `disk_warn_pct`, `disk_crit_pct`, `check_smart` | Local Linux probe (CPU, RAM, disk, `sensors` temps & fans, failed systemd units). Disable it for hardware-only test runs. |
+| `ups` | `enabled`, `ups_spec`, `lockdown_sandbox` | Opt-in NUT (`upsc`) probe. Reports battery charge, runtime, `ups.realpower` (watts) and `ups.load` (%) into Overview; on-battery triggers the lockdown policy. |
 | `storage_probe` | `enabled`, `check_perccli`, `perccli_bin`, `smart_devices` | Opt-in RAID and SMART. |
-| `ollama` | `url`, `tier1_model`, `gatekeeper_model`, `*_num_gpu` | Keep `num_gpu: 0`. |
+| `ollama` | `url`, `tier1_model`, `tier1_num_ctx`, `gatekeeper_model`, `gatekeeper_num_ctx`, `tier2_model`, `tier2_num_ctx`, `*_num_gpu` | Keep `tier1_num_gpu: 0` and `gatekeeper_num_gpu: 0`. Context defaults: `8192` (Tier-1 & 3B Gatekeeper) and `16384` (Tier-2 14B planner & second-opinion auditor). |
 | `gating` | `allowlisted_mutable_targets`, `defer_updates_on_backup_wan`, `defer_updates_on_ups_battery`, `auto_rollback_on_verify_failure` | The only targets that may ever be changed. |
 | `self_update` | `repo_url`, `branch`, `install_root`, `keep_releases`, `require_primary_wan` | `repo_url` must be `https://`, `ssh://`, scp-style or a local path. |
 | `storage` | `data_dir`, `retention_days`, `max_jsonl_bytes`, `max_jsonl_backups` | SQLite WAL store location and log rotation. `retention_days` 1 to 3650 (default 14), `max_jsonl_bytes` at least 64 KiB (default 10 MiB), `max_jsonl_backups` 1 to 100 (default 7). |
@@ -214,7 +244,15 @@ uv run clawops-node
 
 **Separate maintenance token (opt-in).** When `CLAWOPS_NODE_MAINTENANCE_TOKEN` is unset, `CLAWOPS_NODE_TOKEN` opens every endpoint, so the token used for monitoring can also restart services and install or upgrade packages. When it is set to a different value, `POST /v1/maintenance/*` accepts only the maintenance token and answers 401 to `CLAWOPS_NODE_TOKEN`; the `GET` endpoints accept either token. The daemon refuses to start if it is set but shorter than 16 characters. Give the collector only `CLAWOPS_NODE_TOKEN`: it just reads `/v1/health`. `clawops cleanup` posts to `/v1/maintenance/cleanup`, dry runs included, so for a node set up this way add `maintenance_token_env: CLAWOPS_<NAME>_MAINT_TOKEN` to its `remote_nodes` entry and set that variable only in the shell where you run the cleanup; `token_env` keeps the read token.
 
-An install records the prior state, installs through `dnf` or `apt`, verifies, and rolls back on failure. A package or unit that is not allowlisted is refused with HTTP 403.
+An install records the prior state, installs through `dnf` or `apt`, verifies, and rolls back on failure. A package or unit that is not allowlisted is refused with HTTP 403. `/v1/health` also scans Linux USB sysfs read-only to report attached UPS hardware (e.g. APC, CyberPower, Eaton, Dell UPS) with its suggested NUT driver.
+
+To install `clawops-node` as a hardened systemd service (starting in safe `CLAWOPS_NODE_DRY_RUN=1` mode with separate read-only and maintenance tokens), place your environment file at `/etc/clawops-node.env` (`chmod 600`) and enable the shipped unit:
+
+```bash
+sudo cp deploy/systemd/clawops-node.service /etc/systemd/system/clawops-node.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now clawops-node.service
+```
 
 ## 9. Run it as a service
 

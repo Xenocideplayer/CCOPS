@@ -269,10 +269,12 @@ def test_gui_static_drawer_close_hardening_gauge_layout_and_host_grouping() -> N
     js = (_ROOT / "clawops" / "gui" / "static" / "app.js").read_text(encoding="utf-8")
     css = (_ROOT / "clawops" / "gui" / "static" / "app.css").read_text(encoding="utf-8")
 
-    # Drawer close button hardening
+    # Drawer close button hardening (and ensure drag-placeholder .ghost is scoped to .pgrid, never disabling .btn.ghost clicks!)
     assert "data-close-drawer" in js
     assert "drawerBuilt = null" in js
     assert ".btn svg{pointer-events:none" in css or "pointer-events:none" in css
+    assert "\n.ghost{" not in css
+    assert ".pgrid .ghost{" in css
 
     # Tightened Fleet vitals panel (no excess bottom padding) & fan auto-scaling
     assert "{ id: 'vitals', el: vitalsPanel, label: 'Fleet vitals', x: 4, y: 6, w: 8, h: 5" in js

@@ -196,6 +196,7 @@ class Tier1TriageWorker:
             "options": {
                 "num_gpu": self.config.tier1_num_gpu,
                 "num_thread": self.config.tier1_num_thread,
+                "num_ctx": self.config.tier1_num_ctx,
                 "temperature": 0.1,
             },
         }

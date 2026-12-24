@@ -783,24 +783,54 @@ const decisionItem = (e) => h('div', { class: 'item' }, pill(e.outcome), h('div'
   h('div', { class: 't1', text: e.action.replace(/_/g, ' ') }), h('div', { class: 't2', text: e.stage ? `Stage · ${e.stage.replace(/_/g, ' ')}` : 'Recorded outcome' })),
   h('span', { class: 'when', text: ago(e.ts) }));
 
+/* What a dry-run answer may claim: green only for an action the node itself confirmed as a dry-run. */
+function dryRunView(r) {
+  const words = { confirmed: ['dry-run confirmed', 'healthy'], failed: ['would fail', 'degraded'], simulated: ['simulated', 'unknown'],
+    unconfirmed: ['unconfirmed', 'degraded'], not_run: ['did not run', 'degraded'], alert: ['MAY HAVE CHANGED', 'critical'] };
+  const rows = (r.node_calls || []).map((c) => {
+    const [word, health] = words[c.outcome] || words.unconfirmed;
+    return { word, health, title: `${c.target} · ${c.endpoint}`, detail: c.detail };
+  });
+  for (const s of (r.not_dry_run || [])) rows.push({ word: 'NOT dry-run', health: 'degraded', title: `${s.target} · ${s.step}`, detail: s.reason });
+  return { rows, tone: r.status === 'confirmed' ? 'ok' : r.status === 'alert' ? 'bad' : 'warn' };
+}
 /* Setup: find devices, choose, build config */
 MOUNT.approvals = (root) => {
   const st = { data: null, key: (S.system && S.system.approvals && S.system.approvals.key) || '', busy: false, timer: 0 };
   const keyBox = h('input', { type: 'password', class: 'input', id: 'ap-key', maxlength: '64', autocomplete: 'off', spellcheck: 'false',
     placeholder: 'Approval key from the terminal', 'aria-label': 'Approval key', value: st.key, oninput: (e) => { st.key = e.target.value; } });
-  const note = h('p', { class: 'sub', text: 'A decision is only recorded here. This page never runs a command. The first answer from the GUI, Discord or the terminal wins.' });
+  const note = h('p', { class: 'sub', text: 'A decision is only recorded here. Approving never runs live changes; you can trigger an explicit dry-run check below to see what the node agent would do.' });
   const list = h('div', { class: 'list' });
   const recent = h('div', { class: 'list' });
+  const dryOut = h('div', { class: 'list', style: { marginTop: '10px' } });
   root.append(h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Waiting for a decision' })),
     h('div', { class: 'form' }, h('div', { class: 'field' }, h('label', { for: 'ap-key', text: 'Approval key' }), keyBox), note), list),
-    h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Recently decided' })), recent));
+    h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h2', { text: 'Recently decided' }),
+      h('span', { class: 'sub', text: 'For 15 minutes after approval, an item can be dry-run against its node agent' })), recent, dryOut));
+  async function runDryRun(a) {
+    if (st.busy) return;
+    st.busy = true;
+    try {
+      const r = await api('/api/cleanup/preview', { approval_id: a.id });
+      const view = dryRunView(r);
+      dryOut.replaceChildren(
+        h('div', { class: view.tone === 'bad' ? 'callout bad' : 'callout', role: view.tone === 'bad' ? 'alert' : 'status' },
+          icon(view.tone === 'ok' ? 'check' : 'info', 16), h('span', { text: r.summary })),
+        ...view.rows.map((x) => h('div', { class: 'item' }, pill(x.word, x.health, true),
+          h('div', { class: 'grow' }, h('div', { class: 't1', text: x.title }), h('div', { class: 't2', text: x.detail })))));
+      S.replies.unshift({ title: `Dry-run report (${a.target})`, lines: [r.summary], details: view.rows.map((x) => `${x.word}: ${x.title}: ${x.detail}`), q: `dry-run approval ${a.id}` });
+      S.replies = S.replies.slice(0, 10);
+      toast(r.summary, view.tone === 'ok' ? undefined : view.tone);
+    } catch (e) { toast(e.message, 'bad'); }
+    st.busy = false;
+  }
   async function decide(a, decision) {
     if (st.busy) return;
     if (!st.key) { toast('Type the approval key first. It is printed in the terminal that started the GUI.', 'err'); keyBox.focus(); return; }
     st.busy = true;
     try {
       await api(`/api/approvals/${encodeURIComponent(a.id)}/decision`, { decision, key: st.key, fingerprint: a.fingerprint });
-      toast(decision === 'approve' ? 'Approved. The command was not run.' : 'Denied.');
+      toast(decision === 'approve' ? 'Approved. Click "Run dry-run check" below to see what the node agent would do.' : 'Denied.');
     } catch (e) { toast(e.message, 'err'); }
     st.busy = false;
     load();
@@ -823,7 +853,9 @@ MOUNT.approvals = (root) => {
     recent.replaceChildren(...(d.recent.length ? d.recent.map((a) => h('div', { class: 'row-item' },
       h('div', {}, h('div', {}, pill(a.state), ' ', h('b', { raw: a.target })), h('div', { class: 'code', raw: a.command }),
         a.detail ? h('div', { class: 'sub', raw: `Scope: ${a.scope}` }) : null),
-      h('div', { class: 'sub', text: a.via ? `via ${a.via}` : '' })))
+      h('div', { class: 'actions' },
+        a.state === 'approved' && a.valid_until > Date.now() / 1000 ? h('button', { class: 'btn small', type: 'button', text: 'Run dry-run check', onclick: () => runDryRun(a) }) : null,
+        h('span', { class: 'sub', text: a.via ? `via ${a.via}` : '' }))))
       : [empty('No decisions yet', 'Approved, denied and expired requests are kept here.', 'info')]));
     if (!d.enabled) note.textContent = 'Approving from this page is turned off. Use Discord or `clawops approvals`.';
   }
@@ -1218,6 +1250,13 @@ MOUNT.gate = (root) => {
   const pLlm = h('input', { type: 'checkbox' });
   const pOut = h('div', { class: 'list', style: { marginTop: '12px' } });
   const pBtn = h('button', { class: 'btn primary', type: 'button', onclick: () => runPlan() }, 'Verify plan');
+  if (S.pendingPlan) {
+    pReq.value = S.pendingPlan.req || '';
+    pTxt.value = S.pendingPlan.plan || '';
+    pExt.checked = Boolean(S.pendingPlan.ext);
+    if (S.system && S.system.llm && !(S.data && S.data.demo)) pLlm.checked = true;
+    S.pendingPlan = null;
+  }
   async function runPlan(requestApproval = false) {
     if (!pReq.value.trim() || !pTxt.value.trim()) { toast('Enter both user request and plan YAML/JSON.', 'warn'); return; }
     pBtn.disabled = true;
@@ -1371,8 +1410,9 @@ MOUNT.gate = (root) => {
 
 /* Console */
 MOUNT.console = (root) => {
-  const input = h('input', { type: 'text', maxlength: 160, placeholder: 'status · why are my nodes degraded? · check pve · show vms', 'aria-label': 'Ask the fleet', autocomplete: 'off' });
+  const input = h('input', { type: 'text', maxlength: 160, placeholder: 'status · why are my nodes degraded? · install jq on pve-node', 'aria-label': 'Ask the fleet', autocomplete: 'off' });
   const askBtn = h('button', { class: 'btn primary', type: 'submit', text: 'Ask' });
+  const planBtn = h('button', { class: 'btn', type: 'button', text: 'Plan & verify', onclick: () => ask(input.value, cLlm.checked, true) });
   const cLlm = h('input', { type: 'checkbox', disabled: true });
   const llmHint = h('div', { class: 'hint', text: 'Off. Start the GUI with --llm to allow it.' });
   const modeSub = h('span', { class: 'sub' });
@@ -1381,16 +1421,16 @@ MOUNT.console = (root) => {
   updateModeLabel();
   const feed = h('div'), picker = h('div', { class: 'nodepick' });
   const quick = ['status', 'why are my nodes degraded?', 'show vms', 'show offline nodes', 'show pending updates', 'show storage', 'show power', 'history', 'review', 'help'];
-  const form = h('form', { class: 'form', onsubmit: (e) => { e.preventDefault(); ask(input.value, cLlm.checked); } },
-    h('div', { class: 'field' }, h('label', { for: 'c-in', text: 'Ask' }),
-      h('div', { class: 'row', style: { gap: '8px' } }, input, askBtn)),
+  const form = h('form', { class: 'form', onsubmit: (e) => { e.preventDefault(); ask(input.value, cLlm.checked, false); } },
+    h('div', { class: 'field' }, h('label', { for: 'c-in', text: 'Ask or draft a plan' }),
+      h('div', { class: 'row', style: { gap: '8px' } }, input, askBtn, planBtn)),
     h('div', { class: 'row' }, sw(cLlm, 'Use local 14B model (read-only, fenced)')), llmHint,
-    h('div', { class: 'chips' }, quick.map((q) => h('button', { class: 'chip', type: 'button', text: q, onclick: () => ask(q, false) }))));
+    h('div', { class: 'chips' }, quick.map((q) => h('button', { class: 'chip', type: 'button', text: q, onclick: () => ask(q, false, false) }))));
   input.id = 'c-in';
   const previewBtn = h('button', { class: 'btn', type: 'button', onclick: () => {
     const nums = [...S.picked].sort((a, b) => a - b);
     if (!nums.length) { toast('Pick at least one node.', 'warn'); return; }
-    ask(`update nodes ${ranges(nums)}`, false);
+    ask(`update nodes ${ranges(nums)}`, false, false);
   } }, 'Preview update');
   root.append(h('div', { class: 'split' },
     h('div', { class: 'grid', style: { alignContent: 'start' } },
@@ -1401,24 +1441,169 @@ MOUNT.console = (root) => {
   const ranges = (nums) => { const out = []; let a = nums[0], b = a;
     for (const n of nums.slice(1).concat([null])) { if (n === b + 1) { b = n; continue; } out.push(a === b ? `${a}` : `${a}-${b}`); a = b = n; }
     return out.join(','); };
-  function drawFeed() {
-    feed.replaceChildren(...(S.replies.length ? S.replies.map((r) => h('div', { class: 'reply' },
-      h('h3', {}, r.error ? pill('error', 'critical', true) : null, r.title || 'Not understood', r.verdict ? pill(r.verdict) : null),
-      ...(r.lines || []).map((l) => h('p', { text: l })), ...(r.details || []).map((l) => h('p', { class: 'mono', text: l })),
-      h('div', { class: 'q', text: `> ${r.q}` }))) : [empty('Ask something', 'Answers appear here. All of them are previews.', 'console')]));
-  }
-  async function ask(q, useLlm = false) {
-    q = (q || '').trim(); if (!q) return;
-    askBtn.disabled = true;
-    askBtn.textContent = useLlm ? 'Thinking…' : 'Ask';
+  async function queueFromConsole(r) {
     try {
-      const r = await api('/api/ask', { request: q, use_llm: Boolean(useLlm) });
-      S.replies.unshift({ ...r, q });
-      if (useLlm) refresh();
-    } catch (e) { S.replies.unshift({ error: true, title: 'Not understood', lines: [e.message], q }); }
-    askBtn.disabled = false;
-    askBtn.textContent = 'Ask';
-    S.replies = S.replies.slice(0, 10); input.value = ''; drawFeed();
+      const qr = await api('/api/verify-plan', {
+        user_request: r.draft_request || r.q,
+        plan_text: r.drafted_plan,
+        external_ai: false,
+        use_llm: Boolean(r.llm_used),
+        request_approval: true,
+      });
+      if (qr.approval_id) {
+        r.approval_id = qr.approval_id;
+        toast(`Queued verified plan for human approval (ref ${qr.approval_id}).`);
+        refresh();
+        drawFeed();
+      } else {
+        toast(`Plan held by Gatekeeper (${qr.verdict}) — cannot queue.`, 'warn');
+      }
+    } catch (e) { toast(e.message, 'bad'); }
+  }
+  function drawFeed() {
+    feed.replaceChildren(...(S.replies.length ? S.replies.map((r) => {
+      const v = r.verification;
+      const vRows = [];
+      if (v) {
+        for (const b of (v.stage0_blockers || [])) vRows.push(h('div', { class: 'callout bad', text: b }));
+        for (const w of (v.stage0_warnings || [])) vRows.push(h('div', { class: 'callout', text: w }));
+        for (const d of (v.unforeseen_dependencies || [])) vRows.push(h('div', { class: 'callout', text: `Unforeseen dependency: ${d}` }));
+        if (v.primary_review) {
+          const bad3 = v.primary_review.verdict !== 'approve';
+          vRows.push(h('div', {
+            class: bad3 ? 'callout bad' : 'callout',
+            text: `3B (${v.primary_review.model}): ${v.primary_review.verdict} — ${v.primary_review.rationale}`,
+          }));
+          for (const sp of (v.primary_review.suspicious_packages || [])) {
+            vRows.push(h('div', { class: 'callout bad', text: `3B flagged package: ${sp}` }));
+          }
+          for (const rec of (v.primary_review.recommendations || [])) {
+            vRows.push(h('div', { class: 'callout', text: `3B recommendation: ${rec}` }));
+          }
+        }
+        if (v.second_opinion_review) {
+          const bad14 = v.second_opinion_review.verdict !== 'approve';
+          vRows.push(h('div', {
+            class: bad14 ? 'callout bad' : 'callout',
+            text: `14B (${v.second_opinion_review.model}): ${v.second_opinion_review.verdict} — ${v.second_opinion_review.rationale}`,
+          }));
+          for (const sp of (v.second_opinion_review.suspicious_packages || [])) {
+            vRows.push(h('div', { class: 'callout bad', text: `14B flagged package: ${sp}` }));
+          }
+          for (const rec of (v.second_opinion_review.recommendations || [])) {
+            vRows.push(h('div', { class: 'callout', text: `14B recommendation: ${rec}` }));
+          }
+        }
+      }
+      return h('div', { class: 'reply' },
+        h('h3', {},
+          r.error ? pill('error', 'critical', true) : null,
+          r.intent ? pill(r.intent, r.intent === 'fix' ? 'degraded' : 'unknown', true) : null,
+          h('span', { text: r.title || 'Not understood' }),
+          r.working ? pill('working…', 'degraded', true) : null,
+          !r.working && r.verdict ? pill(r.verdict.replace(/_/g, ' '), r.verdict === 'ready_for_human_approval' ? 'healthy' : r.verdict === 'needs_revision' ? 'degraded' : 'critical', true) : null),
+        ...(r.lines || []).map((l) => h('p', { text: l })),
+        vRows.length ? h('div', { class: 'list', style: { marginTop: '6px', marginBottom: '6px' } }, vRows) : null,
+        r.drafted_plan ? h('pre', { class: 'codebox', text: r.drafted_plan }) : null,
+        r.drafted_plan ? h('div', { class: 'row', style: { marginTop: '8px', gap: '8px', flexWrap: 'wrap' } },
+          r.approval_id
+            ? h('button', { class: 'btn primary small', type: 'button', text: `Open Approvals (ref ${r.approval_id}) →`, onclick: () => go('approvals') })
+            : r.ready_to_queue
+              ? h('button', { class: 'btn primary small', type: 'button', text: 'Queue for human approval', onclick: () => queueFromConsole(r) })
+              : null,
+          h('button', { class: 'btn small', type: 'button', text: 'Send plan to Gatekeeper →', onclick: () => {
+            S.pendingPlan = { req: r.draft_request || r.q, plan: r.drafted_plan, ext: Boolean(r.llm_used) };
+            go('gate');
+          } })) : null,
+        ...(r.details || []).map((l) => h('p', { class: 'mono', text: l })),
+        h('div', { class: 'q', text: `> ${r.q}` }));
+    }) : [empty('Ask something', 'Answers appear here. All of them are previews.', 'console')]));
+  }
+  async function streamAsk(payload, onEvent) {
+    const res = await fetch('/api/ask', {
+      method: 'POST',
+      headers: { 'X-ClawOps-Token': TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let msg = `Request failed (HTTP ${res.status}).`;
+      try { const j = await res.json(); if (j && j.detail) msg = j.detail; } catch (_) {}
+      throw new Error(msg);
+    }
+    if (!res.body || !res.headers.get('content-type')?.includes('text/event-stream')) {
+      onEvent({ type: 'result', payload: await res.json() });
+      return;
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const chunk = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        for (const line of chunk.split('\n')) {
+          if (!line.startsWith('data: ')) continue;
+          try { onEvent(JSON.parse(line.slice(6))); } catch (_) {}
+        }
+      }
+    }
+  }
+  async function ask(q, useLlm = false, draftPlan = false) {
+    q = (q || '').trim(); if (!q) { toast('Enter a request first.', 'warn'); return; }
+    askBtn.disabled = true; planBtn.disabled = true;
+    askBtn.textContent = !draftPlan && useLlm ? 'Thinking…' : 'Ask';
+    planBtn.textContent = draftPlan ? 'Planning & verifying…' : 'Plan & verify';
+    input.value = '';
+    if (draftPlan || useLlm) {
+      const live = {
+        working: true,
+        title: draftPlan ? 'Decision tree' : 'Local 14B',
+        intent: draftPlan ? 'fix' : null,
+        lines: [draftPlan ? 'Starting decision tree (read-only gather → plan → Gatekeeper)…' : 'Gathering read-only telemetry…'],
+        details: [],
+        q,
+      };
+      S.replies.unshift(live);
+      S.replies = S.replies.slice(0, 10);
+      drawFeed();
+      try {
+        await streamAsk(
+          { request: q, use_llm: Boolean(useLlm), draft_plan: Boolean(draftPlan), stream: true },
+          (ev) => {
+            if (ev.type === 'step') {
+              if (ev.intent) live.intent = ev.intent;
+              live.lines = [ev.step];
+              if (live.details[live.details.length - 1] !== ev.step) live.details.push(ev.step);
+              drawFeed();
+            } else if (ev.type === 'result' && ev.payload) {
+              Object.assign(live, ev.payload, { working: false, q });
+              drawFeed();
+            } else if (ev.type === 'error') {
+              Object.assign(live, { working: false, error: true, title: 'Not understood', lines: [ev.detail || 'Request failed'], q });
+              drawFeed();
+            }
+          },
+        );
+        if (live.working) { live.working = false; drawFeed(); }
+        if (useLlm) refresh();
+      } catch (e) {
+        Object.assign(live, { working: false, error: true, title: 'Not understood', lines: [e.message], q });
+        drawFeed();
+      }
+    } else {
+      try {
+        const r = await api('/api/ask', { request: q, use_llm: false, draft_plan: false });
+        S.replies.unshift({ ...r, q });
+      } catch (e) { S.replies.unshift({ error: true, title: 'Not understood', lines: [e.message], q }); }
+      S.replies = S.replies.slice(0, 10);
+      drawFeed();
+    }
+    askBtn.disabled = false; planBtn.disabled = false;
+    askBtn.textContent = 'Ask'; planBtn.textContent = 'Plan & verify';
   }
   drawFeed();
   let known = -1, initLlm = false;

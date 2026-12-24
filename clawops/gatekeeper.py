@@ -1062,6 +1062,7 @@ class CommandSafetyGate:
             "options": {
                 "num_gpu": self.config.gatekeeper_num_gpu,
                 "num_thread": self.config.tier1_num_thread,
+                "num_ctx": self.config.gatekeeper_num_ctx,
                 "temperature": 0.0,
             },
         }
