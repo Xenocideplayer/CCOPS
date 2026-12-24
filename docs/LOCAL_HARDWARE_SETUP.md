@@ -4,7 +4,7 @@ Run **OpenClaw + NVIDIA OpenShell** right on your workstation while connecting *
 
 > **Privacy Rule:** `config/clawops.local.yaml`, `openshell/policy.local*.yaml`, and `~/.config/clawops/secrets.env` are all outside git or gitignored. Never commit real LAN IPs, Service Tags, MACs, or tokens.
 
-> **Status:** these steps have not yet been run end to end against a real R730, iDRAC 8 or UniFi controller; the adapters are tested against synthetic fixtures only. Record real results with [HARDWARE_TESTING.md](HARDWARE_TESTING.md).
+> **Status:** the CCOPS dashboard has read a real R730 homelab (Proxmox, iDRAC 8, UniFi and a USB UPS) from outside OpenShell. The steps on this page have not been checked end to end, and the sandboxed OpenClaw agent has not been connected to live readings. Record real results with [HARDWARE_TESTING.md](HARDWARE_TESTING.md).
 
 ---
 
