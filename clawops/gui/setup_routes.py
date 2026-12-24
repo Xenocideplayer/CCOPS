@@ -46,7 +46,8 @@ def _proxmox_url(typed: str) -> str:
     if (not parts.hostname or "@" in parts.netloc or parts.path not in ("", "/") or parts.query or parts.fragment
             or any(c.isspace() or c == "\\" for c in raw)):
         raise ValueError("Enter the Proxmox host as a name or address, optionally with a port.")
-    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    validated = gateway_discovery.validate_proxmox_host(parts.hostname)
+    host = f"[{validated}]" if ":" in validated else validated
     return f"https://{host}:{parts.port or 8006}"       # .port raises ValueError when it is out of range
 
 

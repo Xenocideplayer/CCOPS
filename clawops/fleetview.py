@@ -34,7 +34,7 @@ CHART_METRICS: dict[str, float] = {
     "battery_charge_pct": 100, "battery_runtime_s": 10**7, "online_nodes": 10**6,
     "total_nodes": 10**6, "expired_key_count": 10**6, "latency_ms": 60000,
 }
-REVIEWABLE_SOURCES = ("proxmox", "workstation", "node_agent")
+REVIEWABLE_SOURCES = ("proxmox", "workstation", "node_agent", "remote_node")
 
 
 def safe_text(config: ClawOpsConfig, value: object, limit: int = 160) -> str:

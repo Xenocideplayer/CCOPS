@@ -353,7 +353,7 @@ def query_local_os_package_oracle(
     # 2. Debian/Ubuntu/Proxmox (apt-cache)
     if which_fn("apt-cache"):
         rc, out = _run(["apt-cache", "show", package])
-        if rc == 0 and "Package:" in out:
+        if rc == 0 and any(line.strip() == f"Package: {package}" for line in out.splitlines()):
             return True, "apt-cache"
         rc_any, _ = _run(["apt-cache", "show", "bash"])
         if rc_any == 0:
@@ -464,6 +464,10 @@ def verify_packages_against_registry(
 
 # ----------------------------------------------------------------------------- Stage-0 deterministic plan check
 
+_NUMERIC_IP_ALIAS_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}$", re.I)
+_LOCALHOST_ALIASES = frozenset({"localhost", "localhost.localdomain", "metadata.google.internal"})
+
+
 def _is_private_or_hostname(dest: str) -> bool:
     clean = dest.strip()
     if not clean:
@@ -472,9 +476,11 @@ def _is_private_or_hostname(dest: str) -> bool:
         addr = ipaddress.ip_address(clean)
         return isinstance(addr, ipaddress.IPv4Address) and any(addr in net for net in _PRIVATE_NETS)
     except ValueError:
-        # Allow local service aliases / RFC 6762 / localdomain names (must NOT look like arbitrary public FQDN)
+        # Allow local service aliases / RFC 6762 / localdomain names (must NOT look like public FQDN or int/hex IP)
         if _SAFE_TARGET_RE.match(clean):
             low = clean.lower()
+            if low in _LOCALHOST_ALIASES or low.endswith(".localhost") or _NUMERIC_IP_ALIAS_RE.match(low):
+                return False
             if "." not in low or low.endswith((".local", ".localdomain", ".lan", ".home.arpa", ".ts.net", ".internal")):
                 return True
         return False
@@ -494,14 +500,21 @@ def _neutralize_fence(text: str) -> str:
 def _command_args(rest: str) -> list[str]:
     """Split the text after a command into arguments, stopping where an English sentence takes over."""
     args: list[str] = []
-    for raw in rest.split():
-        tok = raw.strip("\"'`(),").rstrip(".:")
+    tokens = rest.split()
+    for idx, raw in enumerate(tokens):
+        stripped = raw.strip("\"'`(),")
+        is_path_like = "/" in stripped or stripped in (".", "..")
+        tok = stripped.rstrip(":") if is_path_like else stripped.rstrip(".:")
         if not tok or (not args and tok.lower() in ("the", "a", "an")):
             continue
         if tok.lower() in _PROSE_STOP_WORDS:
+            next_raw = tokens[idx + 1].strip("\"'`(),") if idx + 1 < len(tokens) else ""
+            if next_raw.startswith(("/", "~", "..", "$", "{", "-")):
+                args.append(tok)
+                continue
             break
         args.append(tok)
-        if raw.rstrip("\"'`)").endswith("."):
+        if not is_path_like and raw.rstrip("\"'`)").endswith("."):
             break
     return args
 

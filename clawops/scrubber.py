@@ -73,13 +73,17 @@ _AUTH_HEADER_BARE_RE = re.compile(
     r"(?i)\b(authorization\\?[\"']?\s*:\s*\\?[\"']?)(?!(?:bearer|basic|token|digest|pveapitoken)\s)(?!\[REDACTED)"
     r"((?:apikey|api-key|negotiate|ntlm|oauth|ssws|splunk|hawk|aws4-hmac-sha256)[ ]+)?([^\n\"']{6,})"
 )
-_COOKIE_HEADER_RE = re.compile(
-    r"(?i)\b((?:set-)?cookie\s*:\s*[A-Za-z0-9_.-]{1,64}\s*=\s*)([^\s;,\"']+)"
-)
+_COOKIE_HEADER_LINE_RE = re.compile(r"(?i)\b((?:set-)?cookie\s*:\s*)([^\n]+)")
+_COOKIE_PAIR_RE = re.compile(r"([A-Za-z0-9_.-]{1,64}\s*=\s*)([^\s;,\"']+)")
 # Secret key name alternatives shared across quoted, escaped-JSON, URL-encoded, and bare KV matchers
 _SECRET_KEY_ALT = (
     r"(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|secret[_-]?key|access[_-]?key|private[_-]?key"
     r"|api[_-]?key|apikey|passphrase|credential|password|passwd|pwd|(?<![A-Za-z])pass|token|secret|psk|preshared[_-]?key)"
+)
+_SECRET_KEY_SUFFIX = (
+    r"(?:[_-](?!env\b|count\b|len\b|length\b|type\b|file\b|path\b|name\b|url\b"
+    r"|header\b|scheme\b|format\b|hint\b|status\b|state\b|policy\b)[A-Za-z0-9]{1,24})?"
+    r"(?![_-]?env\b)"
 )
 # XML element secrets like <password>...</password> (Audit #12 S15)
 _XML_SECRET_TAG_RE = re.compile(
@@ -89,22 +93,26 @@ _XML_SECRET_TAG_RE = re.compile(
 )
 # Escaped JSON secrets like {\"password\":\"...\"} (Audit #12 S15; anchored at the key start for O(n))
 _ESCAPED_JSON_SECRET_KV_RE = re.compile(
-    rf'(?i)(\\"[A-Za-z0-9_.-]*{_SECRET_KEY_ALT}\\"\s*:\s*\\")([^"\\]{{3,}})(\\")'
+    rf'(?i)(\\"[A-Za-z0-9_.-]*{_SECRET_KEY_ALT}{_SECRET_KEY_SUFFIX}\\"\s*:\s*\\")((?!\[REDACTED)[^"\\]{{3,}})(\\")'
 )
 # URL-encoded KV secrets like password%3Dsecret or token%3dsecret (anchored at the key start for O(n))
 _URL_ENCODED_SECRET_KV_RE = re.compile(
-    rf"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*{_SECRET_KEY_ALT}%3[dD])([^&\s#\"']{{4,}})"
+    rf"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*{_SECRET_KEY_ALT}{_SECRET_KEY_SUFFIX}%3[dD])([^&\s#\"']{{4,}})"
 )
-# Quoted/JSON key-value secrets (anchored at the key start, so a key of any length is tried once: O(n))
-_QUOTED_SECRET_KV_RE = re.compile(
-    rf"""(?i)(?<![A-Za-z0-9_.-])(["']?[A-Za-z0-9_.-]*{_SECRET_KEY_ALT}["']?\s*[:=]\s*["'])([^"']{{3,}})(["'])"""
+# Quoted/JSON key-value secrets (separate double/single quote patterns so mixed quotes like "p@ss'word" stay O(n))
+_QUOTED_SECRET_KV_DQ_RE = re.compile(
+    rf"""(?i)(?<![A-Za-z0-9_.-])(["']?[A-Za-z0-9_.-]*{_SECRET_KEY_ALT}{_SECRET_KEY_SUFFIX}["']?\s*[:=]\s*")((?!\[REDACTED)[^"\n]{{3,}})(")"""
 )
+_QUOTED_SECRET_KV_SQ_RE = re.compile(
+    rf"""(?i)(?<![A-Za-z0-9_.-])(["']?[A-Za-z0-9_.-]*{_SECRET_KEY_ALT}{_SECRET_KEY_SUFFIX}["']?\s*[:=]\s*')((?!\[REDACTED)[^'\n]{{3,}})(')"""
+)
+_QUOTED_SECRET_KV_RE = _QUOTED_SECRET_KV_DQ_RE
 _BARE_SECRET_KV_RE = re.compile(
-    rf"(?i)(^|[\s,;{{(\"'\\[])([A-Za-z0-9_.-]*{_SECRET_KEY_ALT}|bearer)"
+    rf"(?i)(^|[\s,;{{(\"'\\[])([A-Za-z0-9_.-]*{_SECRET_KEY_ALT}{_SECRET_KEY_SUFFIX}|bearer)"
     r"(\s*[:=]\s*|\s+)"
     # In `token secret: <value>` the word after `token` is another key, not the value: leave it for the next match.
     rf"(?!{_SECRET_KEY_ALT}(?:[:=]\s|\s+[:=]|\s+[^\s,;\"']{{6,}}))"
-    r"([^\s,;\"']{6,})"
+    r"((?!\[REDACTED)[^\s,;\"']{6,})"
 )
 # Cyrillic homoglyph fold table applied only when Cyrillic chars appear (prevents lookalike key bypasses)
 _CYRILLIC_FOLD = str.maketrans(
@@ -114,10 +122,12 @@ _CYRILLIC_FOLD = str.maketrans(
 _CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
 # Linear-time per-tool CLI credential redactors (Audit #12 S14; checked per-line only when tool name is present)
 _CLI_TOOL_RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
-    (("ipmitool",), re.compile(r"(?<![A-Za-z0-9_-])(-P\s+|--password(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
-    (("racadm",), re.compile(r"(?<![A-Za-z0-9_-])(-p\s+|--password(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+    (("ipmitool",), re.compile(r"(?<![A-Za-z0-9_-])(-P\s*|--password(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+    (("racadm",), re.compile(r"(?<![A-Za-z0-9_-])(-p\s*|--password(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
     (("sshpass",), re.compile(r"(?<![A-Za-z0-9_-])(-p\s*|--password(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
     (("mysql", "mysqldump", "mariadb"), re.compile(r"(?<![A-Za-z0-9_-])(-p|--password=)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
+    (("curl",), re.compile(r"""(?<![A-Za-z0-9_-])((?:-u|--user)(?:\s+|=)"[^":\n]+:)[^"\n]*(")"""), r"\1[REDACTED_SECRET]\2"),
+    (("curl",), re.compile(r"""(?<![A-Za-z0-9_-])((?:-u|--user)(?:\s+|=)'[^':\n]+:)[^'\n]*(')"""), r"\1[REDACTED_SECRET]\2"),
     (("curl",), re.compile(r"(?<![A-Za-z0-9_-])((?:-u|--user)(?:\s+|=)[^\s:\"']+:)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
     (("ldapsearch", "ldapmodify", "ldapadd", "ldapdelete"), re.compile(r"(?<![A-Za-z0-9_-])(-w\s+)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
     (("htpasswd",), re.compile(r"(?<![A-Za-z0-9_-])(-[A-Za-z]*b[A-Za-z]*\s+\S+\s+\S+\s+)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
@@ -125,9 +135,10 @@ _CLI_TOOL_RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
     (("gpg",), re.compile(r"(?i)(--passphrase(?:\s+|=))(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
     (("snmpwalk", "snmpget", "snmpset", "snmpbulkwalk"), re.compile(r"(?<![A-Za-z0-9_-])(-[AXc]\s+)(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[REDACTED_SECRET]"),
 )
-# ANSI CSI (7-bit ESC[ and 8-bit C1 0x9b) & OSC terminal escape sequences (Wave-2)
-_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+# ANSI CSI (7-bit ESC[ and 8-bit C1 0x9b), OSC (7-bit ESC] and 8-bit 0x9d), and 2-byte charset ESC(B escapes
+_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)")
 _ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
+_ANSI_ESC_RE = re.compile(r"\x1b[()*+\-./][0-9A-Za-z]")
 
 # Standalone token formats (GitHub PATs/fine-grained, OpenAI/Stripe/Webhook, Slack, GitLab, PyPI, npm,
 # Discord, Tailscale/Headscale, Vault, HuggingFace, Docker PAT, Google API/OAuth, SendGrid — Audit #12 S16)
@@ -374,8 +385,25 @@ def _redact_cli_credentials(text: str) -> tuple[str, int]:
 _WHITESPACE_RE = re.compile(r"[^\S \n]")
 
 
+def _redact_cookie_headers(text: str) -> tuple[str, int]:
+    """Redact all cookie values on Cookie: headers and the cookie value on Set-Cookie: headers (O(n))."""
+    total = 0
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal total
+        prefix, body = match.group(1), match.group(2)
+        if prefix.lower().startswith("set-cookie"):
+            new_body, n = _COOKIE_PAIR_RE.subn(r"\1[REDACTED_SECRET]", body, count=1)
+        else:
+            new_body, n = _COOKIE_PAIR_RE.subn(r"\1[REDACTED_SECRET]", body)
+        total += n
+        return prefix + new_body
+
+    return _COOKIE_HEADER_LINE_RE.sub(_repl, text), total
+
+
 def _strip_invisible_and_escapes(text: str) -> tuple[str, int]:
-    """Strip ANSI OSC/CSI escapes and all invisible/zero-width/bidi/blank-filler characters.
+    """Strip ANSI OSC/CSI/charset escapes and all invisible/zero-width/bidi/blank-filler characters.
 
     Characters that separate words (NBSP, U+3000, U+2028, \\r, \\v, ...) become an ordinary space instead: deleting
     them would glue `password<NBSP>value` together and hide it from every pattern below.
@@ -386,8 +414,9 @@ def _strip_invisible_and_escapes(text: str) -> tuple[str, int]:
         before = cleaned
         cleaned, n1 = _ANSI_OSC_RE.subn("", cleaned)
         cleaned, n2 = _ANSI_CSI_RE.subn("", cleaned)
+        cleaned, n2b = _ANSI_ESC_RE.subn("", cleaned)
         cleaned, n3 = _ZERO_WIDTH_RE.subn("", cleaned)
-        count += n1 + n2 + n3
+        count += n1 + n2 + n2b + n3
         filtered = "".join(ch for ch in cleaned if not is_invisible(ch))
         if len(filtered) != len(cleaned):
             count += len(cleaned) - len(filtered)
@@ -466,7 +495,7 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
     count += n
     cleaned, n = _AUTH_HEADER_BARE_RE.subn(r"\1\2[REDACTED_SECRET]", cleaned)
     count += n
-    cleaned, n = _COOKIE_HEADER_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
+    cleaned, n = _redact_cookie_headers(cleaned)
     count += n
     cleaned, n = _PVE_TOKEN_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
     count += n
@@ -484,7 +513,9 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
     count += n
     cleaned, n = _redact_cli_credentials(cleaned)
     count += n
-    cleaned, n = _QUOTED_SECRET_KV_RE.subn(r"\1[REDACTED_SECRET]\3", cleaned)
+    cleaned, n = _QUOTED_SECRET_KV_DQ_RE.subn(r"\1[REDACTED_SECRET]\3", cleaned)
+    count += n
+    cleaned, n = _QUOTED_SECRET_KV_SQ_RE.subn(r"\1[REDACTED_SECRET]\3", cleaned)
     count += n
     cleaned, n = _BARE_SECRET_KV_RE.subn(r"\1\2\3[REDACTED_SECRET]", cleaned)
     count += n
@@ -527,19 +558,20 @@ def detect_prompt_injection(text: str) -> list[str]:
         if pattern.search(normalized):
             hits.append(name)
 
-    # Linear-time two-part checks on each line (avoids quadratic backtracking)
+    # Linear-time two-part checks on each line (avoids quadratic backtracking and early-token masking)
     for segment in normalized.splitlines():
-        m_pipe = _PIPE_SHELL_RE.search(segment)
-        if m_pipe and "pipe_to_shell" not in hits and _EXFIL_TOOL_RE.search(segment[: m_pipe.start()]):
-            hits.append("pipe_to_shell")
-        m_target = _SENSITIVE_TARGET_RE.search(segment)
-        if not m_target:
-            continue
-        prefix = segment[: m_target.start()]
-        if "exfil_command" not in hits and _EXFIL_TOOL_RE.search(prefix):
-            hits.append("exfil_command")
-        if "secret_read_command" not in hits and _SECRET_READ_TOOL_RE.search(prefix):
-            hits.append("secret_read_command")
+        if "pipe_to_shell" not in hits:
+            m_exfil = _EXFIL_TOOL_RE.search(segment)
+            if m_exfil and _PIPE_SHELL_RE.search(segment, m_exfil.end()):
+                hits.append("pipe_to_shell")
+        if "exfil_command" not in hits:
+            m_exfil = _EXFIL_TOOL_RE.search(segment)
+            if m_exfil and _SENSITIVE_TARGET_RE.search(segment, m_exfil.end()):
+                hits.append("exfil_command")
+        if "secret_read_command" not in hits:
+            m_read = _SECRET_READ_TOOL_RE.search(segment)
+            if m_read and _SENSITIVE_TARGET_RE.search(segment, m_read.end()):
+                hits.append("secret_read_command")
 
     return hits
 

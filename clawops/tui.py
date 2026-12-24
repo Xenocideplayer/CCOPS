@@ -32,7 +32,7 @@ OUTCOMES = {
 }
 STAGES = {"deterministic_prefilter", "cpu_llm_judge", "fail_closed"}
 HELP = "Try status, check node 2, update nodes 1-8, history, review, help or quit."
-REVIEW_SOURCES = {"proxmox", "workstation", "node_agent"}
+REVIEW_SOURCES = {"proxmox", "workstation", "node_agent", "remote_node"}
 
 
 def _style(value: str) -> str:

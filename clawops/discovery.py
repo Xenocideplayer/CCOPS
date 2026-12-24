@@ -457,7 +457,10 @@ def suggest(kind: str, vendor: str, ev: Evidence, name: str, label: str) -> tupl
     # The address is part of the name too: a device that takes over another one's hostname still gets its own variable
     # names, never the ones an existing target's secret is stored under.
     stamp = hashlib.sha256(ev.ip.encode()).hexdigest()[:8].upper()
-    env = "CLAWOPS_" + re.sub(r"[^A-Z0-9_]", "_", slug(name).upper())[:30] + "_" + stamp
+    slug_upper = re.sub(r"[^A-Z0-9_]", "_", slug(name).upper())[:30]
+    if slug_upper == "NODE" or slug_upper.startswith("NODE_"):
+        slug_upper = f"HOST_{slug_upper}"[:30]
+    env = f"CLAWOPS_{slug_upper}_{stamp}"
     if kind == "proxmox":
         node_name = ev.hints.get("proxmox_node") or (slug(ev.hostname) if ev.hostname else "pve")
         entry = {"name": name, "url": _host_url(ev.ip, 8006, True), "node": node_name,
