@@ -626,6 +626,7 @@ def run_datacenter_cleanup(
             wan_state=wan_state,
             ups_on_battery=ups_on_battery,
             client=remote_client,
+            verify_tls=node.verify_tls,
         )
         if apply and not node_mutable:
             outcome.notes.append("Target not in allowlisted_mutable_targets; ran read-only dry-run.")
@@ -773,6 +774,7 @@ def _cleanup_remote_node(
     ups_on_battery: bool | None = None,
     client: httpx.Client | None = None,
     maintenance_token_env: str = "",
+    verify_tls: bool = True,
 ) -> TargetCleanupOutcome:
     outcome = TargetCleanupOutcome(
         target_name=node_name,
@@ -810,6 +812,7 @@ def _cleanup_remote_node(
     http = client or httpx.Client(
         base_url=url.rstrip("/"),
         headers=hdrs,
+        verify=verify_tls,
         timeout=30.0,
         follow_redirects=False,
         trust_env=False,

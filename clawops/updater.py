@@ -133,11 +133,13 @@ class AtomicSelfUpdater:
 
     @staticmethod
     def _default_policy_lint(staged_dir: Path, timeout_s: float = 30.0) -> tuple[bool, str]:
-        """Lint EVERY openshell/*.yaml file in the staged release; fail closed if openshell is missing (U8)."""
+        """Lint EVERY openshell/*.yaml|*.yml file in the staged release; fail closed if policy.yaml or openshell is missing (U8)."""
         openshell_dir = staged_dir / "openshell"
-        policies = sorted(openshell_dir.glob("*.yaml")) if openshell_dir.is_dir() else []
-        if not policies:
-            return True, "no policy files in release"
+        policies = sorted(
+            [*openshell_dir.glob("*.yaml"), *openshell_dir.glob("*.yml")]
+        ) if openshell_dir.is_dir() else []
+        if not policies or not (openshell_dir / "policy.yaml").is_file():
+            return False, "openshell/policy.yaml missing from release (fail-closed)"
         openshell_bin = shutil.which("openshell")
         if not openshell_bin:
             return False, "openshell binary not on PATH; cannot validate sandbox policies (fail-closed)"

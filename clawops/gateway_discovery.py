@@ -688,6 +688,45 @@ def parse_proxmox_net_macs(config_dict: dict[str, Any]) -> list[str]:
     return macs
 
 
+_TEST_NETS = tuple(
+    ipaddress.ip_network(n)
+    for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
+)
+_IPV6_ULA_NET = ipaddress.ip_network("fc00::/7")  # privacy-ok
+_NUMERIC_HOST_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}$", re.I)
+_HOSTNAME_LABEL_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+_LOCAL_HOST_SUFFIXES = (".local", ".localdomain", ".lan", ".home.arpa", ".ts.net", ".internal")
+_FORBIDDEN_PROXMOX_HOSTS = frozenset(
+    {"localhost", "localhost.localdomain", "metadata.google.internal", "instance-data"}
+)
+
+
+def validate_proxmox_host(host: str) -> str:
+    """Validate that a Proxmox host is a private LAN/tailnet IP or local hostname (prevents SSRF/token exfil)."""
+    clean = host.strip().rstrip(".").lower()
+    if not clean or clean in _FORBIDDEN_PROXMOX_HOSTS or clean.endswith(".localhost"):
+        raise ValueError("Proxmox host must be a private LAN/tailnet address or local hostname.")
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        if _NUMERIC_HOST_RE.match(clean) or not _HOSTNAME_LABEL_RE.match(clean):
+            raise ValueError("Proxmox host must be a private LAN/tailnet address or local hostname.") from None
+        if "." not in clean or clean.endswith(_LOCAL_HOST_SUFFIXES):
+            return host.strip()
+        raise ValueError(
+            "Proxmox host must be a private LAN/tailnet IP or local hostname (.lan, .local, .localdomain, .ts.net, .home.arpa, .internal)."
+        ) from None
+    if isinstance(addr, ipaddress.IPv4Address):
+        if any(addr in net for net in _PRIVATE_NETS) or any(addr in net for net in _TEST_NETS):
+            return str(addr)
+        raise ValueError("Proxmox host IP must be in a private LAN or tailnet range.")
+    if addr in _IPV6_ULA_NET:
+        return str(addr)
+    raise ValueError("Proxmox host IPv6 address must be in a private ULA range.")
+
+
 def _is_private_ipv4(ip_str: str) -> bool:
     try:
         addr = ipaddress.IPv4Address(ip_str.split("/", 1)[0].strip())
@@ -714,8 +753,15 @@ def query_proxmox_cluster_topology(
     - Resolves QEMU VM IPs by matching NIC MACs from GET /nodes/{node}/qemu/{vmid}/config against
       UniFi's MAC->IP table + local /proc/net/arp (zero QEMU Guest Agent / agent/file-read needed).
     """
+    from urllib.parse import urlsplit
+
     if not url.lower().startswith("https://"):
         raise ValueError("The Proxmox API token is only sent over https")
+    if client is None:
+        parts = urlsplit(url.strip())
+        if not parts.hostname:
+            raise ValueError("Proxmox URL is missing a hostname")
+        validate_proxmox_host(parts.hostname)
     topo = ProxmoxClusterTopology(seed_url=url.rstrip("/"))
     merged_macs: dict[str, str] = {}
     if include_local_arp:

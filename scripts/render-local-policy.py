@@ -65,7 +65,8 @@ def main() -> int:
             if proc.returncode != 0:
                 print(f"[FAIL] openshell policy lint {path}:\n{proc.stdout}\n{proc.stderr}", file=sys.stderr)
                 return 1
-            print(f"[PASS] {(proc.stdout or '').strip().splitlines()[0]}")
+            first_line = ((proc.stdout or "").strip().splitlines() or [f"linted {path}"])[0]
+            print(f"[PASS] {first_line}")
     else:
         print(
             "[FAIL] openshell binary not on PATH (fail-closed); install openshell or pass --skip-lint",
