@@ -10,6 +10,13 @@ tags: openclawchallenge, openshell, homelab, security
 
 If you run a homelab you know the headache. Something looks wrong, so you SSH in, check the disks, check the UPS, check the mesh, and then wonder if it is safe to run updates right now.
 
+Handing a cloud LLM an SSH key and a polite system prompt breaks on real infrastructure in four predictable ways:
+
+1. **Prompt injection lives inside telemetry.** A crafted container log, hostname, or BMC/UPS string can tell an LLM to ignore instructions or downgrade a `CRITICAL` fault.
+2. **LLMs invent package names (slopsquatting).** An outside AI proposing a deployment can slip in plausible-looking fake or misspelled packages.
+3. **Silent flag smuggling turns "read-only" tools destructive.** `journalctl --vacuum-size`, `systemctl -H`, `zpool status -c`, `ip -batch`, and `ss -K` all begin with innocent diagnostic commands.
+4. **Homelab infrastructure details should stay local.** Shipping internal addresses, service tags, or gateway/cluster tokens to a hosted LLM leaks private topology.
+
 ClawCenterOPS (CCOPS) does that check for you and answers in plain words. It watches servers, BMCs, a UniFi gateway, a Headscale mesh, a UPS and ordinary Linux, Windows, macOS and BSD machines. You can ask it things like "why is node 7 critical?" or "can I update nodes 1 to 8?" and get an answer based on real readings.
 
 The one rule is that it never changes anything. Hardware access is read-only. It cannot power, reset or reconfigure a machine, and it cannot approve its own maintenance. If a command looks risky, it is blocked and a human has to look at it. The one exception is the optional node agent on a machine you opt in: behind a token, it has a few allowlisted maintenance actions and no way to run arbitrary commands.
@@ -24,7 +31,7 @@ There are two layers.
 
 **OpenClaw inside OpenShell.** This is where OpenClaw does the work. The OpenClaw agent has a skill (`clawops-simulator`). When you ask a question, the agent picks the right fixed command and runs it with the exec tool inside an NVIDIA OpenShell sandbox. It reads the answer and explains it. The sandbox is built from our image with Podman, and the OpenShell plugin for OpenClaw creates one for each session.
 
-The sandbox policy is strict. The root filesystem is read-only and only `/sandbox` and `/tmp` are writable. Landlock is a hard requirement. The network policy is empty, so everything outbound is denied.
+The sandbox policy is strict. The root filesystem is read-only and only `/sandbox`, `/tmp` and `/var/tmp` are writable. Landlock is a hard requirement. The network policy is empty, so everything outbound is denied.
 
 We ran it for real, on OpenShell 0.1.11 with Podman 5.7 and OpenClaw 2026.11.3, with a local Qwen 3.5 4B model through Ollama. In one session the agent:
 
@@ -68,6 +75,7 @@ The task is real: read the state of a fleet and say what can be updated. The blo
 - a scrubber that removes secrets and instruction-like text before any model sees a reading
 - an approval queue where the approver sees exactly the command that was queued, and a decision never runs anything
 - nine rounds of red-team testing by independent read-only agents, with the attacks kept as locked tests (SHA-256 locked in CI, so nobody can quietly weaken them)
+- a Stage-0 adversarial fuzzer (`tests/ci_gate.py --fuzz`, 500 randomized mutation and bypass checks per run)
 
 ### OpenShell feedback
 

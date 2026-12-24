@@ -8,6 +8,7 @@ target host's own local allowlist with automatic rollback on verification failur
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import ipaddress
 import logging
@@ -22,27 +23,30 @@ from typing import Any, Callable
 
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from clawops.cleanup import (
     ALLOWED_CLEANUP_ACTIONS,
     execute_local_cleanup_action,
     validate_cleanup_actions,
 )
-from clawops.scrubber import redact_text
+from clawops.scrubber import redact_log_lines, redact_text
 from clawops.usb_ups import scan_sysfs_usb_ups
 
 logger = logging.getLogger("clawops.node_agent")
 
 _MIN_BEARER_TOKEN_LEN = 16
 _MAX_REQUEST_BODY_BYTES = 65536
+_BODY_READ_TIMEOUT_S = 5.0
 _MAX_CONCURRENT_TOTAL = 32
 _MAX_CONCURRENT_PER_CLIENT = 8
 _UNIT_NAME_RE = re.compile(r"^[a-zA-Z0-9._@-]{1,64}$")
 _PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,63}$")
-# Strict version token: cannot start with '-' or contain '..' or '@' (Audit #4 N3)
-_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+# Strict version token: optional numeric RPM/Debian epoch ('2:1.28.0-1.fc44');
+# missing epoch sorts as epoch 0. Cannot start with '-' or contain '..' or '@' (Audit #4 N3).
+_VERSION_RE = re.compile(r"^(?:[0-9]{1,6}:)?[A-Za-z0-9][A-Za-z0-9._+~-]{0,63}$")
 
 
 _VERSION_PARTS_RE = re.compile(r"^(?:([0-9]+):)?[vV]?([0-9][A-Za-z0-9.+~_^-]*)$")
@@ -89,24 +93,33 @@ def _is_version_downgrade(installed: str | None, requested: str) -> bool:
 
 
 class RestartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     service: str
     dry_run: bool = False
 
 
 class UpgradeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     target: str
     to_version: str = "latest"
+    dry_run: bool = False
 
 
 class InstallRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     package: str
     dry_run: bool = False
 
 
 class CleanupRequest(BaseModel):
-    actions: list[str] = ["journal_vacuum", "pkg_cache", "tmp_prune"]
+    model_config = ConfigDict(extra="forbid")
+    actions: list[str] = Field(
+        default_factory=lambda: ["journal_vacuum", "pkg_cache", "tmp_prune"],
+        min_length=1,
+        max_length=16,
+    )
     dry_run: bool = True
-    max_age_days: int = 7
+    max_age_days: int = Field(default=7, ge=1, le=90)
 
 
 @dataclass
@@ -181,6 +194,7 @@ class PackageInstallerRunner:
         service_verifiers: dict[str, list[str]] | None = None,
     ) -> None:
         self.pkg_manager = pkg_manager or detect_package_manager()
+        self._custom_run = run_fn
         self._run = run_fn or self._default_run
         self._service_verifiers = (
             dict(service_verifiers) if service_verifiers is not None else dict(DEFAULT_SERVICE_VERIFIERS)
@@ -197,37 +211,80 @@ class PackageInstallerRunner:
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
             return 127, str(exc)
 
-    def query_package_state(self, package: str) -> tuple[str, str | None]:
-        """Return tri-state ('installed', version) | ('absent', None) | ('unknown', None).
+    def _run_query(self, cmd: list[str]) -> tuple[int, str, str]:
+        """Run a read-only package query returning (rc, stdout, stderr) so stderr warnings don't pollute stdout."""
+        if self._custom_run is not None:
+            rc, out = self._custom_run(cmd)
+            return rc, out, out
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+            return proc.returncode, proc.stdout, proc.stderr
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            return 127, "", str(exc)
+
+    def _query_package_versions(self, package: str) -> tuple[str, set[str]]:
+        """Return ('installed', {v}) | ('multi_version', {v1, ...}) | ('absent', set()) | ('unknown', set()).
 
         Audit #7 R2: never confuse a failed query (rc 127, locked DB, timeout) with 'absent'.
         Audit #7 R3: for apk, extract actual version from `apk info -v` instead of package name.
         """
         if self.pkg_manager == "dnf":
-            rc, out = self._run(["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", package])
-            text = out.strip()
+            rc, stdout, stderr = self._run_query(["rpm", "-q", "--qf", "%{EPOCH}:%{VERSION}-%{RELEASE}\n", package])
+            text = stdout.strip()
             if rc == 0 and text:
-                return "installed", text
-            if rc == 1 and "not installed" in text.lower():
-                return "absent", None
-            return "unknown", None
+                versions: set[str] = set()
+                for line in text.splitlines():
+                    entry = line.strip()
+                    if not entry:
+                        continue
+                    if entry.startswith("(none):"):
+                        entry = entry[len("(none):") :]
+                    if entry:
+                        versions.add(entry)
+                if len(versions) == 1:
+                    return "installed", versions
+                if len(versions) > 1:
+                    return "multi_version", versions
+                return "unknown", set()
+            combined = f"{stdout}\n{stderr}".lower()
+            if rc == 1 and "not installed" in combined:
+                return "absent", set()
+            return "unknown", set()
 
         if self.pkg_manager == "apt-get":
-            rc, out = self._run(["dpkg-query", "-W", "-f=${Status}|${Version}", package])
-            text = out.strip()
-            if rc == 0 and text.startswith("install ok installed|"):
-                ver = text.split("|", 1)[1].strip()
-                return ("installed", ver) if ver else ("unknown", None)
-            if rc == 0 and text.startswith(("deinstall ", "purge ", "unknown ")):
-                return "absent", None
-            lower = text.lower()
-            if rc == 1 and ("no packages found" in lower or "not installed" in lower):
-                return "absent", None
-            return "unknown", None
+            rc, stdout, stderr = self._run_query(["dpkg-query", "-W", "-f=${Status}|${Version}\n", package])
+            text = stdout.strip()
+            if rc == 0 and text:
+                installed_vers: set[str] = set()
+                saw_absent = False
+                for line in text.splitlines():
+                    entry = line.strip()
+                    if not entry:
+                        continue
+                    if entry.startswith("install ok installed|"):
+                        ver = entry.split("|", 1)[1].strip()
+                        if not ver:
+                            return "unknown", set()
+                        installed_vers.add(ver)
+                    elif entry.startswith(("deinstall ", "purge ", "unknown ")):
+                        saw_absent = True
+                    else:
+                        return "unknown", set()
+                if len(installed_vers) == 1:
+                    return "installed", installed_vers
+                if len(installed_vers) > 1:
+                    return "multi_version", installed_vers
+                if saw_absent:
+                    return "absent", set()
+                return "unknown", set()
+            combined = f"{stdout}\n{stderr}".lower()
+            if rc == 1 and ("no packages found" in combined or "not installed" in combined):
+                return "absent", set()
+            return "unknown", set()
 
         if self.pkg_manager == "apk":
-            rc, out = self._run(["apk", "info", "-v", package])
-            text = out.strip()
+            rc, stdout, stderr = self._run_query(["apk", "info", "-v", package])
+            text = stdout.strip()
             if rc == 0 and text:
                 prefix = f"{package}-"
                 for line in text.splitlines():
@@ -235,14 +292,21 @@ class PackageInstallerRunner:
                     if entry.startswith(prefix):
                         ver = entry[len(prefix) :].split()[0].strip()
                         if ver and ver != package:
-                            return "installed", ver
-                return "unknown", None
-            lower = text.lower()
-            if rc == 1 and "error:" not in lower and "busy" not in lower and "lock" not in lower:
-                return "absent", None
-            return "unknown", None
+                            return "installed", {ver}
+                return "unknown", set()
+            combined = f"{stdout}\n{stderr}".lower()
+            if rc == 1 and "error:" not in combined and "busy" not in combined and "lock" not in combined:
+                return "absent", set()
+            return "unknown", set()
 
-        return "unknown", None
+        return "unknown", set()
+
+    def query_package_state(self, package: str) -> tuple[str, str | None]:
+        """Return ('installed', version) | ('multi_version', None) | ('absent', None) | ('unknown', None)."""
+        state, versions = self._query_package_versions(package)
+        if state == "installed" and len(versions) == 1:
+            return "installed", next(iter(versions))
+        return state, None
 
     def query_installed_version(self, package: str) -> str | None:
         """Return installed package version string or None if absent/unknown."""
@@ -256,7 +320,7 @@ class PackageInstallerRunner:
             return ["dnf", "install", "-y", target]
         if self.pkg_manager == "apt-get":
             if pinned:
-                return ["apt-get", "install", "-y", "--allow-downgrades", f"{package}={pinned}"]
+                return ["apt-get", "install", "-y", f"{package}={pinned}"]
             return ["apt-get", "install", "-y", package]
         if self.pkg_manager == "apk":
             target = f"{package}={pinned}" if pinned else package
@@ -299,6 +363,7 @@ class PackageInstallerRunner:
         *,
         to_version: str | None = None,
         dry_run: bool = False,
+        refuse_downgrade: bool = False,
         verify_fn: Callable[[str], bool] | None = None,
     ) -> dict[str, Any]:
         """Run serialized PREFLIGHT -> RECORD_STATE -> APPLY -> VERIFY -> COMMIT or AUTO-ROLLBACK."""
@@ -317,8 +382,46 @@ class PackageInstallerRunner:
 
             timeline.append("RECORD_STATE")
             prev_state, prev_ver = self.query_package_state(package)
+            if refuse_downgrade and prev_state == "installed" and _is_version_downgrade(prev_ver, target_version):
+                return {
+                    "package": package,
+                    "to_version": target_version,
+                    "pkg_manager": self.pkg_manager,
+                    "previous_state": prev_state,
+                    "previous_version": prev_ver,
+                    "installed_version": prev_ver,
+                    "committed": False,
+                    "rolled_back": False,
+                    "downgrade_refused": True,
+                    "reason": f"refusing downgrade of '{package}' from {prev_ver} to {target_version}",
+                    "timeline": timeline,
+                }
 
             if dry_run:
+                planned_cmd = " ".join(self._install_cmd(package, to_version=target_version))
+                if prev_state in ("unknown", "multi_version"):
+                    detail = (
+                        f"multiple versions of {package} are installed"
+                        if prev_state == "multi_version"
+                        else f"unable to determine prior package state for {package}"
+                    )
+                    return {
+                        "package": package,
+                        "to_version": target_version,
+                        "pkg_manager": self.pkg_manager,
+                        "previous_state": prev_state,
+                        "previous_version": None,
+                        "installed_version": None,
+                        "committed": False,
+                        "rolled_back": False,
+                        "dry_run": True,
+                        "would_refuse": True,
+                        "reason": (
+                            f"dry-run: live run would refuse ({detail}); "
+                            f"planned command would be {planned_cmd}"
+                        ),
+                        "timeline": timeline + ["DRY_RUN"],
+                    }
                 return {
                     "package": package,
                     "to_version": target_version,
@@ -329,15 +432,20 @@ class PackageInstallerRunner:
                     "committed": False,
                     "rolled_back": False,
                     "dry_run": True,
-                    "reason": (
-                        f"dry-run: would run "
-                        f"{' '.join(self._install_cmd(package, to_version=target_version))}"
-                    ),
+                    "would_refuse": False,
+                    "reason": f"dry-run: would run {planned_cmd}",
                     "timeline": timeline + ["DRY_RUN"],
                 }
 
-            # Audit #7 R2/R3: fail closed before mutating when prior package state is unknown
-            if prev_state == "unknown":
+            # Audit #7 R2/R3: fail closed before mutating when prior package state is unknown or multi-version
+            if prev_state in ("unknown", "multi_version"):
+                reason = (
+                    f"multiple versions of {package} are installed; "
+                    "refusing automated install/upgrade to avoid ambiguous rollback"
+                    if prev_state == "multi_version"
+                    else f"unable to determine prior package state for {package}; "
+                    "refusing install to avoid unsafe rollback"
+                )
                 return {
                     "package": package,
                     "to_version": target_version,
@@ -347,10 +455,7 @@ class PackageInstallerRunner:
                     "installed_version": None,
                     "committed": False,
                     "rolled_back": False,
-                    "reason": (
-                        f"unable to determine prior package state for {package}; "
-                        "refusing install to avoid unsafe rollback"
-                    ),
+                    "reason": reason,
                     "timeline": timeline,
                 }
 
@@ -378,9 +483,16 @@ class PackageInstallerRunner:
                 }
 
             timeline.append("VERIFY")
-            new_state, new_ver = self.query_package_state(package)
+            new_state, new_vers = self._query_package_versions(package)
+            new_ver: str | None = None
+            if new_state == "installed" and len(new_vers) == 1:
+                new_ver = next(iter(new_vers))
+            elif new_state == "multi_version" and prev_state == "installed" and prev_ver in new_vers:
+                added = sorted(new_vers - {prev_ver})
+                if added and (target_version == "latest" or target_version in added):
+                    new_ver = target_version if target_version in added else added[-1]
             verify_error = ""
-            if new_state == "installed" and new_ver is not None:
+            if new_ver is not None:
                 if verify_fn is not None:
                     verified = bool(verify_fn(package))
                 elif package in self._service_verifiers:
@@ -468,6 +580,7 @@ def create_node_agent_app(
     restart_fn: Callable[[str], tuple[bool, str]] | None = None,
     upgrade_fn: Callable[[str, str], dict[str, Any]] | None = None,
     package_runner: PackageInstallerRunner | None = None,
+    body_read_timeout_s: float = _BODY_READ_TIMEOUT_S,
 ) -> FastAPI:
     """Build the strictly typed clawops-node FastAPI application (fail-closed auth, zero /exec)."""
     cfg = policy or NodeAgentPolicy()
@@ -497,6 +610,11 @@ def create_node_agent_app(
         redoc_url=None,
         openapi_url=None,
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def _bad_input(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+        # Never reflect offending input values/secrets in 422 responses.
+        return JSONResponse(status_code=422, content={"detail": "bad request"})
 
     def _is_authorized_header(authorization: str | None, *, require_maintenance: bool = False) -> bool:
         if not authorization:
@@ -528,7 +646,8 @@ def create_node_agent_app(
         try:
             # Audit #14 N8: verify Bearer token and cap body size BEFORE FastAPI parses bodies or
             # validates query params so unauthenticated callers never receive 422 schema reports.
-            is_maint_path = request.url.path.startswith("/v1/maintenance/")
+            norm_path = re.sub(r"/+", "/", request.url.path)
+            is_maint_path = norm_path.startswith("/v1/maintenance/") or request.method != "GET"
             if not _is_authorized_header(request.headers.get("authorization"), require_maintenance=is_maint_path):
                 return JSONResponse(status_code=401, content={"detail": "unauthorized"})
             content_length = request.headers.get("content-length")
@@ -539,14 +658,23 @@ def create_node_agent_app(
                     return JSONResponse(status_code=400, content={"detail": "invalid content-length"})
                 if cl < 0 or cl > _MAX_REQUEST_BODY_BYTES:
                     return JSONResponse(status_code=413, content={"detail": "request body too large"})
-            elif request.method in ("POST", "PUT", "PATCH"):
-                # Enforce byte cap on chunked/streaming requests where Content-Length is absent
-                buf = bytearray()
-                async for chunk in request.stream():
-                    buf.extend(chunk)
-                    if len(buf) > _MAX_REQUEST_BODY_BYTES:
-                        return JSONResponse(status_code=413, content={"detail": "request body too large"})
-                request._body = bytes(buf)
+            if request.method in ("POST", "PUT", "PATCH"):
+                # Enforce BOTH byte cap and total read deadline (stops slow-drip slot starvation)
+                async def _read_bounded() -> bytes | None:
+                    buf = bytearray()
+                    async for chunk in request.stream():
+                        buf.extend(chunk)
+                        if len(buf) > _MAX_REQUEST_BODY_BYTES:
+                            return None
+                    return bytes(buf)
+
+                try:
+                    body_bytes = await asyncio.wait_for(_read_bounded(), timeout=body_read_timeout_s)
+                except asyncio.TimeoutError:
+                    return JSONResponse(status_code=408, content={"detail": "request body timeout"})
+                if body_bytes is None:
+                    return JSONResponse(status_code=413, content={"detail": "request body too large"})
+                request._body = body_bytes
             return await call_next(request)
         finally:
             with _conn_lock:
@@ -561,7 +689,12 @@ def create_node_agent_app(
         if not _is_authorized_header(authorization, require_maintenance=require_maintenance):
             raise HTTPException(status_code=401, detail="unauthorized")
 
+    def _has_control_chars(raw: str) -> bool:
+        return any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+
     def _validate_unit(name: str, allowlist: set[str]) -> str:
+        if _has_control_chars(name):
+            raise HTTPException(status_code=400, detail="invalid service/target name")
         clean = name.strip().removesuffix(".service")
         if not _UNIT_NAME_RE.match(clean) or clean.startswith("-") or ".." in clean:
             raise HTTPException(status_code=400, detail="invalid service/target name")
@@ -573,8 +706,10 @@ def create_node_agent_app(
         return clean
 
     def _validate_package(name: str) -> str:
+        if _has_control_chars(name):
+            raise HTTPException(status_code=400, detail="invalid package name")
         clean = name.strip()
-        if not _PKG_NAME_RE.match(clean):
+        if not _PKG_NAME_RE.match(clean) or ".." in clean:
             raise HTTPException(status_code=400, detail="invalid package name")
         if clean not in cfg.allowlisted_packages:
             raise HTTPException(
@@ -584,6 +719,8 @@ def create_node_agent_app(
         return clean
 
     def _validate_version(version: str) -> str:
+        if _has_control_chars(version):
+            raise HTTPException(status_code=400, detail="invalid version format")
         clean = version.strip()
         if not _VERSION_RE.match(clean) or ".." in clean:
             raise HTTPException(status_code=400, detail="invalid version format")
@@ -614,8 +751,12 @@ def create_node_agent_app(
     ) -> dict[str, Any]:
         _check_auth(authorization)
         clean_unit = _validate_unit(unit, cfg.allowlisted_services)
-        raw_lines = diag_cb(clean_unit)
-        redacted_lines = [redact_text(line)[0] for line in raw_lines[:40]]
+        try:
+            raw_lines = diag_cb(clean_unit)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("node=%s action=diagnose unit=%s err=%s", cfg.node_name, clean_unit, redact_text(str(exc))[0])
+            raise HTTPException(status_code=500, detail="diagnose failed") from None
+        redacted_lines = [text for text, _ in redact_log_lines(raw_lines[:40])]
         return {
             "node": cfg.node_name,
             "unit": clean_unit,
@@ -639,7 +780,11 @@ def create_node_agent_app(
                 "dry_run": True,
                 "detail": f"dry-run: would restart {clean_svc}",
             }
-        ok, detail = restart_cb(clean_svc)
+        try:
+            ok, detail = restart_cb(clean_svc)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("node=%s action=restart service=%s err=%s", cfg.node_name, clean_svc, redact_text(str(exc))[0])
+            raise HTTPException(status_code=500, detail="restart failed") from None
         safe_detail = redact_text(detail)[0]
         logger.info(
             "node=%s action=restart service=%s ok=%s detail=%s",
@@ -687,14 +832,30 @@ def create_node_agent_app(
         _check_auth(authorization, require_maintenance=True)
         clean_target = _validate_unit(req.target, cfg.allowlisted_upgrades)
         clean_ver = _validate_version(req.to_version)
+        dry_run = req.dry_run or cfg.dry_run_default
         logger.info(
-            "node=%s action=upgrade target=%s to_version=%s status=started",
+            "node=%s action=upgrade target=%s to_version=%s dry_run=%s status=started",
             cfg.node_name,
             clean_target,
             clean_ver,
+            dry_run,
         )
         if upgrade_fn is not None:
-            res = upgrade_fn(clean_target, clean_ver)
+            if dry_run:
+                return {
+                    "node": cfg.node_name,
+                    "target": clean_target,
+                    "to_version": clean_ver,
+                    "committed": False,
+                    "rolled_back": False,
+                    "dry_run": True,
+                    "reason": f"dry-run: would upgrade {clean_target} to {clean_ver}",
+                }
+            try:
+                res = upgrade_fn(clean_target, clean_ver)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("node=%s action=upgrade target=%s err=%s", cfg.node_name, clean_target, redact_text(str(exc))[0])
+                raise HTTPException(status_code=500, detail="upgrade failed") from None
             logger.info(
                 "node=%s action=upgrade target=%s to_version=%s result=%s",
                 cfg.node_name,
@@ -704,19 +865,15 @@ def create_node_agent_app(
             )
             return res
         if clean_target in cfg.allowlisted_packages:
-            # Refuse package downgrade on /v1/maintenance/upgrade (rollback flow handles downgrades)
-            cur_state, cur_ver = pkg_runner.query_package_state(clean_target)
-            if cur_state == "installed" and _is_version_downgrade(cur_ver, clean_ver):
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"refusing downgrade of '{clean_target}' from {cur_ver} to {clean_ver}",
-                )
-            # Audit #7 R5: honor explicit to_version (pass pinned version to package manager)
+            # Atomic serialized downgrade check + upgrade under pkg_runner._lock (Audit #7 R4/R5)
             result = pkg_runner.install_or_upgrade(
                 clean_target,
                 to_version=clean_ver,
-                dry_run=cfg.dry_run_default,
+                dry_run=dry_run,
+                refuse_downgrade=True,
             )
+            if result.get("downgrade_refused"):
+                raise HTTPException(status_code=409, detail=result["reason"])
             logger.info(
                 "node=%s action=upgrade target=%s to_version=%s committed=%s rolled_back=%s",
                 cfg.node_name,
@@ -726,7 +883,7 @@ def create_node_agent_app(
                 result.get("rolled_back"),
             )
             payload = {"node": cfg.node_name, **result}
-            if not cfg.dry_run_default and not result.get("committed"):
+            if not dry_run and not result.get("committed"):
                 return JSONResponse(status_code=500, content=payload)
             return payload
         return {
@@ -804,7 +961,13 @@ def create_node_agent_app(
 
 def main() -> None:
     bind_host = os.environ.get("CLAWOPS_NODE_BIND", "127.0.0.1")
-    port = int(os.environ.get("CLAWOPS_NODE_PORT", "18445"))
+    raw_port = os.environ.get("CLAWOPS_NODE_PORT", "18445").strip()
+    try:
+        port = int(raw_port)
+    except ValueError:
+        raise SystemExit(f"Invalid CLAWOPS_NODE_PORT {raw_port!r}: must be an integer in 1..65535.") from None
+    if not 1 <= port <= 65535:
+        raise SystemExit(f"Invalid CLAWOPS_NODE_PORT {port}: must be in 1..65535.")
     allow_lan = os.environ.get("CLAWOPS_NODE_ALLOW_LAN_BIND", "0") == "1"
     allow_insecure = os.environ.get("CLAWOPS_NODE_ALLOW_ANY_BIND", "0") == "1"
     token = os.environ.get("CLAWOPS_NODE_TOKEN", "").strip()
@@ -834,9 +997,9 @@ def main() -> None:
         )
 
     services = {
-        s.strip()
+        s.strip().removesuffix(".service")
         for s in os.environ.get("CLAWOPS_NODE_SERVICES", "nginx,caddy").split(",")
-        if s.strip()
+        if s.strip().removesuffix(".service")
     }
     upgrades = {
         u.strip()

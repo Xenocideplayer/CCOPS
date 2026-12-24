@@ -206,7 +206,7 @@ class RemoteNodeConfig(_Strict):
     name: str
     url: str
     token_env: str = "CLAWOPS_NODE_TOKEN"
-    maintenance_token_env: str | None = None
+    maintenance_token_env: str = ""        # for `clawops cleanup` and the GUI dry-run check, if the node has a separate one
     verify_tls: bool = False
     # The maintenance token can authorise live changes, so it is only sent over verified TLS or to a loopback or tailnet
     # address. This lets it go over plain http or unverified https as well.
@@ -230,10 +230,8 @@ class RemoteNodeConfig(_Strict):
 
     @field_validator("maintenance_token_env")
     @classmethod
-    def _own_maint_token_variable(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return _credential_variable(value, allow_shared=False)
+    def _own_maintenance_variable(cls, value: str) -> str:
+        return _credential_variable(value) if value.strip() else ""
 
     @field_validator("url")
     @classmethod
@@ -243,7 +241,7 @@ class RemoteNodeConfig(_Strict):
     @model_validator(mode="after")
     def _separate_tokens(self) -> RemoteNodeConfig:
         # Windows ignores case in variable names, so two spellings are one variable there.
-        if self.maintenance_token_env is not None and self.maintenance_token_env.upper() == self.token_env.upper():
+        if self.maintenance_token_env and self.maintenance_token_env.upper() == self.token_env.upper():
             raise ValueError("maintenance_token_env must be a different variable from token_env")
         return self
 

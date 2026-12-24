@@ -35,6 +35,26 @@ def _configured_hosts(path: Path | None) -> tuple[set[str], set[str]]:
     return pve - {""}, uni - {""}
 
 
+def _configured_pve_tokens(path: Path | None) -> dict[str, tuple[str, str]]:
+    """host -> (token id, token secret) for configured Proxmox targets whose own variables are set.
+
+    Being in the config is not enough to earn the shared PROXMOX_TOKEN_*: `setup` writes entries from a scan, so an entry may
+    describe a device that only claims to be Proxmox. The operator vouches for a host by setting that entry's own token.
+    """
+    try:
+        cfg = ClawOpsConfig.model_validate(
+            yaml.load((path or DEFAULT_CONFIG).read_text(encoding="utf-8"), Loader=_StrictLoader) or {})   # noqa: S506
+    except Exception:
+        return {}
+    out: dict[str, tuple[str, str]] = {}
+    for t in cfg.proxmox_targets:
+        host = (urlsplit(t.url).hostname or "").lower()
+        pair = (gateway_discovery.resolve_secret(t.token_id_env), gateway_discovery.resolve_secret(t.token_secret_env))
+        if host and all(pair):
+            out.setdefault(host, pair)
+    return out
+
+
 def _may_send_credential(url: str, what: str, trusted: set[str], *, interactive: bool, flag: str, err: bool) -> bool:
     """A credential only goes over https, and only to a host the operator configured, typed, or confirms now.
 
@@ -49,7 +69,7 @@ def _may_send_credential(url: str, what: str, trusted: set[str], *, interactive:
         return True
     if interactive:
         return click.confirm(f"Send your {what} to {url}? Only say yes if you know this is your device.", default=False, err=err)
-    click.echo(f"  {what} not sent: {host} was only found by scanning. Name it with {flag} or add it to your config.", err=err)
+    click.echo(f"  {what} not sent: {host} was only found by scanning. Name it with {flag}, or add it to your config with its own token set.", err=err)
     return False
 
 
@@ -78,13 +98,17 @@ def _scan(
     gateway_discovery.ProxmoxClusterTopology | None,
 ]:
     interactive = _interactive() and not assume_yes
-    pve_hosts, unifi_hosts = _configured_hosts(config_path)
+    unifi_hosts = _configured_hosts(config_path)[1]
+    pve_tokens = _configured_pve_tokens(config_path)
+    pve_hosts = set(pve_tokens)
     if gateway_host:
         use_gateway = True
         unifi_hosts.add(gateway_host.strip().lower())
     if proxmox_url:
         use_proxmox = True
-        pve_hosts.add((urlsplit(proxmox_url).hostname or "").lower())
+        typed_host = (urlsplit(proxmox_url).hostname or "").lower()
+        pve_hosts.add(typed_host)
+        pve_tokens.pop(typed_host, None)           # an address typed now gets the shared token, as before
     gw = gateway_discovery.probe_gateway(gateway_host)
     topo: gateway_discovery.GatewayTopology | None = None
     pve_topo: gateway_discovery.ProxmoxClusterTopology | None = None
@@ -160,15 +184,17 @@ def _scan(
 
     # Optional Proxmox cluster pass: log into ONE node (read-only PVEAuditor token) to map the
     # entire clustered datacenter (all linked nodes, VMs, LXCs -> LAN IPs, and OS templates).
-    # A saved token alone never triggers this, and a host already configured wins over whatever answered first.
+    # A saved token alone never triggers this, and a configured host with its own token wins over whatever answered first.
+    # Such a host gets that token; the shared PROXMOX_TOKEN_* only goes to an address typed or confirmed now.
     found_pve = [d.entry["url"] for d in res.devices if d.kind == "proxmox"]
     found_pve.sort(key=lambda u: (urlsplit(u).hostname or "").lower() not in pve_hosts)
     seed_pve = proxmox_url or next(iter(found_pve), None)
     if seed_pve and use_proxmox and _may_send_credential(
         seed_pve, "Proxmox API token", pve_hosts, interactive=interactive, flag="--proxmox-url", err=err_progress
     ):
-        tok_id = gateway_discovery.resolve_secret("PROXMOX_TOKEN_ID")
-        tok_sec = gateway_discovery.resolve_secret("PROXMOX_TOKEN_SECRET")
+        own = pve_tokens.get((urlsplit(seed_pve).hostname or "").lower())
+        tok_id, tok_sec = own or (gateway_discovery.resolve_secret("PROXMOX_TOKEN_ID"),
+                                  gateway_discovery.resolve_secret("PROXMOX_TOKEN_SECRET"))
         if not tok_id or not tok_sec:
             tok_id = click.prompt(
                 f"Enter read-only Proxmox API token ID for {seed_pve} (e.g. monitor@pve!ro)",

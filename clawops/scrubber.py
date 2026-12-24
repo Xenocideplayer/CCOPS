@@ -63,11 +63,15 @@ _SNMP_COMMUNITY_RE = re.compile(r"(?i)(\bsnmp-server\s+community\s+)([^\s\"']+)"
 
 # Authorization & Cookie headers (must run before generic KV redaction so the actual token is redacted)
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic|token|digest|pveapitoken)\s+)([^\s,;\"']+)"
+    r"(?i)\b(authorization\\?[\"']?\s*[:=]\s*\\?[\"']?(?:bearer|basic|token|pveapitoken)\s+)([^\s,;\"']+)"
 )
-# Scheme-less Authorization: <token> header
+# Digest parameters are quoted themselves, so everything to the end of the line goes
+_AUTH_DIGEST_RE = re.compile(r"(?i)\b(authorization\\?[\"']?\s*[:=]\s*\\?[\"']?digest\s+)([^\n]+)")
+# Any other scheme, or none: everything up to the end of the line or the closing quote. A scheme word is kept only when it
+# is a known one, because an unknown first word may be the credential itself.
 _AUTH_HEADER_BARE_RE = re.compile(
-    r"(?i)\b(authorization\s*:\s*)(?!(?:bearer|basic|token|digest|pveapitoken)\s)(?!\[REDACTED)([^\s,;\"']{6,})"
+    r"(?i)\b(authorization\\?[\"']?\s*:\s*\\?[\"']?)(?!(?:bearer|basic|token|digest|pveapitoken)\s)(?!\[REDACTED)"
+    r"((?:apikey|api-key|negotiate|ntlm|oauth|ssws|splunk|hawk|aws4-hmac-sha256)[ ]+)?([^\n\"']{6,})"
 )
 _COOKIE_HEADER_RE = re.compile(
     r"(?i)\b((?:set-)?cookie\s*:\s*[A-Za-z0-9_.-]{1,64}\s*=\s*)([^\s;,\"']+)"
@@ -97,7 +101,10 @@ _QUOTED_SECRET_KV_RE = re.compile(
 )
 _BARE_SECRET_KV_RE = re.compile(
     rf"(?i)(^|[\s,;{{(\"'\\[])([A-Za-z0-9_.-]*{_SECRET_KEY_ALT}|bearer)"
-    r"(\s*[:=]\s*|\s+)([^\s,;\"']{6,})"
+    r"(\s*[:=]\s*|\s+)"
+    # In `token secret: <value>` the word after `token` is another key, not the value: leave it for the next match.
+    rf"(?!{_SECRET_KEY_ALT}(?:[:=]\s|\s+[:=]|\s+[^\s,;\"']{{6,}}))"
+    r"([^\s,;\"']{6,})"
 )
 # Cyrillic homoglyph fold table applied only when Cyrillic chars appear (prevents lookalike key bypasses)
 _CYRILLIC_FOLD = str.maketrans(
@@ -260,6 +267,78 @@ def _redact_pem_private_keys(text: str) -> tuple[str, int]:
     return "".join(out), count
 
 
+def _split_log_prefix(line: str) -> tuple[str, str] | None:
+    """(prefix, last word) when the message part of a log line is one single word, else None. O(n)."""
+    parts = line.rsplit(None, 1)
+    if len(parts) == 1:
+        return "", parts[0]
+    if not parts:
+        return None
+    prefix = parts[0]
+    # `Dec 23 10:00:00 nas1 app[812]: WORD`, `[x] WORD`, a bare container timestamp, or CRI's `... stdout F WORD`
+    if prefix[-1] in ":]|>" or prefix.endswith((" F", " P")) or _TS_RE.fullmatch(prefix):
+        return prefix + " ", parts[1]
+    return None
+
+
+_PEM_WORD_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}|=[A-Za-z0-9+/]{4}")
+
+
+def _mask_pem_across_lines(lines: list[str]) -> tuple[list[str], int]:
+    """Mask private key bodies whose BEGIN line, body and END line are separate log lines.
+
+    Only single-word base64 lines after a BEGIN marker are masked, so lines other programs logged in between stay
+    readable. Stops at END or after the same size cap the single-text redactor uses.
+    """
+    if not any("PRIVATE KEY" in ln or "[REDACTED_PEM_KEY]" in ln for ln in lines):
+        return lines, 0
+    out: list[str] = []
+    count = 0
+    budget = 0                                   # characters still looked at as a possible key body; 0 = not inside a key
+    for line in lines:
+        if "\n" in line:                         # one entry holding several lines
+            parts = line.split("\n")
+        else:
+            parts = [line]
+        done: list[str] = []
+        for part in parts:
+            text = _canonicalize(part)[0] if budget or "PRIVATE KEY" in part else part
+            begins = [m.end() for m in _PEM_BEGIN_RE.finditer(text)]
+            begins += [m.end() for m in re.finditer(r"\[REDACTED_PEM_KEY\]", text)]
+            end = None
+            for end in _PEM_END_RE.finditer(text):
+                pass
+            if begins:
+                budget = 0 if end is not None and end.start() >= max(begins) else _PEM_MAX_BLOCK_LEN
+            elif end is not None:
+                if budget:
+                    part = text[: end.start()] + "[REDACTED_PEM_KEY]" + text[end.end():]
+                    count += 1
+                budget = 0
+            elif budget:
+                budget = max(0, budget - len(text) - 1)
+                split = _split_log_prefix(text)
+                if split and _PEM_WORD_RE.fullmatch(split[1]) and (len(split[1]) >= 16 or len(split[1]) % 4 == 0 or split[1][0] == "="):
+                    part = split[0] + "[REDACTED_PEM_KEY]"
+                    count += 1
+            done.append(part)
+        out.append("\n".join(done))
+    return out, count
+
+
+def redact_log_lines(lines: list[str], config: RedactionConfig | None = None) -> list[tuple[str, int]]:
+    """`redact_text` for consecutive log lines: a private key spread over several of them is removed as well."""
+    cfg = config or RedactionConfig()
+    if not cfg.enabled:
+        return [(line, 0) for line in lines]
+    masked, _ = _mask_pem_across_lines(lines)
+    out = []
+    for before, line in zip(lines, masked):
+        text, n = redact_text(line, cfg)
+        out.append((text, n + (1 if line != before else 0)))
+    return out
+
+
 def _url_userinfo_repl(match: re.Match[str]) -> str:
     scheme = match.group(1)
     user = match.group(2)
@@ -327,6 +406,32 @@ def _canonicalize(text: str) -> tuple[str, int]:
     return cleaned, count
 
 
+# Words the patterns below recognise a secret by. Replacing one of them first would hide the secret next to it.
+_ANCHOR_WORDS = (
+    "authorization bearer basic digest cookie snmp-server community service tag asset serial number private key begin end "
+    "pveapitoken pveauthcookie https http discord webhooks services slack ipmitool racadm sshpass mysqldump mariadb curl "
+    "ldapsearch ldapmodify ldapadd ldapdelete htpasswd openssl passphrase snmpwalk snmpget snmpset snmpbulkwalk access preshared"
+)
+_SECRET_KEY_RE = re.compile(rf"(?i){_SECRET_KEY_ALT}")
+
+
+def _redact_custom_literals(text: str, literals: list[str], *, first_pass: bool) -> tuple[str, int]:
+    """Replace the operator's own must-hide strings, as written and in the canonical form of step 0, longest first."""
+    forms = {f for lit in literals for f in (lit, _canonicalize(lit)[0]) if f.strip()}
+    count = 0
+    for form in sorted(forms, key=lambda f: (-len(f), f)):
+        if form not in text:
+            continue
+        if not first_pass:
+            count += text.count(form)
+            text = text.replace(form, "[REDACTED_CUSTOM]")
+        elif len(form) >= 6 and form.lower() not in _ANCHOR_WORDS and not _SECRET_KEY_RE.fullmatch(form):
+            # Whole words only: a literal such as an address prefix must not cut a longer value in two
+            text, n = re.subn(rf"(?<![A-Za-z0-9]){re.escape(form)}(?![A-Za-z0-9])", "[REDACTED_CUSTOM]", text)
+            count += n
+    return text, count
+
+
 def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, int]:
     """Redact private/tailnet/IPv6 IPs, MACs, Service Tags, tokens/secrets, and custom literals."""
     cfg = config or RedactionConfig()
@@ -338,6 +443,10 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
 
     # 0. Strip ANSI OSC/CSI terminal escape sequences & all invisible/format/blank-filler chars (Wave-2, #12 S17, Pass 9)
     cleaned, n = _canonicalize(cleaned)
+    count += n
+
+    # 0b. Custom literals while they are still whole: a pattern below may otherwise take a part and leave the rest
+    cleaned, n = _redact_custom_literals(cleaned, cfg.custom_literals, first_pass=True)
     count += n
 
     # 1. PEM/PGP private keys (O(n)), webhooks, URL userinfo & query secrets, headers, XML, CLI, JWT/provider tokens
@@ -353,7 +462,9 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
     count += n
     cleaned, n = _AUTH_HEADER_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
     count += n
-    cleaned, n = _AUTH_HEADER_BARE_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
+    cleaned, n = _AUTH_DIGEST_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
+    count += n
+    cleaned, n = _AUTH_HEADER_BARE_RE.subn(r"\1\2[REDACTED_SECRET]", cleaned)
     count += n
     cleaned, n = _COOKIE_HEADER_RE.subn(r"\1[REDACTED_SECRET]", cleaned)
     count += n
@@ -403,14 +514,9 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> tuple[str, 
         cleaned, n = _DELL_SERVICE_TAG_RE.subn(r"\1\2[REDACTED_SERVICE_TAG]", cleaned)  # privacy-ok
         count += n
 
-    # 5. Custom literals, as written and in the canonical form the text was folded to in step 0
-    for literal in cfg.custom_literals:
-        for form in dict.fromkeys((literal, _canonicalize(literal)[0])):
-            if form.strip() and form in cleaned:
-                count += cleaned.count(form)
-                cleaned = cleaned.replace(form, "[REDACTED_CUSTOM]")
-
-    return cleaned, count
+    # 5. Custom literals again, now anywhere (short ones, parts of words, and any that are pattern words themselves)
+    cleaned, n = _redact_custom_literals(cleaned, cfg.custom_literals, first_pass=False)
+    return cleaned, count + n
 
 
 def detect_prompt_injection(text: str) -> list[str]:
@@ -465,9 +571,8 @@ def scrub_logs(raw_lines: list[str], config: RedactionConfig | None = None) -> S
     total_redactions = 0
     all_injection_reasons: set[str] = set()
 
-    for line in non_empty:
+    for line, (redacted, rcount) in zip(non_empty, redact_log_lines(non_empty, cfg)):
         inj_flags = detect_prompt_injection(line)
-        redacted, rcount = redact_text(line, cfg)
         total_redactions += rcount
         for flag in detect_prompt_injection(redacted):
             if flag not in inj_flags:
@@ -492,6 +597,9 @@ def scrub_logs(raw_lines: list[str], config: RedactionConfig | None = None) -> S
 
     ordered_lines = [buckets[sig] for sig in order]
     ordered_lines.sort(key=lambda item: (not bool(item.injection_flags), -item.count, item.signature))
+
+    # The model reads these lines one after the other, so an instruction split over two of them must be found as well.
+    all_injection_reasons.update(detect_prompt_injection("\n".join(item.text for item in ordered_lines)))
 
     raw_n = len(non_empty)
     uniq_n = len(ordered_lines)

@@ -82,11 +82,13 @@ def deterministic_triage(health: TargetHealth, scrubbed: ScrubResult) -> TriageB
     summary_hits = detect_prompt_injection(health.summary)
     metrics_hits = detect_prompt_injection(metrics_json)
     raw_logs_text = "\n".join(ln.text for ln in scrubbed.lines)
+    joined_hits = detect_prompt_injection(f"{health.summary}\n{raw_logs_text}")     # split between the summary and the logs
     fence_hit = _has_fence_breakout(health.summary, metrics_json, raw_logs_text)
     all_reasons = sorted(
         set(scrubbed.injection_reasons)
         | set(summary_hits)
         | set(metrics_hits)
+        | set(joined_hits)
         | ({"fence_breakout"} if fence_hit else set())
     )
     if scrubbed.injection_detected or all_reasons:
@@ -164,10 +166,10 @@ class Tier1TriageWorker:
     ) -> TriageBrief:
         """Produce a strict TriageBrief; falls back deterministically if Ollama is unavailable."""
         fallback = deterministic_triage(health, scrubbed)
-        if not enable_llm:
+        # Flagged text never reaches the model: its answer would be the attacker's words under the ClawOps name.
+        if not enable_llm or fallback.injection_detected:
             return fallback
 
-        injection_flagged = fallback.injection_detected
         fence_tag = f"UNTRUSTED_TELEMETRY_{secrets.token_hex(4)}"
         compact_logs = _sanitize_untrusted(scrubbed.to_compact_text(max_lines=15), limit=4000)
         safe_summary = _sanitize_untrusted(health.summary, limit=500)
@@ -213,18 +215,12 @@ class Tier1TriageWorker:
             brief = TriageBrief.model_validate(
                 {
                     **parsed,
-                    "injection_detected": injection_flagged,
+                    "injection_detected": False,
                     "used_llm": True,
                     "model": self.config.tier1_model,
                 }
             )
-            # Hard invariant 1: never allow an LLM to downgrade a detected prompt injection or fence breakout.
-            if injection_flagged:
-                brief.severity = "critical"
-                brief.category = "security"
-                brief.escalate_to_tier2 = True
-                brief.injection_detected = True
-            # Hard invariant 2: never allow an LLM to downgrade deterministic severity or CRITICAL escalation.
+            # Hard invariant: never allow an LLM to downgrade deterministic severity or CRITICAL escalation.
             if _SEVERITY_RANK[brief.severity] < _SEVERITY_RANK[fallback.severity]:
                 brief.severity = fallback.severity
             if fallback.escalate_to_tier2:
