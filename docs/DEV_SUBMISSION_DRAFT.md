@@ -74,7 +74,7 @@ The task is real: read the state of a fleet and say what can be updated. The blo
 - a command gate that checks proposed commands in stages and blocks anything dangerous or out of scope
 - a scrubber that removes secrets and instruction-like text before any model sees a reading
 - an approval queue where the approver sees exactly the command that was queued, and a decision never runs anything
-- nine rounds of red-team testing by independent read-only agents, with the attacks kept as locked tests (SHA-256 locked in CI, so nobody can quietly weaken them)
+- 14 rounds of red-team testing by independent read-only agents, with the attacks kept as locked tests (SHA-256 locked in CI, so nobody can quietly weaken them)
 - a Stage-0 adversarial fuzzer (`tests/ci_gate.py --fuzz`, 500 randomized mutation and bypass checks per run)
 
 ### OpenShell feedback
@@ -108,7 +108,7 @@ The full OpenClaw and OpenShell path is in the README, under "OpenClaw sandbox s
 4. Run `openclaw agent --local --message "Use your clawops-simulator skill: what is the fleet status?"`
 5. Start the feed in the agent's sandbox: `openshell sandbox exec -n <sandbox> -- clawops sandbox-feed --scenario normal`
 
-The checks we run in CI are in `tests/`. `uv run pytest` runs about 1,150 tests.
+The checks we run in CI are in `tests/`. `uv run pytest` runs about 1,560 tests.
 
 ## Agent Session
 
