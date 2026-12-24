@@ -418,10 +418,13 @@ class CollectorEngine:
                 report.lockdown_reasons.append(f"ups:{health.target_id}:on_battery")
             elif (
                 health.source == "unifi"
-                and health.metrics.get("wan_state") == WanState.BACKUP_FAILOVER.value
+                and (health.metrics.get("wan_state") == WanState.BACKUP_FAILOVER.value
+                     or health.metrics.get("backup_may_carry_traffic") is True)
                 and self.config.gating.defer_updates_on_backup_wan
             ):
-                report.lockdown_reasons.append(f"unifi:{health.target_id}:backup_failover")
+                failover = health.metrics.get("wan_state") == WanState.BACKUP_FAILOVER.value
+                report.lockdown_reasons.append(
+                    f"unifi:{health.target_id}:{'backup_failover' if failover else 'backup_unconfirmed'}")
 
             # ZERO-LLM IDLE PATH: skip Tier-1 completely when target is healthy and clean
             if health.status == HealthStatus.HEALTHY and not scrubbed.injection_detected:

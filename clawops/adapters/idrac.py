@@ -241,11 +241,21 @@ class IdracAdapter:
                 for t in thermal.get("Temperatures", [])
                 if isinstance(t, dict) and t.get("ReadingCelsius") is not None
             ]
-            fans_rpm = [
-                int(f["Reading"])
-                for f in thermal.get("Fans", [])
-                if isinstance(f, dict) and f.get("Reading") is not None
-            ]
+            fans_rpm: list[int] = []
+            for f in thermal.get("Fans", []):
+                if not isinstance(f, dict):
+                    continue
+                # Dell iDRAC 8 Redfish (Thermal.v1_0_0) uses ReadingRPM; newer BMCs use Reading (+ ReadingUnits).
+                raw_rpm = f.get("ReadingRPM")
+                if raw_rpm is None:
+                    units = str(f.get("ReadingUnits", "RPM")).strip().upper()
+                    if units in ("", "RPM"):
+                        raw_rpm = f.get("Reading")
+                if raw_rpm is not None:
+                    try:
+                        fans_rpm.append(int(round(float(raw_rpm))))
+                    except (TypeError, ValueError):
+                        pass
             watts_list = [
                 float(pc["PowerConsumedWatts"])
                 for pc in power.get("PowerControl", [])
@@ -324,6 +334,11 @@ class IdracAdapter:
                     "manufacturer": system.get("Manufacturer", self.target.vendor),
                     "system_health": sys_health,
                     "psu_issues": psu_issues,
+                    "facts": [
+                        {"key": "model", "label": "Hardware", "kind": "text", "value": str(system.get("Model", "Redfish BMC"))[:80]},
+                        {"key": "power_state", "label": "Power state", "kind": "text", "value": power_state[:40]},
+                        {"key": "fan_count", "label": "Fans detected", "kind": "count", "value": len(fans_rpm)},
+                    ],
                 },
             )
         except Exception as exc:

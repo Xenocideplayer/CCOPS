@@ -18,7 +18,8 @@ from clawops.store import StateStore
 
 
 def _make_client(tmp_path: Path, *, scanner=None):
-    cfg = ClawOpsConfig(workstation=WorkstationTargetConfig(enabled=True, name="test-ws"))
+    cfg = ClawOpsConfig(workstation=WorkstationTargetConfig(enabled=True, name="test-ws"),
+                        gating={"allowlisted_mutable_targets": ["media-vm"]})      # the target the plans below name
     store = StateStore(data_dir=tmp_path / "state")
     tok = "test-gui-token-1234567890"  # privacy-ok
     app = create_app(cfg, store, demo=None, poll=False, llm=False, token=tok, scanner=scanner)

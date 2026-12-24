@@ -67,12 +67,30 @@ def parse_upsc_output(output: str) -> dict[str, Any]:
     low_battery = "LB" in tokens
     charge = _safe_float(kv.get("battery.charge"))
     runtime_s = _safe_float(kv.get("battery.runtime"))
+    load_pct = _safe_float(kv.get("ups.load"))
+    realpower = _safe_float(kv.get("ups.realpower"))
+    apparent_va = _safe_float(kv.get("ups.power"))      # volt-amps: higher than the watts by the power factor
+    estimated = False
+    if realpower is None:
+        nominal = _safe_float(kv.get("ups.realpower.nominal"))
+        if load_pct is not None and nominal is not None and nominal > 0:
+            realpower = round((load_pct / 100.0) * nominal, 1)
+            estimated = True
+    input_v = _safe_float(kv.get("input.voltage"))
+    output_v = _safe_float(kv.get("output.voltage"))
     return {
         "status": raw_status,
         "on_battery": on_battery,
         "low_battery": low_battery,
         "battery_charge_pct": charge,
         "battery_runtime_s": runtime_s,
+        "power_watts": round(realpower, 1) if realpower is not None and realpower >= 0 else None,
+        "power_watts_estimated": estimated,
+        "apparent_power_va": round(apparent_va, 1) if apparent_va is not None and apparent_va >= 0 else None,
+        "ups_load_pct": round(load_pct, 1) if load_pct is not None and 0 <= load_pct <= 200 else None,
+        "input_voltage": round(input_v, 1) if input_v is not None and input_v >= 0 else None,
+        "output_voltage": round(output_v, 1) if output_v is not None and output_v >= 0 else None,
+        "model": kv.get("ups.model", "")[:64],
     }
 
 
@@ -239,6 +257,17 @@ class UpsAdapter:
             metrics["battery_charge_pct"] = charge
         if runtime is not None:
             metrics["battery_runtime_s"] = runtime
+        if parsed.get("power_watts") is not None:
+            metrics["power_watts"] = parsed["power_watts"]
+            metrics["power_watts_estimated"] = bool(parsed["power_watts_estimated"])
+        if parsed.get("apparent_power_va") is not None:
+            metrics["apparent_power_va"] = parsed["apparent_power_va"]
+        if parsed.get("ups_load_pct") is not None:
+            metrics["ups_load_pct"] = parsed["ups_load_pct"]
+        if parsed.get("input_voltage") is not None:
+            metrics["input_voltage"] = parsed["input_voltage"]
+        if parsed.get("output_voltage") is not None:
+            metrics["output_voltage"] = parsed["output_voltage"]
 
         return TargetHealth(
             target_id=self.target.name,

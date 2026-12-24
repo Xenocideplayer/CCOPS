@@ -86,7 +86,13 @@ class ProxmoxAdapter:
             mem_pct = round((mem_used / mem_total) * 100.0, 1)
             uptime_s = int(node_data.get("uptime", 0))
 
+            rootfs = node_data.get("rootfs", {}) if isinstance(node_data.get("rootfs"), dict) else {}
+            rootfs_used = float(rootfs.get("used", 0) or 0)
+            rootfs_total = float(rootfs.get("total", 0) or 0)
+            disk_root_pct = round((rootfs_used / rootfs_total) * 100.0, 1) if rootfs_total > 0 else None
+
             zfs_degraded: list[str] = []
+            zfs_pools_summary: list[str] = []
             subcheck_errors: list[str] = []
 
             # Audit #6 D11: non-200 on enabled ZFS/apt sub-checks must not silently report HEALTHY
@@ -94,11 +100,65 @@ class ProxmoxAdapter:
                 zfs_resp = client.get(f"/api2/json/nodes/{node}/disks/zfs")
                 if zfs_resp.status_code == 200:
                     for pool in zfs_resp.json().get("data", []):
+                        pname = str(pool.get("name", "zfs"))[:32]
                         health = str(pool.get("health", "ONLINE")).upper()
+                        zfs_pools_summary.append(f"{pname}:{health}")
                         if health != "ONLINE":
-                            zfs_degraded.append(f"{pool.get('name', 'zfs')}:{health}")
+                            zfs_degraded.append(f"{pname}:{health}")
                 else:
                     subcheck_errors.append(f"zfs HTTP {zfs_resp.status_code}")
+
+            # Opportunistic read-only VM, LXC, and storage inventory (never degrades on 403/404)
+            facts: list[dict[str, Any]] = []
+            if uptime_s > 0:
+                facts.append({"key": "uptime", "label": "Uptime", "kind": "duration", "value": uptime_s})
+            if mem_total > 1:
+                facts.append({"key": "mem_total", "label": "Total memory", "kind": "bytes", "value": int(mem_total)})
+            if rootfs_total > 0:
+                facts.append({"key": "rootfs_total", "label": "Root filesystem", "kind": "bytes", "value": int(rootfs_total)})
+            if zfs_pools_summary:
+                facts.append({"key": "zfs_pools", "label": "ZFS pools", "kind": "text", "value": ", ".join(zfs_pools_summary[:6])[:80]})
+
+            def _guest_fact(endpoint: str, key: str, label: str) -> None:
+                try:
+                    sc_g, body_g = bounded_get_json(client, f"/api2/json/nodes/{node}/{endpoint}")
+                    if sc_g != 200 or not isinstance(body_g, dict):
+                        return
+                    items = [x for x in body_g.get("data", []) if isinstance(x, dict)]
+                    if not items:
+                        # Proxmox lists only what the token may audit, so an empty list does not prove there are none.
+                        facts.append({"key": key, "label": label, "kind": "text", "value": "none visible to this token"})
+                        return
+                    running = [x for x in items if str(x.get("status", "")).lower() == "running"]
+                    stopped = len(items) - len(running)
+                    names = [str(x.get("name") or x.get("vmid", ""))[:20] for x in running[:4]]
+                    suffix = f" ({', '.join(names)}{'…' if len(running) > 4 else ''})" if names else ""
+                    val = f"{len(running)} running" + (f" / {stopped} stopped" if stopped else "") + suffix
+                    facts.append({"key": key, "label": label, "kind": "text", "value": val[:80]})
+                except Exception:
+                    pass
+
+            _guest_fact("qemu", "vms", "VMs")
+            _guest_fact("lxc", "lxcs", "LXC containers")
+
+            try:
+                sc_st, body_st = bounded_get_json(client, f"/api2/json/nodes/{node}/storage")
+                if sc_st == 200 and isinstance(body_st, dict):
+                    stores: list[str] = []
+                    for item in body_st.get("data", [])[:8]:
+                        if not isinstance(item, dict) or not item.get("storage"):
+                            continue
+                        sname = str(item["storage"])[:20]
+                        stotal = float(item.get("total", 0) or 0)
+                        sused = float(item.get("used", 0) or 0)
+                        if stotal > 0:
+                            stores.append(f"{sname} ({round((sused / stotal) * 100)}%)")
+                        else:
+                            stores.append(sname)
+                    if stores:
+                        facts.append({"key": "storage", "label": "Datastores", "kind": "text", "value": ", ".join(stores)[:80]})
+            except Exception:
+                pass
 
             pending_updates = 0
             if self.target.check_updates:
@@ -148,19 +208,22 @@ class ProxmoxAdapter:
                 if reasons
                 else f"node={node} cpu={cpu_pct}% mem={mem_pct}% updates={pending_updates}"
             )
+            metrics_out: dict[str, Any] = {
+                "cpu_pct": cpu_pct,
+                "mem_pct": mem_pct,
+                "uptime_s": uptime_s,
+                "zfs_degraded_count": len(zfs_degraded),
+                "canary_version": str(canary_info.get("version", "n/a")),
+                "canary_ok": not canary_unhealthy,
+            }
+            if disk_root_pct is not None:
+                metrics_out["disk_root_pct"] = disk_root_pct
             return TargetHealth(
                 target_id=self.target.name,
                 source="proxmox",
                 status=status,
                 summary=summary,
-                metrics={
-                    "cpu_pct": cpu_pct,
-                    "mem_pct": mem_pct,
-                    "uptime_s": uptime_s,
-                    "zfs_degraded_count": len(zfs_degraded),
-                    "canary_version": str(canary_info.get("version", "n/a")),
-                    "canary_ok": not canary_unhealthy,
-                },
+                metrics=metrics_out,
                 logs=logs,
                 pending_updates=pending_updates,
                 details={
@@ -168,6 +231,7 @@ class ProxmoxAdapter:
                     "zfs_degraded": zfs_degraded,
                     "subcheck_errors": subcheck_errors,
                     "canary": canary_info,
+                    "facts": facts,
                 },
             )
         except Exception as exc:

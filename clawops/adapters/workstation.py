@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -38,25 +39,65 @@ def _run_readonly(cmd: list[str], timeout: float = 4.0) -> tuple[int, str]:
         return 127, ""
 
 
-def _parse_sensors_max_temp(raw_json: str) -> float | None:
+def _parse_sensors_readings(raw_json: str) -> tuple[float | None, int | None]:
     if not raw_json:
-        return None
+        return None, None
     try:
         data: dict[str, Any] = json.loads(raw_json)
     except ValueError:
-        return None
+        return None, None
     temps: list[float] = []
+    fans: list[int] = []
     for chip in data.values():
         if not isinstance(chip, dict):
             continue
-        for feature in chip.values():
+        for feat_name, feature in chip.items():
             if not isinstance(feature, dict):
                 continue
+            # AMD GPU junction/hotspot sensors are rated up to 110C under normal GPU inference, so they are judged
+            # against their own limit (_parse_hotspot) and not against the generic workstation thresholds.
+            is_hotspot = _is_hotspot(feat_name)
             for key, value in feature.items():
-                if key.endswith("_input") and "temp" in key and isinstance(value, (int, float)):
-                    if float(value) > -50.0:
-                        temps.append(float(value))
-    return round(max(temps), 1) if temps else None
+                if not isinstance(value, (int, float)):
+                    continue
+                if key.endswith("_input") and "temp" in key and float(value) > -50.0 and not is_hotspot:
+                    temps.append(float(value))
+                elif key.endswith("_input") and "fan" in key and float(value) > 0:
+                    fans.append(int(round(float(value))))
+    return (round(max(temps), 1) if temps else None), (max(fans) if fans else None)
+
+
+HOTSPOT_CRIT_C = 110.0        # used when the chip gives no believable limit of its own
+
+
+def _is_hotspot(feature_name: object) -> bool:
+    return any(tok in str(feature_name).lower() for tok in ("junction", "hotspot"))
+
+
+def _parse_hotspot(raw_json: str) -> tuple[float, float] | None:
+    """(reading, limit) of the junction/hotspot sensor closest to, or furthest over, its own critical limit."""
+    try:
+        data = json.loads(raw_json) if raw_json else {}
+    except ValueError:
+        return None
+    found: list[tuple[float, float]] = []
+    for chip in data.values() if isinstance(data, dict) else ():
+        for name, feature in chip.items() if isinstance(chip, dict) else ():
+            if not isinstance(feature, dict) or not _is_hotspot(name):
+                continue
+            for key, value in feature.items():
+                if not (key.startswith("temp") and key.endswith("_input")) or type(value) not in (int, float):
+                    continue
+                if not math.isfinite(value) or value <= -50.0:
+                    continue
+                crit = feature.get(key.removesuffix("_input") + "_crit")
+                believable = type(crit) in (int, float) and 50.0 <= crit <= 150.0
+                found.append((round(float(value), 1), float(crit) if believable else HOTSPOT_CRIT_C))
+    return max(found, key=lambda f: f[0] - f[1]) if found else None
+
+
+def _parse_sensors_max_temp(raw_json: str) -> float | None:
+    return _parse_sensors_readings(raw_json)[0]
 
 
 def _parse_failed_units(output: str) -> list[str]:
@@ -89,7 +130,8 @@ class WorkstationAdapter:
         disk_pct = round((usage.used / usage.total) * 100.0, 1) if usage.total else 0.0
 
         rc_sensors, sensors_out = _run_readonly(["sensors", "-j"])
-        max_temp = _parse_sensors_max_temp(sensors_out) if rc_sensors == 0 else None
+        max_temp, max_fan_rpm = _parse_sensors_readings(sensors_out) if rc_sensors == 0 else (None, None)
+        hotspot = _parse_hotspot(sensors_out) if rc_sensors == 0 else None
 
         rc_sys, sys_failed_out = _run_readonly(
             ["systemctl", "--failed", "--plain", "--no-legend"]
@@ -149,6 +191,10 @@ class WorkstationAdapter:
                 status = HealthStatus.DEGRADED
                 reasons.append(f"temp {max_temp}C >= {self.target.temp_warn_c}C")
 
+        if hotspot is not None and hotspot[0] >= hotspot[1]:
+            status = HealthStatus.CRITICAL
+            reasons.append(f"hotspot {hotspot[0]}C >= {hotspot[1]}C")
+
         if failed_units:
             if status == HealthStatus.HEALTHY:
                 status = HealthStatus.DEGRADED
@@ -161,8 +207,14 @@ class WorkstationAdapter:
         }
         if max_temp is not None:
             metrics["max_temp_c"] = max_temp
+        if hotspot is not None:
+            metrics["hotspot_c"], metrics["hotspot_crit_c"] = hotspot
+        if max_fan_rpm is not None:
+            metrics["max_fan_rpm"] = max_fan_rpm
 
         temp_str = f" max_temp={max_temp}C" if max_temp is not None else ""
+        if hotspot is not None:
+            temp_str += f" hotspot={hotspot[0]}C"
         summary = (
             "; ".join(reasons)
             if reasons

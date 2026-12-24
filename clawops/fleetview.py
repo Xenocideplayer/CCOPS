@@ -22,14 +22,14 @@ from clawops.config import ClawOpsConfig
 from clawops.scrubber import redact_text
 from clawops.store import StateStore
 from clawops.tui import (
-    Fleet, _count, _faults, _health, _metrics, _missing_evidence, _node_reason, _number, _readings,
+    Fleet, _count, _faults, _health, _metrics, _missing_evidence, _node_reason, _number, _readings, _stale,
     recent_decisions,
 )
 
 HEALTH_ORDER = ("healthy", "degraded", "critical", "unknown")
 # Numeric readings a front end may chart, with sane upper bounds. Anything else is not exposed as a number.
 CHART_METRICS: dict[str, float] = {
-    "cpu_pct": 100, "mem_pct": 100, "disk_root_pct": 100, "max_temp_c": 250,
+    "cpu_pct": 100, "mem_pct": 100, "disk_root_pct": 100, "max_temp_c": 250, "hotspot_c": 250, "hotspot_crit_c": 250,
     "power_watts": 100000, "max_fan_rpm": 100000, "temp_c": 250, "percentage_used": 255,
     "battery_charge_pct": 100, "battery_runtime_s": 10**7, "online_nodes": 10**6,
     "total_nodes": 10**6, "expired_key_count": 10**6, "latency_ms": 60000,
@@ -114,6 +114,14 @@ def _summary(config: ClawOpsConfig, row: dict, health: str, faults: list[str]) -
     return " · ".join(shown) if shown else safe_text(config, row["summary"], 100)
 
 
+def current_ups_metrics(config: ClawOpsConfig, rows: list[dict], now: float) -> dict[str, Any]:
+    """The UPS's numbers, or nothing when they are old, flagged, or could belong to either of two UPSes."""
+    ups = [r for r in rows if r["source"] == "ups"]
+    if len(ups) != 1 or _stale(ups[0], now, config) or ups[0]["payload"].get("injection_detected"):
+        return {}
+    return _metrics(ups[0])
+
+
 def read(config: ClawOpsConfig, store: StateStore, *, spark_window_s: int = 900) -> FleetView:
     fleet = Fleet.read(config, store)
     rows = store.latest_snapshots()
@@ -151,10 +159,10 @@ def read(config: ClawOpsConfig, store: StateStore, *, spark_window_s: int = 900)
             updates=updates if row["source"] in REVIEWABLE_SOURCES and health in ("healthy", "degraded", "critical") else None,
             injection=bool(row["payload"].get("injection_detected")),
             spark=sparks.get(row["target_id"], [])[-40:],
-            facts=clean_facts(config, row["payload"].get("facts")),
+            # Facts are free text the device chose, so they are withheld with the rest of a flagged node's text.
+            facts=[] if row["payload"].get("injection_detected") else clean_facts(config, row["payload"].get("facts")),
         ))
-    ups = next((r for r in rows if r["source"] == "ups"), None)
-    um = _metrics(ups) if ups else {}
+    um = current_ups_metrics(config, rows, fleet.now)
     return FleetView(
         now=fleet.now, nodes=nodes, counts=counts, wan=fleet.wan, power=fleet.power, battery=fleet.battery,
         holds=fleet.holds(),

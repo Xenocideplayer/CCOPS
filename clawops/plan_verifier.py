@@ -29,6 +29,7 @@ and render a plain-English checklist for the human operator.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import re
@@ -61,6 +62,7 @@ MUTATING_PLAN_ACTIONS: frozenset[str] = frozenset(
 )
 
 _SAFE_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+._-]{0,63}$")
+PLAN_COMMAND_PREFIX = "plan sha256:"
 _SAFE_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SHELL = r"(?:[^\s|;&]*/)?(?:ba|da|z|k|a|fi)?sh"
 _RUN_PREFIX = r"(?:(?:sudo|doas|env|exec|nohup|command)\s+(?:[^\s|]+\s+){0,4}?)?"
@@ -527,26 +529,39 @@ def _has_unsafe_recursive_delete(text: str) -> bool:
     return False
 
 
-def render_human_plan(plan: ExecutionPlan) -> str:
-    """Render an ExecutionPlan into clear plain-English Markdown for the human operator."""
+def plan_approval_command(plan: ExecutionPlan) -> str:
+    """The text an approval of this plan is bound to: a hash of every field, so no two different plans share one.
+    An executor rebuilds it from the plan it is about to run and passes it to `ApprovalQueue.consume`."""
+    canonical = json.dumps(plan.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return PLAN_COMMAND_PREFIX + hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def render_human_plan(plan: ExecutionPlan, *, redact: bool = True) -> str:
+    """Render an ExecutionPlan into clear plain-English Markdown for the human operator.
+
+    `redact=False` is for the approval queue only: it first refuses a plan holding anything secret, and must then show
+    the rest (addresses included) exactly."""
+    def show(text: str) -> str:
+        return redact_text(text)[0] if redact else text
+
     lines = [
         "# Proposed Execution Plan (Human Review Required)",
         "",
-        f"- **Goal:** {redact_text(plan.goal)[0]}",
-        f"- **Proposed By:** `{redact_text(plan.author_model)[0]}` (external_ai=`{plan.external_ai_author}`)",
+        f"- **Goal:** {show(plan.goal)}",
+        f"- **Proposed By:** `{show(plan.author_model)}` (external_ai=`{plan.external_ai_author}`)",
         f"- **Packages Requested:** {', '.join(f'`{p}`' for p in plan.all_packages()) or '*(none)*'}",
         "",
         "## Planned Steps",
     ]
     for idx, st in enumerate(plan.steps, 1):
-        desc = redact_text(st.description)[0]
-        rb = redact_text(st.rollback_plan)[0] if st.rollback_plan else "*(NONE SPECIFIED)*"
-        lines.append(f"{idx}. **[{st.action_type}]** on `{st.target}` — {desc}")
+        desc = show(st.description)
+        rb = show(st.rollback_plan) if st.rollback_plan else "*(NONE SPECIFIED)*"
+        lines.append(f"{idx}. **[{st.action_type}]** on `{st.target}` (step `{show(st.step_id)}`) — {desc}")
         if st.packages:
             lines.append(f"   - Packages: {', '.join(f'`{p}`' for p in st.packages)}")
         for c in st.connects_to:
             lines.append(
-                f"   - Connectivity: `{redact_text(c.source)[0]}` → `{redact_text(c.destination)[0]}:{c.port}/{c.protocol}` ({redact_text(c.purpose)[0]})"
+                f"   - Connectivity: `{show(c.source)}` → `{show(c.destination)}:{c.port}/{c.protocol}` ({show(c.purpose)})"
             )
         lines.append(f"   - Rollback: {rb}")
 
@@ -555,7 +570,7 @@ def render_human_plan(plan: ExecutionPlan) -> str:
         lines.append("## Declared Service Connections")
         for c in plan.declared_connections:
             lines.append(
-                f"- `{redact_text(c.source)[0]}` → `{redact_text(c.destination)[0]}:{c.port}/{c.protocol}` ({redact_text(c.purpose)[0]})"
+                f"- `{show(c.source)}` → `{show(c.destination)}:{c.port}/{c.protocol}` ({show(c.purpose)})"
             )
     return "\n".join(lines)
 
@@ -819,13 +834,18 @@ def verify_execution_plan(
     force_second_opinion: bool = False,
     repo_oracle: Callable[[str], tuple[bool | None, str]] | None = None,
     ollama_client: httpx.Client | None = None,
+    external_ai: bool = False,
 ) -> PlanVerificationResult:
     """Run the 3-layer verification pipeline over a proposed human-readable ExecutionPlan.
 
     `allowed_targets=None` means the caller has no list: targets are only syntax-checked and the result says
     `targets_unverified`. An empty list allows no target at all.
+    `external_ai=True` is the caller saying an external AI wrote the plan. It has the effect of `external_ai_author`
+    but leaves the caller's plan, and so its approval hash, as submitted.
     """
     cfg = ollama_cfg or OllamaTierConfig()
+    if external_ai:
+        plan = plan.model_copy(update={"external_ai_author": True})
     human_md = render_human_plan(plan)
 
     # Layer 0: Deterministic anti-poison + real OS package registry oracle
